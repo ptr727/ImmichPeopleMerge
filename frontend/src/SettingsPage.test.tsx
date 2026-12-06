@@ -64,7 +64,10 @@ function document_(overrides: Partial<FaceSettingsDocument> = {}): FaceSettingsD
   };
 }
 
-const status = { settings: { allow_immich_config_writes: false } } as unknown as Status;
+const status = {
+  tool: { settings_error: null },
+  settings: { allow_immich_config_writes: false },
+} as unknown as Status;
 
 type Handler = (body: unknown) => { status?: number; body: unknown };
 
@@ -169,6 +172,13 @@ describe("Settings page", () => {
     openSettings();
     await screen.findByText("Face detection");
     expect(screen.queryByText(/Merging now can race with it/)).toBeNull();
+  });
+
+  it("shows an unreadable settings file in the tool settings", async () => {
+    const broken = { ...status, tool: { settings_error: "settings.json could not be read" } } as unknown as Status;
+    stub(document_(), { "GET /api/status": () => ({ body: broken }) });
+    openSettings();
+    expect((await screen.findByText("settings.json could not be read")).getAttribute("role")).toBe("alert");
   });
 
   it("says when the queue status could not be read", async () => {

@@ -281,9 +281,11 @@ function ToolSettings({ onChanged }: { onChanged: () => void }) {
         </label>
       )}
       <Note>
-        Writes also need an admin key with adminConfig.update (server settings) or userPreference.update (your account).
-        A setting set by Immich&apos;s config file or an environment variable cannot be changed.
+        Server settings also need adminConfig.update on the admin key. Your account&apos;s settings also need
+        userPreference.update on the API key. A setting set by Immich&apos;s config file or an environment variable
+        cannot be changed.
       </Note>
+      {data !== null && data.tool.settings_error !== null && <Alert>{data.tool.settings_error}</Alert>}
       {putError !== null && <Alert>{putError}</Alert>}
     </Card>
   );

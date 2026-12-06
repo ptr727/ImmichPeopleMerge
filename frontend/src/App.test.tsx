@@ -4,7 +4,7 @@ import App from "./App";
 import type { Status } from "./types";
 
 const status: Status = {
-  tool: { version: "1.2.3", config_dir: "/config" },
+  tool: { version: "1.2.3", config_dir: "/config", settings_error: null },
   settings: {
     schema_version: 1,
     default_distance_cap: 0.6,

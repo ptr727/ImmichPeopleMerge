@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from immich_people_merge import face_settings, get_version
-from immich_people_merge.config import Environment, SettingsStore
+from immich_people_merge.config import Environment, SettingsFileError, SettingsStore
 from immich_people_merge.face_settings import Gates, SettingsClient, WriteRefused
 from immich_people_merge.immich_client import ImmichClient, ImmichError, KeyInfo, has_permission
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
@@ -96,7 +96,7 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
     admin_perms: list[str] = admin["permissions"] or []
     database = deps.database_check(env.database_url)
     return {
-        "tool": {"version": get_version(), "config_dir": str(env.config_dir)},
+        "tool": {"version": get_version(), "config_dir": str(env.config_dir), "settings_error": deps.settings.error},
         "settings": settings.model_dump(),
         "immich": immich,
         "key": key,
@@ -125,23 +125,28 @@ class SettingChange(BaseModel):
     fingerprint: str | None = None
 
 
-def _permissions(deps: Dependencies, key: str | None) -> list[str] | None:
+def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[str] | None, str | None]:
+    """A key's permissions, or the reason they could not be read; an unset key or URL is no error here."""
     if key is None or deps.env.immich_url is None:
-        return None
+        return None, None
     client = deps.client_factory(deps.env.immich_url, key)
     try:
-        return client.api_key_info().permissions
-    except ImmichError:
-        return None
+        return client.api_key_info().permissions, None
+    except ImmichError as error:
+        return None, f"Reading the {name}'s permissions: {error}"
     finally:
         client.close()
 
 
 def _gates(deps: Dependencies) -> Gates:
+    admin, admin_error = _permissions(deps, deps.env.admin_api_key, "admin key")
+    user, user_error = _permissions(deps, deps.env.api_key, "API key")
     return Gates(
-        admin_permissions=_permissions(deps, deps.env.admin_api_key),
-        user_permissions=_permissions(deps, deps.env.api_key),
+        admin_permissions=admin,
+        user_permissions=user,
         writes_allowed=deps.settings.get().allow_immich_config_writes,
+        admin_error=admin_error,
+        user_error=user_error,
     )
 
 
@@ -177,9 +182,7 @@ def change_setting(deps: Dependencies, change: SettingChange, *, confirm: bool) 
     try:
         lock = None
         if spec.scope == "admin":
-            lock = face_settings.admin_lock(
-                client.admin_config_fields(), client.server_features().get("configFile"), spec.key
-            )
+            lock = face_settings.admin_lock(face_settings.read_lock_state(client), spec.key)
         block = face_settings.write_block(spec, _gates(deps), lock)
         if block is not None:
             raise WriteRefused(block, 409)
@@ -197,6 +200,8 @@ def update_tool_settings(deps: Dependencies, changes: dict[str, Any]) -> dict[st
     """Apply a partial change to the tool's own settings and audit it."""
     try:
         before, after = deps.settings.update(changes)
+    except SettingsFileError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ValidationError as error:
         problems = "; ".join(f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in error.errors())
         raise HTTPException(status_code=422, detail=problems) from error

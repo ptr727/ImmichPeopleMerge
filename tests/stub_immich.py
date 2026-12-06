@@ -7,6 +7,8 @@ change to a locked field, and 3.4.2 refuses every PUT while a config file is in 
 
 import copy
 import json
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -59,6 +61,17 @@ class StubImmich:
     drift_on_put: tuple[str, object] | None = None
     # Answer every PUT with this error, as a server-side validation failure would.
     refuse_put: str | None = None
+    # Paths answered with HTTP 500.
+    fail_routes: set[str] = field(default_factory=set[str])
+    # Apply a PUT, then drop the connection before answering, as a read timeout would.
+    drop_put_answer: bool = False
+    # Apply a PUT only when this is true; with drop_put_answer it models a write that never arrived.
+    apply_puts: bool = True
+    # Become unreachable once a PUT has been answered, so the verifying re-read fails.
+    unreachable_after_put: bool = False
+    # Seconds each PUT takes, so two writes can overlap.
+    put_delay: float = 0.0
+    lock: threading.Lock = field(default_factory=threading.Lock)
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     @property
@@ -100,12 +113,24 @@ class StubImmich:
             handlers[("GET", "/api/admin/config/fields")] = lambda: self._admin(
                 record, "adminConfig.read", lambda: _ok(self._fields())
             )
-        if request.method == "PUT" and self.refuse_put is not None:
-            return _error(400, self.refuse_put)
+        if request.url.path in self.fail_routes:
+            return _error(500, "Internal server error")
         handler = handlers.get(route)
         if handler is None:
             return _error(404, f"Cannot {request.method} {request.url.path}")
-        return handler()
+        if request.method != "PUT":
+            with self.lock:
+                return handler()
+        if self.refuse_put is not None:
+            return _error(400, self.refuse_put)
+        time.sleep(self.put_delay)
+        with self.lock:
+            response = handler() if self.apply_puts else _ok({})
+            if self.unreachable_after_put:
+                self.unreachable = True
+        if self.drop_put_answer:
+            raise httpx.ReadTimeout("stub dropped the answer", request=request)
+        return response
 
     def _key_info(self, record: KeyRecord) -> httpx.Response:
         if not self.report_permissions:

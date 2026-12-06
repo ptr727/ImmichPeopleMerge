@@ -331,6 +331,8 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
 
    People and faces are listed from the database, not from paginated list endpoints.
 5. **Only non-deprecated endpoints are used**, always with a JSON content type.
+   The one exception is `GET /server/features` on 3.x, called only where `GET /admin/config/fields` is absent.
+   It is deprecated since 3.2.0, and it is the only 3.x response reporting a config file in use, which 3.x needs for the write gate below.
    A `null` or empty person name both mean unnamed.
 6. **Startup checks the schema and the server version.**
    A missing table or column stops the tool, naming it.
@@ -520,8 +522,10 @@ A write is possible only when all three gates hold.
 3. The field is not locked.
    On 4.0 a field whose `GET /admin/config/fields` entry has `isEditable` false is locked, since the config file or an environment variable sets it.
    On 3.x, where that route is absent, `GET /server/features` reporting `configFile` locks every field, because Immich then refuses every `PUT /admin/config`.
+   A failed read of either leaves the field locked with that reason, rather than read as 3.x or as unlocked.
 
 Every gate is checked again on the server at preview and at apply, not only by the page.
+Applies run one at a time, since two built from the same config would each PUT the full object and the later one would undo the earlier one.
 The flow for one change is:
 
 1. GET the full config.
@@ -530,7 +534,14 @@ The flow for one change is:
 4. Journal the change in `immich_config_changes` with before and after values and outcome `sent`.
 5. PUT the full config, which `PUT /admin/config` requires.
 6. GET again and verify that exactly one field changed, and that it has the new value.
-7. Record the outcome, `verified`, `refused` with Immich's reason, or `mismatch` with what the re-read showed.
+7. Record the outcome:
+   - `verified`;
+   - `refused`, with Immich's reason;
+   - `not applied`, when Immich did not answer the PUT and the re-read shows no change;
+   - `unknown`, when the re-read after the PUT failed;
+   - `mismatch`, with the field's re-read value and only the names of any other fields that changed, since the config also holds secrets such as the SMTP password.
+
+   A PUT that got no answer is judged by the re-read, since Immich may have applied it.
 8. Show the required follow-up from the table above.
 
 User preferences go through `PUT /users/me/preferences` with the same steps, sending only the changed field, since every field of that body is optional.

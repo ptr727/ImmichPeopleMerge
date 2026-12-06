@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import math
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -289,50 +290,87 @@ def with_value(document: dict[str, Any], path: tuple[str, ...], value: object) -
 
 @dataclass(frozen=True)
 class Gates:
-    """The inputs every write gate reads."""
+    """The inputs every write gate reads; an error says why a key's permissions could not be read."""
 
     admin_permissions: list[str] | None
     user_permissions: list[str] | None
     writes_allowed: bool
+    admin_error: str | None = None
+    user_error: str | None = None
 
 
-def admin_lock(fields: list[dict[str, Any]] | None, config_file: bool | None, key: str) -> str | None:
-    """Why an admin field cannot be written, or None when nothing locks it."""
+@dataclass(frozen=True)
+class LockState:
+    """What says whether Immich accepts a change: 4.0's field sources, or 3.x's config-file flag."""
+
+    fields: list[dict[str, Any]] | None = None
+    config_file: bool | None = None
+    error: str | None = None
+
+
+def read_lock_state(client: SettingsClient) -> LockState:
+    """Read the field sources, falling back to the config-file flag only where the fields route is absent."""
+    try:
+        fields = client.admin_config_fields()
+    except ImmichError as error:
+        return LockState(error=f"Reading Immich's setting sources: {error}")
     if fields is not None:
+        return LockState(fields=fields)
+    # 3.x has no fields route, and its /server/features, deprecated since 3.2.0, is the only report of a config
+    # file in use (configFile appears in no other 3.4.2 response). 4.0 never reaches this call.
+    try:
+        features = client.server_features()
+    except ImmichError as error:
+        return LockState(error=f"Reading Immich's feature flags: {error}")
+    flag = features.get("configFile")
+    return LockState(config_file=flag if isinstance(flag, bool) else None)
+
+
+def admin_lock(state: LockState, key: str) -> str | None:
+    """Why an admin field cannot be written, or None when nothing locks it."""
+    if state.error is not None:
+        return "Whether Immich accepts changes to this setting could not be read."
+    if state.fields is not None:
         # On 4.0 a field set by the config file or an environment variable is locked, and a PUT changing it is
         # refused: s/utils/config.ts:59-60 and s/services/system-config.service.ts:97-106.
-        for field in fields:
+        for field in state.fields:
             if field.get("key") == key:
                 if field.get("isEditable") is False:
                     return "Set by Immich's config file or an environment variable, so Immich refuses changes."
                 return None
         return "Immich did not report this field's source."
-    if config_file:
+    if state.config_file:
         # On 3.4.2 every PUT is refused while IMMICH_CONFIG_FILE is in use: s/services/system-config.service.ts:85-88.
         return "Immich is using a config file, so it refuses every settings change."
-    if config_file is None:
+    if state.config_file is None:
         return "Immich did not say whether a config file is in use."
     return None
 
 
 def write_block(spec: SettingSpec, gates: Gates, lock: str | None) -> str | None:
     """Why the explorer will not write a setting, or None when every gate holds."""
-    if spec.scope == "admin" and not has_permission(gates.admin_permissions, "adminConfig.update"):
-        return "The admin key lacks adminConfig.update."
-    if spec.scope == "user" and not has_permission(gates.user_permissions, "userPreference.update"):
-        return "The API key lacks userPreference.update."
+    if spec.scope == "admin":
+        if gates.admin_error is not None:
+            return "The admin key's permissions could not be read."
+        if not has_permission(gates.admin_permissions, "adminConfig.update"):
+            return "The admin key lacks adminConfig.update."
+    if spec.scope == "user":
+        if gates.user_error is not None:
+            return "The API key's permissions could not be read."
+        if not has_permission(gates.user_permissions, "userPreference.update"):
+            return "The API key lacks userPreference.update."
     if not gates.writes_allowed:
         return "Immich settings writes are turned off in this tool's settings."
     return lock
 
 
-def _source(fields: list[dict[str, Any]] | None, config_file: bool | None, spec: SettingSpec) -> str:
+def _source(state: LockState, spec: SettingSpec) -> str:
     if spec.scope == "user":
         return "user preference"
-    if fields is None:
-        # 3.x reports no per-field source; a config file in use there owns every field.
-        return "file" if config_file else "unknown"
-    for field in fields:
+    if state.fields is None:
+        # 3.x reports no per-field source, and a config file in use there owns every field.
+        return "file" if state.config_file else "unknown"
+    for field in state.fields:
         if field.get("key") == spec.key:
             sources = field.get("sources")
             if isinstance(sources, list) and sources:
@@ -379,20 +417,18 @@ def build_document(
     external_url: str | None,
 ) -> dict[str, Any]:
     """Read every covered setting and describe it; each failure is reported in the document, never raised."""
-    errors: list[str] = []
+    errors = [error for error in (gates.admin_error, gates.user_error) if error is not None]
     config = defaults = None
-    fields: list[dict[str, Any]] | None = None
-    config_file: bool | None = None
+    lock_state = LockState()
     queues: list[dict[str, Any]] | None = None
     if admin is None:
         errors.append("No admin API key is configured, so Immich's server settings cannot be read.")
     else:
         config = _attempt(admin.admin_config, errors, "Reading Immich's settings")
         defaults = _attempt(admin.admin_config_defaults, errors, "Reading Immich's default settings")
-        fields = _attempt(admin.admin_config_fields, errors, "Reading Immich's setting sources")
-        features = _attempt(admin.server_features, errors, "Reading Immich's feature flags")
-        if features is not None and isinstance(features.get("configFile"), bool):
-            config_file = bool(features["configFile"])
+        lock_state = read_lock_state(admin)
+        if lock_state.error is not None:
+            errors.append(lock_state.error)
         queues = _attempt(admin.queues, errors, "Reading Immich's job queues")
     preferences = None
     if user is not None:
@@ -404,7 +440,7 @@ def build_document(
             value = None if config is None else lookup(config, spec.path)
             default = None if defaults is None else lookup(defaults, spec.path)
             readable = config is not None
-            lock = admin_lock(fields, config_file, spec.key)
+            lock = admin_lock(lock_state, spec.key)
         else:
             value = None if preferences is None else lookup(preferences, spec.path)
             default = USER_DEFAULTS.get(spec.key)
@@ -426,7 +462,7 @@ def build_document(
                 "readable": readable,
                 "value": value,
                 "default": default,
-                "source": _source(fields, config_file, spec),
+                "source": _source(lock_state, spec),
                 "writable": block is None,
                 "write_block": block,
             }
@@ -440,8 +476,8 @@ def build_document(
     rows = None if queues is None else _queue_rows(queues)
     return {
         "settings": settings,
-        "sources_known": fields is not None,
-        "config_file": config_file,
+        "sources_known": lock_state.fields is not None,
+        "config_file": lock_state.config_file,
         "queues": rows,
         "recognition_running": rows is not None and any(row["running"] for row in rows),
         "links": links,
@@ -471,35 +507,65 @@ def _partial(path: tuple[str, ...], value: object) -> dict[str, Any]:
     return body
 
 
+# One write at a time: two applies built from the same config would each PUT the full object, and the later one
+# would put the earlier one's field back while both re-reads still matched.
+_WRITE_LOCK = threading.Lock()
+
+
 def apply(spec: SettingSpec, client: SettingsClient, value: object, expected: str, config_dir: Path) -> dict[str, Any]:
     """Write one field: re-read, refuse on any change since the preview, journal, write, and verify by re-reading."""
     wanted = coerce(spec, value)
-    before = _read(spec, client)
-    if fingerprint(before) != expected:
-        raise WriteRefused("Immich's settings changed since the preview. Review the change again.", 409)
-    after = with_value(before, spec.path, wanted)
-    old = lookup(before, spec.path)
-    if old == wanted:
-        raise WriteRefused(f"{spec.key} already has that value", 409)
-    # The journal row is written before the write, so a crash mid-write still leaves the attempt recorded.
-    change_id = record_config_change(config_dir, spec.key, old, wanted, "sent")
-    try:
-        if spec.scope == "admin":
-            client.update_admin_config(after)
-        else:
-            client.update_my_preferences(_partial(spec.path, wanted))
-    except ImmichError as error:
-        set_config_change_outcome(config_dir, change_id, f"refused: {error}")
-        raise WriteRefused(f"Immich refused the change: {error}", 502) from error
-    reread = _read(spec, client)
-    changes = diff(before, reread)
-    expected_changes = [{"path": ".".join(spec.path), "before": old, "after": wanted}]
-    if changes != expected_changes:
-        outcome = f"mismatch: {json.dumps(changes)[:500]}"
-        set_config_change_outcome(config_dir, change_id, outcome)
+    with _WRITE_LOCK:
+        before = _read(spec, client)
+        if fingerprint(before) != expected:
+            raise WriteRefused("Immich's settings changed since the preview. Review the change again.", 409)
+        after = with_value(before, spec.path, wanted)
+        old = lookup(before, spec.path)
+        if old == wanted:
+            raise WriteRefused(f"{spec.key} already has that value", 409)
+        # The journal row is written before the write, so a crash mid-write still leaves the attempt recorded.
+        change_id = record_config_change(config_dir, spec.key, old, wanted, "sent")
+        unanswered: str | None = None
+        try:
+            if spec.scope == "admin":
+                client.update_admin_config(after)
+            else:
+                client.update_my_preferences(_partial(spec.path, wanted))
+        except ImmichError as error:
+            if error.status is not None:
+                set_config_change_outcome(config_dir, change_id, f"refused: {error}")
+                raise WriteRefused(f"Immich refused the change: {error}", 502) from error
+            # No answer arrived, so Immich may still have applied the write; the re-read below decides.
+            unanswered = str(error)
+        try:
+            reread = _read(spec, client)
+        except ImmichError as error:
+            set_config_change_outcome(config_dir, change_id, f"unknown: the re-read failed: {error}")
+            raise WriteRefused(
+                f"The change was sent, but Immich could not be read back to check it ({error}). "
+                "Reload the page to see Immich's current value.",
+                502,
+            ) from error
+        changes = diff(before, reread)
+        path = ".".join(spec.path)
+        if changes == [{"path": path, "before": old, "after": wanted}]:
+            set_config_change_outcome(config_dir, change_id, "verified")
+            return {
+                "key": spec.key,
+                "before": old,
+                "after": wanted,
+                "change_id": change_id,
+                "follow_up": spec.follow_up,
+            }
+        if unanswered is not None and not changes:
+            set_config_change_outcome(config_dir, change_id, f"not applied: {unanswered}")
+            raise WriteRefused(f"Immich did not answer, and the change is not applied: {unanswered}", 502)
+        # Only paths are kept for other fields, since Immich's config also holds secrets such as the SMTP password.
+        others = sorted(str(change["path"]) for change in changes if change["path"] != path)
+        seen = json.dumps(lookup(reread, spec.path))
+        outcome = f"mismatch: {path} reads {seen}; also changed: {', '.join(others) or 'none'}"
+        set_config_change_outcome(config_dir, change_id, outcome[:500])
         raise WriteRefused(
             "Immich's settings after the write do not show exactly this one change. The journal holds what it read.",
             502,
         )
-    set_config_change_outcome(config_dir, change_id, "verified")
-    return {"key": spec.key, "before": old, "after": wanted, "change_id": change_id, "follow_up": spec.follow_up}

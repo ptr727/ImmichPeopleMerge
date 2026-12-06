@@ -304,7 +304,14 @@ def test_unconfigured_key_and_unreachable_write(tmp_path: Path) -> None:
     stub.unreachable = True
     down = make_app(tmp_path / "down", stub)[0]
     response = down.post("/api/face-settings/preview", json={"key": MAX_DISTANCE, "value": 0.35})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "The admin key's permissions could not be read."
+    stub = make_stub()
+    stub.fail_routes = {"/api/admin/config"}
+    failing = make_app(tmp_path / "failing", stub)[0]
+    response = failing.post("/api/face-settings/preview", json={"key": MAX_DISTANCE, "value": 0.35})
     assert response.status_code == 502
+    assert response.json()["detail"].startswith("Reading Immich failed")
 
 
 def test_tool_settings_update_is_audited(tmp_path: Path) -> None:
@@ -314,7 +321,7 @@ def test_tool_settings_update_is_audited(tmp_path: Path) -> None:
     assert response.json()["allow_immich_config_writes"] is True
     assert response.json()["schema_version"] == 1
     assert client.put("/api/settings", json={"merge_chunk_size": 0}).status_code == 422
-    assert client.put("/api/settings", json={"unknown": 1}).status_code == 422
+    assert client.put("/api/settings", json={"unknown": 1}).status_code == 409
     assert client.put("/api/settings", json={"allow_immich_config_writes": True}).status_code == 200
     conn = sqlite3.connect(config_dir / "state.db")
     try:
@@ -342,12 +349,12 @@ def test_helpers() -> None:
 
 
 def test_lookup_admin_lock_and_source_edges(tmp_path: Path) -> None:
-    from immich_people_merge.face_settings import admin_lock, lookup
+    from immich_people_merge.face_settings import LockState, admin_lock, lookup
 
     assert lookup({"a": 1}, ("a", "b")) is None
     assert coerce(SPEC_BY_KEY["machineLearning.enabled"], False) is False
-    assert admin_lock([], None, MAX_DISTANCE) == "Immich did not report this field's source."
-    assert admin_lock(None, None, MAX_DISTANCE) == "Immich did not say whether a config file is in use."
+    assert admin_lock(LockState(fields=[]), MAX_DISTANCE) == "Immich did not report this field's source."
+    assert admin_lock(LockState(), MAX_DISTANCE) == "Immich did not say whether a config file is in use."
     stub = make_stub((4, 0, 0))
     del stub.config["machineLearning"]["facialRecognition"]["maxDistance"]
     body = make_app(tmp_path, stub)[0].get("/api/face-settings").json()
@@ -372,3 +379,146 @@ def test_default_client_is_the_real_one() -> None:
     client = _default_client("http://immich-server.example.invalid:2283", None)
     assert isinstance(client, ImmichClient)
     client.close()
+
+
+def apply_once(client: TestClient, key: str, value: object) -> Any:
+    preview = client.post("/api/face-settings/preview", json={"key": key, "value": value}).json()
+    return client.post(
+        "/api/face-settings/apply", json={"key": key, "value": value, "fingerprint": preview["fingerprint"]}
+    )
+
+
+def test_unanswered_put_that_landed_is_verified(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.drop_put_answer = True
+    client, config_dir = make_app(tmp_path, stub)
+    assert apply_once(client, MAX_DISTANCE, 0.35).status_code == 200
+    assert journal(config_dir) == [(MAX_DISTANCE, "verified")]
+
+
+def test_unanswered_put_that_never_landed_is_not_called_refused(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.drop_put_answer = True
+    stub.apply_puts = False
+    client, config_dir = make_app(tmp_path, stub)
+    response = apply_once(client, MAX_DISTANCE, 0.35)
+    assert response.status_code == 502
+    assert "not applied" in response.json()["detail"]
+    [(_path, outcome)] = journal(config_dir)
+    assert outcome.startswith("not applied: Immich is unreachable: ReadTimeout")
+
+
+def test_failed_reread_after_a_write_is_recorded_as_unknown(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.unreachable_after_put = True
+    client, config_dir = make_app(tmp_path, stub)
+    response = apply_once(client, MAX_DISTANCE, 0.35)
+    assert response.status_code == 502
+    assert "was sent" in response.json()["detail"]
+    [(_path, outcome)] = journal(config_dir)
+    assert outcome.startswith("unknown: the re-read failed")
+    assert stub.config["machineLearning"]["facialRecognition"]["maxDistance"] == 0.35
+
+
+def test_mismatch_records_other_paths_without_their_values(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.drift_on_put = ("machineLearning.clip.modelName", "secret-value")
+    client, config_dir = make_app(tmp_path, stub)
+    assert apply_once(client, MAX_DISTANCE, 0.35).status_code == 502
+    [(_path, outcome)] = journal(config_dir)
+    assert outcome == f"mismatch: {MAX_DISTANCE} reads 0.35; also changed: machineLearning.clip.modelName"
+    assert "secret-value" not in str(client.get("/api/face-settings/changes").json())
+
+
+def test_overlapping_applies_cannot_undo_each_other(tmp_path: Path) -> None:
+    import threading
+
+    stub = make_stub()
+    stub.put_delay = 0.2
+    client, config_dir = make_app(tmp_path, stub)
+    min_score = "machineLearning.facialRecognition.minScore"
+    first = client.post("/api/face-settings/preview", json={"key": MAX_DISTANCE, "value": 0.35}).json()
+    second = client.post("/api/face-settings/preview", json={"key": min_score, "value": 0.8}).json()
+    assert first["fingerprint"] == second["fingerprint"]
+    results: dict[str, int] = {}
+
+    def run(key: str, value: float, preview: dict[str, Any]) -> None:
+        body = {"key": key, "value": value, "fingerprint": preview["fingerprint"]}
+        results[key] = client.post("/api/face-settings/apply", json=body).status_code
+
+    threads = [
+        threading.Thread(target=run, args=(MAX_DISTANCE, 0.35, first)),
+        threading.Thread(target=run, args=(min_score, 0.8, second)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert sorted(results.values()) == [200, 409]
+    recognition = stub.config["machineLearning"]["facialRecognition"]
+    assert (recognition["maxDistance"], recognition["minScore"]) in ((0.35, 0.7), (0.5, 0.8))
+    assert [outcome for _path, outcome in journal(config_dir)] == ["verified"]
+
+
+def test_permission_read_failure_is_reported(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.fail_routes = {"/api/api-keys/me"}
+    body = make_app(tmp_path, stub)[0].get("/api/face-settings").json()
+    assert any("Reading the admin key's permissions" in error for error in body["errors"])
+    assert any("Reading the API key's permissions" in error for error in body["errors"])
+    assert setting(body, MAX_DISTANCE)["write_block"] == "The admin key's permissions could not be read."
+    assert setting(body, "people.enabled")["write_block"] == "The API key's permissions could not be read."
+
+
+def test_4_0_never_calls_the_deprecated_features_route(tmp_path: Path) -> None:
+    stub = make_stub((4, 0, 0))
+    client = make_app(tmp_path, stub)[0]
+    client.get("/api/face-settings")
+    assert apply_once(client, MAX_DISTANCE, 0.35).status_code == 200
+    assert all(request.url.path != "/api/server/features" for request in stub.requests)
+
+
+def test_failed_sources_read_on_4_0_is_not_taken_for_3x(tmp_path: Path) -> None:
+    stub = make_stub((4, 0, 0))
+    stub.fail_routes = {"/api/admin/config/fields"}
+    client = make_app(tmp_path, stub)[0]
+    body = client.get("/api/face-settings").json()
+    row = setting(body, MAX_DISTANCE)
+    assert (row["source"], row["writable"]) == ("unknown", False)
+    assert "could not be read" in row["write_block"]
+    assert any("setting sources" in error for error in body["errors"])
+    assert all(request.url.path != "/api/server/features" for request in stub.requests)
+    assert client.post("/api/face-settings/preview", json={"key": MAX_DISTANCE, "value": 0.35}).status_code == 409
+
+
+def test_failed_features_read_on_3x_blocks_admin_writes(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.fail_routes = {"/api/server/features"}
+    body = make_app(tmp_path, stub)[0].get("/api/face-settings").json()
+    assert "could not be read" in setting(body, MAX_DISTANCE)["write_block"]
+    assert any("feature flags" in error for error in body["errors"])
+
+
+def test_unreadable_settings_file_is_never_overwritten(tmp_path: Path) -> None:
+    import os
+
+    client, config_dir = make_app(tmp_path, make_stub())
+    path = config_dir / "settings.json"
+    path.write_text('{"merge_chunk_size": "many"}', encoding="utf-8")
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    status = client.get("/api/status").json()
+    assert "could not be read" in status["tool"]["settings_error"]
+    response = client.put("/api/settings", json={"allow_immich_config_writes": False})
+    assert response.status_code == 409
+    assert path.read_text(encoding="utf-8") == '{"merge_chunk_size": "many"}'
+
+
+def test_older_settings_file_with_extra_keys_still_loads(tmp_path: Path) -> None:
+    client, config_dir = make_app(tmp_path, make_stub())
+    path = config_dir / "settings.json"
+    # The store has not read the file yet, so its first read is this content.
+    path.write_text('{"merge_chunk_size": 1000, "retired": 1}', encoding="utf-8")
+    status = client.get("/api/status").json()
+    assert status["tool"]["settings_error"] is None
+    assert status["settings"]["merge_chunk_size"] == 1000

@@ -14,7 +14,7 @@ export interface KeyStatus {
 }
 
 export interface Status {
-  tool: { version: string; config_dir: string };
+  tool: { version: string; config_dir: string; settings_error: string | null };
   settings: Settings;
   immich: {
     url: string | null;

@@ -81,6 +81,7 @@ function ToolCard({ status }: { status: Status }) {
     <Card title="Tool">
       <Row label="Version">{tool.version}</Row>
       <Row label="Config directory">{tool.config_dir}</Row>
+      {tool.settings_error !== null && <Note>{tool.settings_error}</Note>}
       <Row label="Dry-run">{settings.dry_run ? "on" : "off"}</Row>
       <Row label="Distance cap">{settings.default_distance_cap}</Row>
       <Row label="Merge chunk size">{settings.merge_chunk_size}</Row>
