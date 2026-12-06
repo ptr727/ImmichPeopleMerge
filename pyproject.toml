@@ -12,6 +12,7 @@ dependencies = [
     "psycopg[binary]",
     "pydantic",
     "numpy",
+    "pillow>=13.0.0",
 ]
 
 [dependency-groups]

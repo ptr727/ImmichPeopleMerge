@@ -6,13 +6,26 @@ change to a locked field, and 3.4.2 refuses every PUT while a config file is in 
 """
 
 import copy
+import io
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import httpx
+import numpy as np
+
+from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, PersonRecord
+from immich_people_merge.synthetic import Corpus
+from immich_people_merge.synthetic_images import render_asset
+
+# Long edge in pixels per thumbnail size; fullsize is the original size and is served through a redirect.
+THUMBNAIL_EDGES = {"thumbnail": 250, "preview": 1440}
+IMAGE_TYPE = "image/jpeg"
+_ASSET_ROUTE = re.compile(r"/api/assets/([^/]+)/(thumbnail|original)")
+_FACE_ROUTE = re.compile(r"/api/faces/([^/]+)")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "machineLearning": {
@@ -46,6 +59,67 @@ class KeyRecord:
 
 
 @dataclass
+class StubPerson:
+    """One mutable person of the stub's library."""
+
+    name: str | None
+    is_hidden: bool
+    feature_face_id: str | None
+
+
+@dataclass
+class Library:
+    """The people, faces, and photos a stub serves, mutable through merge and face reassignment."""
+
+    corpus: Corpus
+    people: dict[str, StubPerson]
+    face_person: dict[str, str | None]
+    asset_rows: dict[str, int]
+    asset_sizes: dict[str, tuple[int, int]]
+
+    @classmethod
+    def from_corpus(cls, corpus: Corpus) -> Library:
+        faces = corpus.faces
+        people: dict[str, StubPerson] = {}
+        feature: dict[str, str] = {}
+        for face_id in faces.face_ids:
+            person_id = corpus.assignments.face_person.get(face_id)
+            if person_id is not None:
+                feature.setdefault(person_id, face_id)
+        for person in corpus.assignments.people:
+            people[person.id] = StubPerson(person.name, person.is_hidden, feature.get(person.id))
+        asset_rows = {asset.id: row for row, asset in enumerate(faces.assets)}
+        _, first = np.unique(faces.face_asset, return_index=True)
+        asset_sizes = {
+            faces.assets[int(faces.face_asset[row])].id: (
+                int(faces.image_sizes[row][0]),
+                int(faces.image_sizes[row][1]),
+            )
+            for row in first
+        }
+        return cls(corpus, people, dict(corpus.assignments.face_person), asset_rows, asset_sizes)
+
+
+class _LibrarySource:
+    """A `FaceSource` whose assignments are the stub's current state, as Postgres would show Immich's."""
+
+    def __init__(self, stub: StubImmich, library: Library) -> None:
+        self._stub = stub
+        self._library = library
+
+    def load_faces(self) -> FaceSnapshot:
+        return self._library.corpus.faces
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        with self._stub.lock:
+            people = [
+                PersonRecord(person_id, person.name, person.is_hidden, person.feature_face_id)
+                for person_id, person in self._library.people.items()
+            ]
+            return AssignmentSnapshot(people=people, face_person=dict(self._library.face_person))
+
+
+@dataclass
 class StubImmich:
     """In-memory Immich state behind an httpx transport."""
 
@@ -71,12 +145,26 @@ class StubImmich:
     unreachable_after_put: bool = False
     # Seconds each PUT takes, so two writes can overlap.
     put_delay: float = 0.0
+    # The people, faces, and photos behind the people, faces, merge, and image routes.
+    library: Library | None = None
+    # Person ids that answer a merge with error "unknown" and stay unmerged.
+    merge_fail_ids: set[str] = field(default_factory=set[str])
+    # Seconds each merge takes, so two calls can overlap.
+    merge_delay: float = 0.0
+    # Asset ids whose image routes answer HTTP 500.
+    image_fail_ids: set[str] = field(default_factory=set[str])
     lock: threading.Lock = field(default_factory=threading.Lock)
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     @property
     def is_v4(self) -> bool:
         return self.version[0] >= 4
+
+    def face_source(self) -> FaceSource:
+        """A face source over the library; its assignments follow every merge the stub has applied."""
+        if self.library is None:
+            raise ValueError("the stub has no library")
+        return _LibrarySource(self, self.library)
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -115,6 +203,9 @@ class StubImmich:
             )
         if request.url.path in self.fail_routes:
             return _error(500, "Internal server error")
+        library_response = self._library_route(request, record)
+        if library_response is not None:
+            return library_response
         handler = handlers.get(route)
         if handler is None:
             return _error(404, f"Cannot {request.method} {request.url.path}")
@@ -131,6 +222,95 @@ class StubImmich:
         if self.drop_put_answer:
             raise httpx.ReadTimeout("stub dropped the answer", request=request)
         return response
+
+    def _library_route(self, request: httpx.Request, record: KeyRecord) -> httpx.Response | None:
+        """The routes over the library, or None for a request that is not one of them."""
+        if self.library is None:
+            return None
+        path, method = request.url.path, request.method
+        if (method, path) == ("POST", "/api/people/merge"):
+            return self._perm(record, "person.merge", lambda: self._merge(request))
+        face_route = _FACE_ROUTE.fullmatch(path)
+        if method == "PUT" and face_route:
+            return self._perm(record, "face.update", lambda: self._reassign(face_route[1], request))
+        asset_route = _ASSET_ROUTE.fullmatch(path)
+        if method == "GET" and asset_route:
+            permission = "asset.view" if asset_route[2] == "thumbnail" else "asset.download"
+            return self._perm(record, permission, lambda: self._image(asset_route[1], asset_route[2], request))
+        return None
+
+    def _merge(self, request: httpx.Request) -> httpx.Response:
+        assert self.library is not None
+        time.sleep(self.merge_delay)
+        body = json.loads(request.content)
+        ids = body.get("ids") if isinstance(body, dict) else None
+        if not isinstance(ids, list) or not all(isinstance(item, str) for item in cast("list[object]", ids)):
+            return _error(400, "Validation failed")
+        wanted = cast("list[str]", ids)
+        if len(wanted) < 2:
+            return _error(400, "At least two people are required for merging")
+        if len(set(wanted)) != len(wanted):
+            return _error(400, "Cannot merge a person into themselves")
+        with self.lock:
+            library = self.library
+            target = library.people.get(wanted[0])
+            if target is None:
+                return _error(400, "Not found or no person.update access")
+            results: list[dict[str, Any]] = [{"id": wanted[0], "success": True}]
+            for source_id in wanted[1:]:
+                source = library.people.get(source_id)
+                if source is None:
+                    results.append({"id": source_id, "success": False, "error": "not_found"})
+                elif source_id in self.merge_fail_ids:
+                    results.append({"id": source_id, "success": False, "error": "unknown"})
+                else:
+                    for face_id, person_id in library.face_person.items():
+                        if person_id == source_id:
+                            library.face_person[face_id] = wanted[0]
+                    # The target keeps its own name, and its feature face is never touched.
+                    if not target.name and source.name:
+                        target.name = source.name
+                    del library.people[source_id]
+                    results.append({"id": source_id, "success": True})
+            return _ok(results)
+
+    def _reassign(self, person_id: str, request: httpx.Request) -> httpx.Response:
+        assert self.library is not None
+        body = json.loads(request.content)
+        face_id = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(face_id, str):
+            return _error(400, "Validation failed")
+        with self.lock:
+            library = self.library
+            person = library.people.get(person_id)
+            if person is None:
+                return _error(400, "Not found or no person.update access")
+            if face_id not in library.face_person:
+                return _error(400, "Not found or no face.update access")
+            library.face_person[face_id] = person_id
+            return _ok({"id": person_id, "name": person.name or "", "isHidden": person.is_hidden, "thumbnailPath": ""})
+
+    def _image(self, asset_id: str, route: str, request: httpx.Request) -> httpx.Response:
+        assert self.library is not None
+        size = request.url.params.get("size", "thumbnail")
+        if route == "thumbnail" and size not in (*THUMBNAIL_EDGES, "fullsize"):
+            return _error(400, "Validation failed")
+        with self.lock:
+            dimensions = self.library.asset_sizes.get(asset_id)
+            row = self.library.asset_rows.get(asset_id)
+        if dimensions is None or row is None:
+            return _error(400, "Not found or no asset.view access")
+        if asset_id in self.image_fail_ids:
+            return _error(500, "Internal server error")
+        if route == "thumbnail" and size == "fullsize":
+            return httpx.Response(302, headers={"location": f"/api/assets/{asset_id}/original"})
+        width, height = dimensions
+        if route == "thumbnail":
+            scale = THUMBNAIL_EDGES[size] / max(width, height)
+            width, height = max(1, round(width * scale)), max(1, round(height * scale))
+        out = io.BytesIO()
+        render_asset(self.library.corpus, row, width, height).save(out, "JPEG", quality=80)
+        return httpx.Response(200, content=out.getvalue(), headers={"content-type": IMAGE_TYPE})
 
     def _key_info(self, record: KeyRecord) -> httpx.Response:
         if not self.report_permissions:

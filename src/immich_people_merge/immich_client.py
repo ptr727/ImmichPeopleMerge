@@ -1,11 +1,17 @@
 """The only module that knows Immich REST routes."""
 
+import uuid
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import httpx
 
 TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+IMAGE_SIZES = ("thumbnail", "preview", "fullsize")
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+MAX_REDIRECTS = 3
 
 
 class ImmichError(Exception):
@@ -28,6 +34,34 @@ class KeyInfo:
     permissions: list[str] | None = field(default=None)
 
 
+@dataclass(frozen=True)
+class BulkIdResult:
+    """One entry of a merge answer: the person id, whether it merged, and Immich's error word when it did not."""
+
+    id: str
+    success: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ImageBytes:
+    """A fetched image and its content type."""
+
+    content: bytes
+    content_type: str
+
+
+def check_uuid(value: str, what: str) -> str:
+    """Return the canonical lowercase form of a UUID; no other text may reach a route path."""
+    try:
+        parsed = str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError) as error:
+        raise ValueError(f"{what} is not a UUID") from error
+    if parsed != value.lower():
+        raise ValueError(f"{what} is not a UUID")
+    return parsed
+
+
 class ImmichClient:
     """Thin Immich client; every route the tool calls is named here and nowhere else."""
 
@@ -47,19 +81,86 @@ class ImmichClient:
             response = self._http.request(method, path, json=body)
         except httpx.HTTPError as error:
             raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
-        if response.status_code == 401:
-            raise ImmichError("Immich rejected the API key (HTTP 401)", 401)
-        if response.status_code == 403:
-            # A 403 names the missing permission or the admin requirement, which the user needs to fix the key.
-            raise ImmichError(f"Immich refused {path} for this API key (HTTP 403){_reason(response)}", 403)
-        if response.status_code != 200:
-            raise ImmichError(
-                f"Immich answered HTTP {response.status_code} for {path}{_reason(response)}", response.status_code
-            )
+        _raise_for_status(response, path)
         try:
             return response.json()
         except ValueError as error:
             raise ImmichError(f"Immich returned invalid JSON for {path}") from error
+
+    @contextmanager
+    def _open_image(self, asset_id: str, size: str) -> Generator[httpx.Response]:
+        """Stream an asset image, following redirects that stay on Immich's own origin."""
+        asset = check_uuid(asset_id, "asset id")
+        if size not in IMAGE_SIZES:
+            raise ValueError(f"size must be one of {', '.join(IMAGE_SIZES)}")
+        path = f"/api/assets/{asset}/thumbnail"
+        origin = self._http.base_url
+        request = self._http.build_request(
+            "GET", path, params={"size": size, "edited": "false"}, headers={"Accept": "image/*"}
+        )
+        for _ in range(MAX_REDIRECTS + 1):
+            try:
+                response = self._http.send(request, stream=True)
+            except httpx.HTTPError as error:
+                raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
+            if response.status_code not in REDIRECT_STATUSES:
+                break
+            location = response.headers.get("location")
+            response.close()
+            if not location:
+                raise ImmichError(f"Immich redirected {path} without a location")
+            target = request.url.join(location)
+            if (target.scheme, target.host, target.port) != (origin.scheme, origin.host, origin.port):
+                raise ImmichError(f"Immich redirected {path} to another origin, which is refused")
+            request = self._http.build_request("GET", target, headers={"Accept": "image/*"})
+        else:
+            raise ImmichError(f"Immich redirected {path} too many times")
+        try:
+            _raise_for_status(response, request.url.path, read=True)
+            yield response
+        finally:
+            response.close()
+
+    def asset_image(self, asset_id: str, size: str) -> ImageBytes:
+        """Fetch the unedited image of an asset at one size; only HTTP 200 counts as an image."""
+        with self._open_image(asset_id, size) as response:
+            try:
+                content = response.read()
+            except httpx.HTTPError as error:
+                raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
+            return ImageBytes(content, response.headers.get("content-type", "application/octet-stream"))
+
+    @contextmanager
+    def stream_asset_image(self, asset_id: str, size: str) -> Generator[tuple[str, Iterator[bytes]]]:
+        """Yield the content type and the body chunks of an asset image without holding the whole image."""
+        with self._open_image(asset_id, size) as response:
+            yield response.headers.get("content-type", "application/octet-stream"), response.iter_bytes()
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        """Merge every id after the first into the first; the answer lists each id in input order."""
+        checked = [check_uuid(item, "person id") for item in ids]
+        result = self._request("POST", "/api/people/merge", {"ids": checked})
+        if not isinstance(result, list):
+            raise ImmichError("Immich returned an unexpected body for /api/people/merge")
+        answers: list[BulkIdResult] = []
+        for item in cast("list[object]", result):
+            if not isinstance(item, dict):
+                raise ImmichError("Immich returned an unexpected body for /api/people/merge")
+            row = cast("dict[str, Any]", item)
+            person, success, error = row.get("id"), row.get("success"), row.get("error")
+            if (
+                not isinstance(person, str)
+                or not isinstance(success, bool)
+                or not (error is None or isinstance(error, str))
+            ):
+                raise ImmichError("Immich returned an unexpected body for /api/people/merge")
+            answers.append(BulkIdResult(person, success, error))
+        return answers
+
+    def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
+        """Put one face on a person. The path names the person and the body names the face."""
+        person = check_uuid(person_id, "person id")
+        return self._object("PUT", f"/api/faces/{person}", {"id": check_uuid(face_id, "face id")})
 
     def _object(self, method: str, path: str, body: object = None) -> dict[str, Any]:
         result = self._request(method, path, body)
@@ -129,6 +230,22 @@ class ImmichClient:
         if not isinstance(result, list):
             raise ImmichError("Immich returned an unexpected body for /api/queues")
         return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
+
+
+def _raise_for_status(response: httpx.Response, path: str, *, read: bool = False) -> None:
+    """Raise the readable error for any status but 200; a streamed body is read first so its reason is known."""
+    if response.status_code == 200:
+        return
+    if read:
+        response.read()
+    if response.status_code == 401:
+        raise ImmichError("Immich rejected the API key (HTTP 401)", 401)
+    if response.status_code == 403:
+        # A 403 names the missing permission or the admin requirement, which the user needs to fix the key.
+        raise ImmichError(f"Immich refused {path} for this API key (HTTP 403){_reason(response)}", 403)
+    raise ImmichError(
+        f"Immich answered HTTP {response.status_code} for {path}{_reason(response)}", response.status_code
+    )
 
 
 def _reason(response: httpx.Response) -> str:

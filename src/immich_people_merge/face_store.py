@@ -27,6 +27,7 @@ class PersonRecord:
     id: str
     name: str | None
     is_hidden: bool
+    feature_face_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,7 +129,7 @@ class FaceStore:
                 continue
             face_person[self.face_index[face_id]] = person_index[person_id]
         self.people: list[PersonRecord] = [
-            PersonRecord(person.id, person.name or None, person.is_hidden) for person in people
+            PersonRecord(person.id, person.name or None, person.is_hidden, person.feature_face_id) for person in people
         ]
         self.person_index: dict[str, int] = person_index
         self.face_person: IntMatrix = face_person
