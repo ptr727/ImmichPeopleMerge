@@ -1,20 +1,30 @@
-"""FastAPI application: health, status, and the built frontend."""
+"""FastAPI application: health, status, the workbench routes, images, and the built frontend."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any, Protocol
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Literal, Protocol
 
-from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from immich_people_merge import face_settings, get_version
 from immich_people_merge.config import Environment, SettingsFileError, SettingsStore
 from immich_people_merge.face_settings import Gates, SettingsClient, WriteRefused
-from immich_people_merge.immich_client import ImmichClient, ImmichError, KeyInfo, has_permission
+from immich_people_merge.immich_client import ImageBytes, ImmichClient, ImmichError, KeyInfo, has_permission
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
+from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, crop_face
 from immich_people_merge.state import config_changes, record_settings_change
+from immich_people_merge.workbench import NotReady, PersonRow, StoreStatus, UnknownIdError, Workbench
+
+NO_FACE_SOURCE = "Reading faces from Postgres is not built yet (phase 6)"
+FACE_SIZES = (160, 320)
+FACE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+ASSET_CACHE_CONTROL = "private, max-age=86400"
 
 
 class ImmichApi(SettingsClient, Protocol):
@@ -26,6 +36,14 @@ class ImmichApi(SettingsClient, Protocol):
 
     def api_key_info(self) -> KeyInfo:
         """Return the key's permissions."""
+        ...
+
+    def asset_image(self, asset_id: str, size: str) -> ImageBytes:
+        """Fetch an asset image."""
+        ...
+
+    def stream_asset_image(self, asset_id: str, size: str) -> AbstractContextManager[tuple[str, Iterator[bytes]]]:
+        """Open an asset image as a stream."""
         ...
 
     def close(self) -> None:
@@ -49,6 +67,8 @@ class Dependencies:
     settings: SettingsStore
     client_factory: ClientFactory = _default_client
     database_check: DatabaseCheck = check_database
+    workbench: Workbench = field(default_factory=Workbench)
+    cache_max_bytes: int = CACHE_MAX_BYTES
 
 
 def _key_status(deps: Dependencies, key: str | None) -> dict[str, Any]:
@@ -210,9 +230,49 @@ def update_tool_settings(deps: Dependencies, changes: dict[str, Any]) -> dict[st
     return after.model_dump()
 
 
+def _status_json(status: StoreStatus) -> dict[str, Any]:
+    return {
+        "state": status.state,
+        "error": status.error,
+        "faces": status.faces,
+        "people": status.people,
+        "named_people": status.named_people,
+        "loose_faces": status.loose_faces,
+        "dimension": status.dimension,
+        "assignment_generation": status.assignment_generation,
+    }
+
+
+def _box_json(box: tuple[int, int, int, int]) -> list[int]:
+    return list(box)
+
+
+def _not_found(error: UnknownIdError) -> HTTPException:
+    return HTTPException(status_code=404, detail=f"{error.args[0]} is not in the face store")
+
+
 def create_app(deps: Dependencies) -> FastAPI:
     """Build the app around injected dependencies."""
     app = FastAPI(title="ImmichPeopleMerge", docs_url=None, redoc_url=None)
+    workbench = deps.workbench
+    cache_holder: list[ImageCache] = []
+    cache_lock = threading.Lock()
+
+    def face_cache() -> ImageCache:
+        # The cache directory is created on first use, so an app that never serves a crop never writes to it.
+        with cache_lock:
+            if not cache_holder:
+                cache_holder.append(ImageCache(deps.env.cache_dir / "faces", deps.cache_max_bytes))
+            return cache_holder[0]
+
+    def immich_client() -> ImmichApi:
+        if deps.env.immich_url is None or deps.env.api_key is None:
+            raise HTTPException(status_code=502, detail="IMMICH_URL or the API key is not set")
+        return deps.client_factory(deps.env.immich_url, deps.env.api_key)
+
+    @app.exception_handler(NotReady)
+    def not_ready(_request: Request, error: NotReady) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        return JSONResponse(status_code=503, content={"detail": {"state": error.state, "error": error.error}})
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
@@ -248,6 +308,171 @@ def create_app(deps: Dependencies) -> FastAPI:
     def put_settings(changes: dict[str, Any] = Body(...)) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]  # noqa: B008
         return update_tool_settings(deps, changes)
 
+    @app.get("/api/store")
+    def store_status() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        return _status_json(workbench.status())
+
+    @app.post("/api/refresh")
+    def refresh() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        return _status_json(workbench.refresh())
+
+    @app.get("/api/people")
+    def list_people(  # pyright: ignore[reportUnusedFunction]
+        q: str = "", limit: int = Query(50, ge=1, le=500)
+    ) -> dict[str, Any]:
+        page = workbench.people(q, limit)
+        return {"total": page.total, "people": [_person_json(person) for person in page.people]}
+
+    @app.get("/api/people/{person_id}")
+    def get_person(person_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return _person_json(workbench.person(person_id))
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+
+    @app.get("/api/people/{person_id}/faces")
+    def get_person_faces(  # pyright: ignore[reportUnusedFunction]
+        person_id: str, near: datetime | None = None, limit: int = Query(100, ge=1, le=1000)
+    ) -> dict[str, Any]:
+        try:
+            result = workbench.person_faces(person_id, near, limit)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        return {
+            "person_id": result.person_id,
+            "total": result.total,
+            "faces": [
+                {
+                    "id": face.id,
+                    "asset_id": face.asset_id,
+                    "box": _box_json(face.box),
+                    "image_width": face.image_width,
+                    "image_height": face.image_height,
+                    "photo_date": face.photo_date.isoformat(),
+                }
+                for face in result.faces
+            ],
+        }
+
+    @app.get("/api/candidates")
+    def get_candidates(anchor: str, cap: float | None = None) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        if cap is not None and not 0 < cap <= 1:
+            raise HTTPException(status_code=422, detail="cap must be above 0 and at most 1")
+        used = deps.settings.get().default_distance_cap if cap is None else cap
+        try:
+            result = workbench.search(anchor, used)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return {
+            "anchor_id": result.anchor_id,
+            "cap": result.cap,
+            "method": result.method,
+            "anchor_faces": result.anchor_faces,
+            "candidate_faces": result.candidate_faces,
+            "survivors": result.survivors,
+            "seconds": result.seconds,
+            "assignment_generation": workbench.status().assignment_generation,
+            "candidates": [
+                {
+                    "kind": candidate.kind,
+                    "id": candidate.id,
+                    "person_id": candidate.person_id,
+                    "name": candidate.name,
+                    "is_hidden": candidate.is_hidden,
+                    "face_count": candidate.face_count,
+                    "best_distance": candidate.best_distance,
+                    "best_face": {
+                        "id": candidate.best_face.id,
+                        "asset_id": candidate.best_face.asset_id,
+                        "box": _box_json(candidate.best_face.box),
+                    },
+                    "anchor_face_id": candidate.anchor_face_id,
+                    "in_cap_count": candidate.in_cap_count,
+                    "photo_date": candidate.photo_date.isoformat(),
+                    "co_occurrence": candidate.co_occurrence,
+                }
+                for candidate in result.candidates
+            ],
+        }
+
+    @app.get("/api/assets/{asset_id}/faces")
+    def get_asset_faces(asset_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            result = workbench.asset_faces(asset_id)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        return {
+            "asset_id": result.asset_id,
+            "photo_date": result.photo_date.isoformat(),
+            "faces": [
+                {
+                    "id": face.id,
+                    "box": _box_json(face.box),
+                    "image_width": face.image_width,
+                    "image_height": face.image_height,
+                    "person_id": face.person_id,
+                    "name": face.name,
+                    "is_hidden": face.is_hidden,
+                }
+                for face in result.faces
+            ],
+        }
+
+    @app.get("/img/face/{face_id}")
+    def face_image(face_id: str, s: int = 160) -> Response:  # pyright: ignore[reportUnusedFunction]
+        if s not in FACE_SIZES:
+            raise HTTPException(status_code=422, detail="s must be 160 or 320")
+        try:
+            face = workbench.face(face_id)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        headers = {"Cache-Control": FACE_CACHE_CONTROL}
+        cache = face_cache()
+        key = f"{face.id}-{s}.jpg"
+        cached = cache.get(key)
+        if cached is not None:
+            return Response(cached, media_type="image/jpeg", headers=headers)
+        client = immich_client()
+        try:
+            preview = client.asset_image(face.asset_id, "preview")
+            crop = crop_face(preview.content, face.box, (face.image_width, face.image_height), s)
+        except ImmichError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=502, detail=f"Immich sent an image that cannot be cropped: {error}"
+            ) from error
+        finally:
+            client.close()
+        cache.put(key, crop)
+        return Response(crop, media_type="image/jpeg", headers=headers)
+
+    @app.get("/img/asset/{asset_id}")
+    def asset_image(  # pyright: ignore[reportUnusedFunction]
+        asset_id: str, size: Literal["preview", "fullsize"] = "preview"
+    ) -> Response:
+        # Only assets the store knows are proxied, so the browser cannot make the server fetch an arbitrary asset.
+        if not workbench.has_asset(asset_id):
+            raise HTTPException(status_code=404, detail=f"{asset_id} is not in the face store")
+        client = immich_client()
+        stream = client.stream_asset_image(asset_id, size)
+        try:
+            content_type, chunks = stream.__enter__()
+        except (ImmichError, ValueError) as error:
+            client.close()
+            raise HTTPException(status_code=502, detail=str(error)) from error
+
+        def body() -> Iterator[bytes]:
+            try:
+                yield from chunks
+            finally:
+                stream.__exit__(None, None, None)
+                client.close()
+
+        return StreamingResponse(body(), media_type=content_type, headers={"Cache-Control": ASSET_CACHE_CONTROL})
+
     static_dir = deps.env.static_dir
     if static_dir.is_dir():
         index = static_dir / "index.html"
@@ -266,6 +491,18 @@ def create_app(deps: Dependencies) -> FastAPI:
     return app
 
 
+def _person_json(person: PersonRow) -> dict[str, Any]:
+    return {
+        "id": person.id,
+        "name": person.name,
+        "is_hidden": person.is_hidden,
+        "face_count": person.face_count,
+        "thumbnail_face_id": person.thumbnail_face_id,
+    }
+
+
 def default_app_dependencies(env: Environment) -> Dependencies:
-    """Wire the production dependencies."""
-    return Dependencies(env=env, settings=SettingsStore(env.config_dir))
+    """Wire the production dependencies. There is no face source until PostgresSource exists (phase 6)."""
+    return Dependencies(
+        env=env, settings=SettingsStore(env.config_dir), workbench=Workbench(None, unconfigured_reason=NO_FACE_SOURCE)
+    )

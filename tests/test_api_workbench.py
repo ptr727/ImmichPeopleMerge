@@ -1,0 +1,380 @@
+import io
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+import pytest
+from PIL import Image
+from stub_immich import StubImmich
+from support import KEY, URL, library_stub, make_app
+
+from immich_people_merge.candidates import CandidateEngine
+from immich_people_merge.face_store import FaceStore
+from immich_people_merge.immich_client import ImmichClient
+from immich_people_merge.synthetic import Corpus
+from immich_people_merge.synthetic_images import identity_look
+from immich_people_merge.workbench import Workbench
+
+
+def image_calls(stub: StubImmich) -> int:
+    return sum(1 for request in stub.requests if "/api/assets/" in request.url.path)
+
+
+def test_store_status_and_counts(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    body = client.get("/api/store").json()
+    assert body["state"] == "ready"
+    assert body["faces"] == len(corpus.faces.face_ids)
+    assert body["people"] == len(corpus.assignments.people)
+    assert body["named_people"] == 6
+    assert body["dimension"] == 256
+    assert set(body) == {
+        "state",
+        "error",
+        "faces",
+        "people",
+        "named_people",
+        "loose_faces",
+        "dimension",
+        "assignment_generation",
+    }
+
+
+ROUTES = [
+    "/api/people",
+    "/api/people/x",
+    "/api/people/x/faces",
+    "/api/candidates?anchor=x",
+    "/api/assets/x/faces",
+    "/img/face/x",
+    "/img/asset/x",
+]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_not_ready_answers_503_with_state(tmp_path: Path, corpus: Corpus, route: str) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus), Workbench(None, "reading faces is not built"))
+    response = client.get(route)
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"state": "unconfigured", "error": "reading faces is not built"}}
+    assert client.get("/api/store").json()["error"] == "reading faces is not built"
+    assert client.post("/api/refresh").status_code == 503
+
+
+def test_people_listing_search_and_paging(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    body = client.get("/api/people").json()
+    assert body["total"] == len(corpus.assignments.people)
+    assert len(body["people"]) == 50
+    first = body["people"][0]
+    assert set(first) == {"id", "name", "is_hidden", "face_count", "thumbnail_face_id"}
+    assert first["name"] == "Person 0"
+    assert len(client.get("/api/people?limit=3").json()["people"]) == 3
+    found = client.get("/api/people?q=PERSON 2").json()
+    assert found["total"] >= 1
+    assert all("person 2" in person["name"].lower() for person in found["people"])
+    assert client.get(f"/api/people?q={first['id']}").json()["total"] == 1
+
+
+@pytest.mark.parametrize("limit", [0, 501, -1, "many"])
+def test_people_limit_bounds(tmp_path: Path, corpus: Corpus, limit: object) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    assert client.get(f"/api/people?limit={limit}").status_code == 422
+    assert client.get("/api/people?limit=500").status_code == 200
+    assert client.get("/api/people?limit=1").status_code == 200
+
+
+def test_one_person_and_404(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    person = corpus.largest_person[0]
+    body = client.get(f"/api/people/{person}").json()
+    assert body["id"] == person
+    assert body["name"] == "Person 0"
+    assert client.get("/api/people/nobody").status_code == 404
+    assert client.get("/api/people/nobody/faces").status_code == 404
+
+
+def test_person_faces_default_and_near(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    person = corpus.largest_person[0]
+    body = client.get(f"/api/people/{person}/faces?limit=1000").json()
+    assert body["person_id"] == person
+    assert body["total"] == len(body["faces"])
+    face = body["faces"][0]
+    assert set(face) == {"id", "asset_id", "box", "image_width", "image_height", "photo_date"}
+    assert len(face["box"]) == 4
+    datetime.fromisoformat(face["photo_date"])
+    dates = [item["photo_date"] for item in body["faces"]]
+    assert dates == sorted(dates)
+    near = client.get(f"/api/people/{person}/faces", params={"near": dates[-1], "limit": 2}).json()
+    assert near["faces"][0]["photo_date"] == dates[-1]
+    assert len(near["faces"]) == 2
+    assert near["total"] == body["total"]
+    assert client.get(f"/api/people/{person}/faces?near=yesterday").status_code == 422
+    assert client.get(f"/api/people/{person}/faces?limit=0").status_code == 422
+
+
+def test_candidates_match_the_engine(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    anchor = corpus.largest_person[0]
+    body = client.get("/api/candidates", params={"anchor": anchor, "cap": 0.4}).json()
+    expected = CandidateEngine(FaceStore.from_source(stub.face_source())).search(anchor, 0.4)
+    assert body["anchor_id"] == anchor
+    assert body["cap"] == 0.4
+    assert body["method"] == expected.method
+    assert body["anchor_faces"] == expected.anchor_faces
+    assert body["candidate_faces"] == expected.candidate_faces
+    assert body["survivors"] == expected.survivors
+    assert body["assignment_generation"] == 0
+    assert body["seconds"] >= 0
+    assert len(body["candidates"]) == len(expected.candidates) > 0
+    for row, candidate in zip(body["candidates"], expected.candidates, strict=True):
+        assert row == {
+            "kind": candidate.kind,
+            "id": candidate.id,
+            "person_id": candidate.person_id,
+            "name": candidate.name,
+            "is_hidden": candidate.is_hidden,
+            "face_count": candidate.face_count,
+            "best_distance": candidate.best_distance,
+            "best_face": {
+                "id": candidate.best_face.id,
+                "asset_id": candidate.best_face.asset_id,
+                "box": list(candidate.best_face.box),
+            },
+            "anchor_face_id": candidate.anchor_face_id,
+            "in_cap_count": candidate.in_cap_count,
+            "photo_date": candidate.photo_date.isoformat(),
+            "co_occurrence": candidate.co_occurrence,
+        }
+
+
+def test_candidates_cap_defaults_to_the_setting_and_is_bounded(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    anchor = corpus.largest_person[0]
+    assert client.get("/api/candidates", params={"anchor": anchor}).json()["cap"] == 0.6
+    assert client.get("/api/candidates", params={"anchor": anchor, "cap": 1}).status_code == 200
+    for cap in ("0", "-0.1", "1.01", "2", "abc"):
+        assert client.get("/api/candidates", params={"anchor": anchor, "cap": cap}).status_code == 422
+    assert client.get("/api/candidates").status_code == 422
+    assert client.get("/api/candidates?anchor=nobody").status_code == 404
+
+
+def test_candidates_with_an_unusable_default_cap_are_422(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    assert client.put("/api/settings", json={"default_distance_cap": 3.0}).status_code == 200
+    assert client.get("/api/candidates", params={"anchor": corpus.largest_person[0]}).status_code == 422
+
+
+def test_a_search_sees_a_merge_made_through_immich(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    anchor = corpus.largest_person[0]
+    before = client.get("/api/candidates", params={"anchor": anchor, "cap": 0.6}).json()
+    absorbed = next(row for row in before["candidates"] if row["kind"] == "person")
+    ImmichClient(URL, KEY, transport=stub.transport()).merge_people([anchor, absorbed["person_id"]])
+    after = client.get("/api/candidates", params={"anchor": anchor, "cap": 0.6}).json()
+    assert absorbed["person_id"] not in {row["person_id"] for row in after["candidates"]}
+    assert after["anchor_faces"] == before["anchor_faces"] + absorbed["face_count"]
+    assert after["assignment_generation"] == 1
+
+
+def test_refresh_rereads_assignments(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    assert client.post("/api/refresh").json()["assignment_generation"] == 0
+    people = client.get("/api/people?limit=500").json()["people"]
+    ImmichClient(URL, KEY, transport=stub.transport()).merge_people([people[-1]["id"], people[-2]["id"]])
+    body = client.post("/api/refresh").json()
+    assert body["assignment_generation"] == 1
+    assert body["people"] == len(corpus.assignments.people) - 1
+    assert client.get(f"/api/people/{people[-2]['id']}").status_code == 404
+
+
+def test_asset_faces(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    faces = corpus.faces
+    asset = faces.assets[int(faces.face_asset[0])]
+    body = client.get(f"/api/assets/{asset.id}/faces").json()
+    assert body["asset_id"] == asset.id
+    assert body["photo_date"] == asset.local_datetime.isoformat()
+    ids = {face["id"] for face in body["faces"]}
+    assert faces.face_ids[0] in ids
+    face = next(item for item in body["faces"] if item["id"] == faces.face_ids[0])
+    assert set(face) == {"id", "box", "image_width", "image_height", "person_id", "name", "is_hidden"}
+    assert face["person_id"] == corpus.assignments.face_person[faces.face_ids[0]]
+    assert client.get("/api/assets/nope/faces").status_code == 404
+
+
+def decode(content: bytes) -> Image.Image:
+    return Image.open(io.BytesIO(content)).convert("RGB")
+
+
+def test_face_crop_size_header_and_a_single_immich_fetch(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    face_id = corpus.faces.face_ids[3]
+    response = client.get(f"/img/face/{face_id}")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert decode(response.content).size == (160, 160)
+    fetched = image_calls(stub)
+    assert fetched == 1
+    preview = next(r for r in stub.requests if "/thumbnail" in r.url.path)
+    assert dict(preview.url.params) == {"size": "preview", "edited": "false"}
+    again = client.get(f"/img/face/{face_id}")
+    assert again.content == response.content
+    assert again.headers["cache-control"] == response.headers["cache-control"]
+    assert image_calls(stub) == fetched
+    big = client.get(f"/img/face/{face_id}?s=320")
+    assert decode(big.content).size == (320, 320)
+    assert image_calls(stub) == fetched + 1
+
+
+def test_face_crop_center_is_the_identitys_skin_tone(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    for row in (0, 17, 101, 333):
+        image = decode(client.get(f"/img/face/{corpus.faces.face_ids[row]}").content)
+        skin = identity_look(int(corpus.identity_of_face[row])).skin
+        pixel = image.getpixel((80, 80))
+        assert isinstance(pixel, tuple)
+        assert all(abs(a - b) <= 28 for a, b in zip(pixel, skin, strict=True)), (row, pixel, skin)
+
+
+@pytest.mark.parametrize("size", ["0", "159", "640", "abc"])
+def test_face_crop_size_must_be_known(tmp_path: Path, corpus: Corpus, size: str) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    assert client.get(f"/img/face/{corpus.faces.face_ids[0]}?s={size}").status_code == 422
+
+
+def test_face_crop_unknown_face_is_404_without_an_immich_call(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    assert client.get("/img/face/00000000-0000-4000-8000-0000000000ff").status_code == 404
+    assert client.get("/img/face/..%2F..%2Fetc").status_code == 404
+    assert image_calls(stub) == 0
+
+
+def test_face_crop_immich_failures_are_502(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    face = corpus.faces.face_ids[1]
+    stub.image_fail_ids.add(corpus.faces.assets[int(corpus.faces.face_asset[1])].id)
+    response = client.get(f"/img/face/{face}")
+    assert response.status_code == 502
+    assert "HTTP 500" in response.json()["detail"]
+    stub.image_fail_ids.clear()
+    stub.unreachable = True
+    assert "unreachable" in client.get(f"/img/face/{face}").json()["detail"]
+    assert client.get(f"/img/face/{face}").status_code == 502
+
+
+def test_face_crop_of_an_unreadable_image_is_502(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    stub.handle = lambda _request: httpx.Response(200, content=b"not an image")  # type: ignore[method-assign]
+    client, _ = make_app(tmp_path, stub)
+    response = client.get(f"/img/face/{corpus.faces.face_ids[0]}")
+    assert response.status_code == 502
+    assert "cannot be cropped" in response.json()["detail"]
+
+
+def test_images_need_immich_configured(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus), api_key=None)
+    assert client.get(f"/img/face/{corpus.faces.face_ids[0]}").status_code == 502
+    asset = corpus.faces.assets[0].id
+    assert client.get(f"/img/asset/{asset}").status_code == 502
+
+
+def test_asset_proxy_streams_the_stub_bytes_and_content_type(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    created: list[ImmichClient] = []
+    client, _ = make_app(tmp_path, stub, created=created)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    response = client.get(f"/img/asset/{asset}")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "private, max-age=86400"
+    direct = ImmichClient(URL, KEY, transport=stub.transport()).asset_image(asset, "preview")
+    assert response.content == direct.content
+    assert created[0]._http.is_closed  # pyright: ignore[reportPrivateUsage]
+    full = client.get(f"/img/asset/{asset}?size=fullsize")
+    assert full.status_code == 200
+    assert max(decode(full.content).size) > 1440
+
+
+def test_asset_proxy_refuses_assets_outside_the_store(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    assert client.get("/img/asset/00000000-0000-4000-8000-0000000000ff").status_code == 404
+    assert client.get("/img/asset/..%2Fapi%2Fadmin").status_code == 404
+    assert client.get(f"/img/asset/{corpus.faces.assets[0].id}?size=original").status_code == 422
+    assert image_calls(stub) == 0
+
+
+def test_asset_proxy_immich_failure_is_502_and_closes_the_client(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    created: list[ImmichClient] = []
+    client, _ = make_app(tmp_path, stub, created=created)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    stub.image_fail_ids.add(asset)
+    response = client.get(f"/img/asset/{asset}")
+    assert response.status_code == 502
+    assert "HTTP 500" in response.json()["detail"]
+    assert created[0]._http.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+def test_asset_proxy_without_download_permission_is_502_for_fullsize_only(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus, ["asset.view"]))
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    assert client.get(f"/img/asset/{asset}").status_code == 200
+    response = client.get(f"/img/asset/{asset}?size=fullsize")
+    assert response.status_code == 502
+    assert "asset.download" in response.json()["detail"]
+
+
+def test_img_routes_win_over_the_spa_fallback(tmp_path: Path, corpus: Corpus) -> None:
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<html>index</html>", encoding="utf-8")
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    assert client.get("/img/face/00000000-0000-4000-8000-0000000000ff").status_code == 404
+    assert client.get("/img/face/00000000-0000-4000-8000-0000000000ff").headers["content-type"] == "application/json"
+    assert client.get("/some/route").text == "<html>index</html>"
+    assert client.get(f"/img/face/{corpus.faces.face_ids[0]}").headers["content-type"] == "image/jpeg"
+
+
+def test_cache_directory_is_created_on_first_crop_only(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    client.get("/api/people")
+    assert not (tmp_path / "cache").exists()
+    client.get(f"/img/face/{corpus.faces.face_ids[0]}")
+    assert (tmp_path / "cache" / "faces").is_dir()
+
+
+def test_the_cache_bound_is_applied_to_crops(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus), cache_max_bytes=20_000)
+    for face in corpus.faces.face_ids[:30]:
+        assert client.get(f"/img/face/{face}").status_code == 200
+    assert sum(path.stat().st_size for path in (tmp_path / "cache" / "faces").iterdir()) <= 20_000
+
+
+def test_every_workbench_route_uses_the_main_key(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub, admin_api_key="admin-key")
+    client.get(f"/img/face/{corpus.faces.face_ids[0]}")
+    client.get(f"/img/asset/{corpus.faces.assets[0].id}")
+    keys = {request.headers["x-api-key"] for request in stub.requests}
+    assert keys == {KEY}
+
+
+def test_production_wiring_has_no_face_source_yet(tmp_path: Path) -> None:
+    from support import make_env
+
+    from immich_people_merge.api import default_app_dependencies
+
+    deps = default_app_dependencies(make_env(tmp_path))
+    status = deps.workbench.status()
+    assert status.state == "unconfigured"
+    assert status.error == "Reading faces from Postgres is not built yet (phase 6)"

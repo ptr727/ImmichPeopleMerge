@@ -42,3 +42,21 @@ def test_interrupt_exits_130(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr(uvicorn, "run", interrupt)
     assert main([]) == 130
+
+
+def test_main_starts_the_workbench(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    apps: list[FastAPI] = []
+    monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_kwargs: apps.append(app))  # pyright: ignore[reportUnknownLambdaType]
+    started: list[bool] = []
+    from immich_people_merge.workbench import Workbench
+
+    original = Workbench.start
+    monkeypatch.setattr(Workbench, "start", lambda self: (started.append(True), original(self))[1])
+    assert main([]) == 0
+    assert started == [True]
+    body = TestClient(apps[0]).get("/api/store").json()
+    assert body["state"] == "unconfigured"

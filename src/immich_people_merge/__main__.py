@@ -27,7 +27,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     build_parser().parse_args(argv)
     env = load_environment()
     open_state(env.config_dir).close()
-    app = create_app(default_app_dependencies(env))
+    deps = default_app_dependencies(env)
+    deps.workbench.start()
+    app = create_app(deps)
     try:
         uvicorn.run(app, host="0.0.0.0", port=env.port, log_level="info")
     except KeyboardInterrupt:

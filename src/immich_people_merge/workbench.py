@@ -1,0 +1,344 @@
+"""The face store and candidate engine behind one lock, with the reads the HTTP API serializes.
+
+The store and the engine are not thread-safe.
+FastAPI runs its sync endpoints on a thread pool, so every access to either goes through the one lock held here.
+"""
+
+import threading
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, cast
+
+import numpy as np
+from numpy.typing import NDArray
+
+from immich_people_merge.candidates import CandidateEngine, SearchResult
+from immich_people_merge.face_store import LOOSE, FaceSource, FaceStore, PersonRecord
+
+State = Literal["unconfigured", "loading", "ready", "error"]
+MICROSECOND = np.timedelta64(1, "us")
+
+
+class NotReady(Exception):  # noqa: N818 - the name is the API's vocabulary for a store that is not ready
+    """A call needing the store came before the store was ready."""
+
+    def __init__(self, state: State, error: str | None) -> None:
+        super().__init__(f"The face store is {state}" + (f": {error}" if error else ""))
+        self.state: State = state
+        self.error = error
+
+
+class UnknownIdError(KeyError):
+    """A person, face, or asset id that is not in the store."""
+
+
+@dataclass(frozen=True)
+class StoreStatus:
+    """The state of the workbench and, once ready, what it holds."""
+
+    state: State
+    error: str | None
+    faces: int = 0
+    people: int = 0
+    named_people: int = 0
+    loose_faces: int = 0
+    dimension: int = 0
+    assignment_generation: int = 0
+
+
+@dataclass(frozen=True)
+class PersonRow:
+    id: str
+    name: str | None
+    is_hidden: bool
+    face_count: int
+    thumbnail_face_id: str | None
+
+
+@dataclass(frozen=True)
+class FaceRow:
+    id: str
+    asset_id: str
+    box: tuple[int, int, int, int]
+    image_width: int
+    image_height: int
+    photo_date: datetime
+
+
+@dataclass(frozen=True)
+class AssetFace:
+    id: str
+    box: tuple[int, int, int, int]
+    image_width: int
+    image_height: int
+    person_id: str | None
+    name: str | None
+    is_hidden: bool
+
+
+@dataclass(frozen=True)
+class AssetFaces:
+    asset_id: str
+    photo_date: datetime
+    faces: tuple[AssetFace, ...]
+
+
+@dataclass(frozen=True)
+class PeoplePage:
+    total: int
+    people: tuple[PersonRow, ...]
+
+
+@dataclass(frozen=True)
+class PersonFaces:
+    person_id: str
+    total: int
+    faces: tuple[FaceRow, ...]
+
+
+class Workbench:
+    """Owns an optional face source, the store built from it, and the engine over the store."""
+
+    def __init__(self, source: FaceSource | None = None, unconfigured_reason: str | None = None) -> None:
+        self._source = source
+        self._lock = threading.Lock()
+        self._settled = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._store: FaceStore | None = None
+        self._engine: CandidateEngine | None = None
+        self._state: State = "unconfigured"
+        self._error: str | None = unconfigured_reason if source is None else None
+        self._status = StoreStatus(self._state, self._error)
+        self._asset_index: dict[str, int] = {}
+        self._asset_us: NDArray[np.int64] = np.empty(0, dtype=np.int64)
+        self._asset_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._asset_starts: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._derived_generation = -1
+        self._people_order: list[int] = []
+        self._first_face: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        if source is None:
+            self._settled.set()
+
+    def status(self) -> StoreStatus:
+        """The current state and counts. It never waits for a search, so progress can be shown during one."""
+        return self._status
+
+    def start(self) -> None:
+        """Load on a background thread. Without a source, or while loading, this does nothing."""
+        if self._source is None or self._state in ("loading", "ready"):
+            return
+        self._set_state("loading", None)
+        self._settled.clear()
+        self._thread = threading.Thread(target=self._load, name="face-store-load", daemon=True)
+        self._thread.start()
+
+    def load(self) -> StoreStatus:
+        """Load in the calling thread and return the resulting status. A failure becomes the error state."""
+        if self._source is None or self._state in ("loading", "ready"):
+            return self._status
+        self._set_state("loading", None)
+        self._settled.clear()
+        self._load()
+        return self._status
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until the state is no longer loading; False when the timeout ran out first."""
+        return self._settled.wait(timeout)
+
+    def _set_state(self, state: State, error: str | None) -> None:
+        self._state = state
+        self._error = error
+        self._status = StoreStatus(state, error)
+
+    def _load(self) -> None:
+        assert self._source is not None
+        try:
+            store = FaceStore.from_source(self._source)
+            engine = CandidateEngine(store)
+            with self._lock:
+                self._store, self._engine = store, engine
+                self._asset_index = {asset.id: row for row, asset in enumerate(store.assets)}
+                self._asset_us = np.array(
+                    [np.datetime64(asset.local_datetime, "us") for asset in store.assets], dtype="datetime64[us]"
+                ).astype(np.int64)
+                self._asset_order = np.argsort(store.face_asset, kind="stable")
+                self._asset_starts = np.searchsorted(
+                    store.face_asset[self._asset_order], np.arange(len(store.assets) + 1)
+                ).astype(np.intp)
+                self._derived_generation = -1
+                self._publish(store)
+        except Exception as error:  # any load failure is shown to the user as the error state
+            self._set_state("error", f"{type(error).__name__}: {error}"[:500])
+        finally:
+            self._settled.set()
+
+    def _publish(self, store: FaceStore) -> None:
+        """Publish the ready status with counts. Caller holds the lock."""
+        self._state, self._error = "ready", None
+        self._status = StoreStatus(
+            state="ready",
+            error=None,
+            faces=len(store.face_ids),
+            people=len(store.people),
+            named_people=sum(1 for person in store.people if person.name is not None),
+            loose_faces=int((store.face_person == LOOSE).sum()),
+            dimension=store.dimension,
+            assignment_generation=store.assignment_generation,
+        )
+
+    def _ready(self) -> tuple[FaceStore, CandidateEngine]:
+        """The store and engine, or NotReady. Caller holds the lock."""
+        if self._store is None or self._engine is None or self._state != "ready":
+            raise NotReady(self._state, self._error)
+        return self._store, self._engine
+
+    def _reread(self, store: FaceStore) -> None:
+        assert self._source is not None
+        store.apply_assignments(self._source.load_assignments())
+        if store.assignment_generation != self._status.assignment_generation:
+            self._publish(store)
+
+    def refresh(self) -> StoreStatus:
+        """Re-read the person assignments, which change whenever Immich merges people."""
+        with self._lock:
+            store, _ = self._ready()
+            self._reread(store)
+            return self._status
+
+    def search(self, anchor_id: str, cap: float) -> SearchResult:
+        """Re-read assignments and search, as one step, so the answer matches Immich as of this call."""
+        with self._lock:
+            store, engine = self._ready()
+            self._reread(store)
+            try:
+                return engine.search(anchor_id, cap)
+            except KeyError as error:
+                raise UnknownIdError(anchor_id) from error
+
+    def _derive(self, store: FaceStore) -> None:
+        """Per-generation tables for listing people. Caller holds the lock."""
+        if self._derived_generation == store.assignment_generation:
+            return
+        counts = store.person_face_counts
+        people = store.people
+        present = [row for row in range(len(people)) if counts[row] > 0]
+        named = sorted((row for row in present if people[row].name is not None), key=lambda r: _name_key(people[r], r))
+        unnamed = sorted(
+            (row for row in present if people[row].name is None), key=lambda r: (-int(counts[r]), people[r].id)
+        )
+        self._people_order = named + unnamed
+        first = np.full(len(people), -1, dtype=np.intp)
+        assigned = np.flatnonzero(store.face_person != LOOSE)
+        if assigned.size:
+            rows, index = np.unique(store.face_person[assigned], return_index=True)
+            first[rows] = assigned[index]
+        self._first_face = first
+        self._derived_generation = store.assignment_generation
+
+    def _person_row(self, store: FaceStore, row: int) -> PersonRow:
+        person = store.people[row]
+        thumbnail = person.feature_face_id if person.feature_face_id in store.face_index else None
+        if thumbnail is None and self._first_face[row] >= 0:
+            thumbnail = store.face_ids[int(self._first_face[row])]
+        return PersonRow(person.id, person.name, person.is_hidden, int(store.person_face_counts[row]), thumbnail)
+
+    def people(self, query: str = "", limit: int = 50) -> PeoplePage:
+        """People with at least one face, named first by name then unnamed by face count, filtered by query."""
+        with self._lock:
+            store, _ = self._ready()
+            self._derive(store)
+            needle = query.strip().casefold()
+            rows = self._people_order
+            if needle:
+                rows = [
+                    row
+                    for row in rows
+                    if store.people[row].id.startswith(needle) or needle in (store.people[row].name or "").casefold()
+                ]
+            return PeoplePage(len(rows), tuple(self._person_row(store, row) for row in rows[:limit]))
+
+    def person(self, person_id: str) -> PersonRow:
+        with self._lock:
+            store, _ = self._ready()
+            self._derive(store)
+            row = store.person_index.get(person_id)
+            if row is None:
+                raise UnknownIdError(person_id)
+            return self._person_row(store, row)
+
+    def _face_row(self, store: FaceStore, row: int) -> FaceRow:
+        asset = store.assets[int(store.face_asset[row])]
+        return FaceRow(
+            id=store.face_ids[row],
+            asset_id=asset.id,
+            box=_box(store, row),
+            image_width=int(store.image_sizes[row][0]),
+            image_height=int(store.image_sizes[row][1]),
+            photo_date=asset.local_datetime,
+        )
+
+    def person_faces(self, person_id: str, near: datetime | None = None, limit: int = 100) -> PersonFaces:
+        """A person's faces by date ascending, or by distance in time from `near` when given."""
+        with self._lock:
+            store, _ = self._ready()
+            person_row = store.person_index.get(person_id)
+            if person_row is None:
+                raise UnknownIdError(person_id)
+            rows = np.flatnonzero(store.face_person == person_row)
+            times = self._asset_us[store.face_asset[rows]]
+            if near is not None:
+                anchor = int((np.datetime64(near.replace(tzinfo=None), "us") - np.datetime64(0, "us")) // MICROSECOND)
+                keys = np.abs(times - anchor)
+            else:
+                keys = times
+            order = np.lexsort((rows, keys))
+            page = rows[order][:limit]
+            return PersonFaces(person_id, int(rows.size), tuple(self._face_row(store, int(row)) for row in page))
+
+    def asset_faces(self, asset_id: str) -> AssetFaces:
+        """Every face on an asset with its person, including loose faces."""
+        with self._lock:
+            store, _ = self._ready()
+            asset_row = self._asset_index.get(asset_id)
+            if asset_row is None:
+                raise UnknownIdError(asset_id)
+            rows = self._asset_order[self._asset_starts[asset_row] : self._asset_starts[asset_row + 1]]
+            faces: list[AssetFace] = []
+            for row in cast("list[int]", rows.tolist()):
+                person_row = int(store.face_person[row])
+                person: PersonRecord | None = store.people[person_row] if person_row != LOOSE else None
+                faces.append(
+                    AssetFace(
+                        id=store.face_ids[row],
+                        box=_box(store, row),
+                        image_width=int(store.image_sizes[row][0]),
+                        image_height=int(store.image_sizes[row][1]),
+                        person_id=person.id if person else None,
+                        name=person.name if person else None,
+                        is_hidden=person.is_hidden if person else False,
+                    )
+                )
+            return AssetFaces(asset_id, store.assets[asset_row].local_datetime, tuple(faces))
+
+    def face(self, face_id: str) -> FaceRow:
+        """One face's asset, box, and image size."""
+        with self._lock:
+            store, _ = self._ready()
+            row = store.face_index.get(face_id)
+            if row is None:
+                raise UnknownIdError(face_id)
+            return self._face_row(store, row)
+
+    def has_asset(self, asset_id: str) -> bool:
+        with self._lock:
+            self._ready()
+            return asset_id in self._asset_index
+
+
+def _name_key(person: PersonRecord, row: int) -> tuple[str, str, int]:
+    return ((person.name or "").casefold(), person.id, row)
+
+
+def _box(store: FaceStore, row: int) -> tuple[int, int, int, int]:
+    box = store.boxes[row]
+    return int(box[0]), int(box[1]), int(box[2]), int(box[3])
