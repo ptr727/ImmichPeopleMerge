@@ -71,18 +71,36 @@ def test_merge_validation_errors(corpus: Corpus) -> None:
     assert caught.value.status == 400
     with pytest.raises(ImmichError, match="Cannot merge a person into themselves"):
         client(stub).merge_people([a, b, a])
-    with pytest.raises(ImmichError, match="Not found"):
-        client(stub).merge_people(["00000000-0000-4000-8000-0000000000ff", a])
 
 
-def test_merge_unknown_source_is_not_found_and_others_still_merge(corpus: Corpus) -> None:
+def test_merge_unknown_source_is_no_permission_and_others_still_merge(corpus: Corpus) -> None:
     stub = library_stub(corpus)
     assert stub.library is not None
     target, source = unnamed(stub, 2)
     ghost = "00000000-0000-4000-8000-0000000000ff"
     results = client(stub).merge_people([target, ghost, source])
-    assert results == [BulkIdResult(target, True), BulkIdResult(ghost, False, "not_found"), BulkIdResult(source, True)]
+    assert results == [
+        BulkIdResult(target, True),
+        BulkIdResult(ghost, False, "no_permission"),
+        BulkIdResult(source, True),
+    ]
     assert source not in stub.library.people
+
+
+def test_merge_unknown_target_merges_into_the_first_source(corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    assert stub.library is not None
+    first, second = unnamed(stub, 2)
+    ghost = "00000000-0000-4000-8000-0000000000ff"
+    expected = faces_of(stub, first) | faces_of(stub, second)
+    results = client(stub).merge_people([ghost, first, second])
+    assert results == [
+        BulkIdResult(ghost, False, "no_permission"),
+        BulkIdResult(first, True),
+        BulkIdResult(second, True),
+    ]
+    assert second not in stub.library.people
+    assert faces_of(stub, first) == expected
 
 
 def test_merge_injected_failure_leaves_the_source(corpus: Corpus) -> None:

@@ -253,26 +253,35 @@ class StubImmich:
             return _error(400, "Cannot merge a person into themselves")
         with self.lock:
             library = self.library
-            target = library.people.get(wanted[0])
-            if target is None:
-                return _error(400, "Not found or no person.update access")
-            results: list[dict[str, Any]] = [{"id": wanted[0], "success": True}]
-            for source_id in wanted[1:]:
-                source = library.people.get(source_id)
-                if source is None:
-                    results.append({"id": source_id, "success": False, "error": "not_found"})
-                elif source_id in self.merge_fail_ids:
-                    results.append({"id": source_id, "success": False, "error": "unknown"})
-                else:
+            # Immich's access check drops an id it cannot place, reporting it as no_permission, and the first id that
+            # passes becomes the target. A missing target therefore merges the remaining people into the first source.
+            results: dict[str, dict[str, Any]] = {
+                person_id: {
+                    "id": person_id,
+                    "success": False,
+                    "error": "not_found" if person_id in library.people else "no_permission",
+                }
+                for person_id in wanted
+            }
+            ordered = [person_id for person_id in wanted if person_id in library.people]
+            if ordered:
+                target_id = ordered[0]
+                target = library.people[target_id]
+                results[target_id] = {"id": target_id, "success": True}
+                for source_id in ordered[1:]:
+                    if source_id in self.merge_fail_ids:
+                        results[source_id] = {"id": source_id, "success": False, "error": "unknown"}
+                        continue
+                    source = library.people[source_id]
                     for face_id, person_id in library.face_person.items():
                         if person_id == source_id:
-                            library.face_person[face_id] = wanted[0]
+                            library.face_person[face_id] = target_id
                     # The target keeps its own name, and its feature face is never touched.
                     if not target.name and source.name:
                         target.name = source.name
                     del library.people[source_id]
-                    results.append({"id": source_id, "success": True})
-            return _ok(results)
+                    results[source_id] = {"id": source_id, "success": True}
+            return _ok(list(results.values()))
 
     def _reassign(self, person_id: str, request: httpx.Request) -> httpx.Response:
         assert self.library is not None

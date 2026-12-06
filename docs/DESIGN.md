@@ -673,11 +673,14 @@ The tool starts no job.
    This is the recovery record and the basis for future undo.
 3. **Chunks of at most `merge_chunk_size` ids (default 50) go out one at a time** as `POST /people/merge` with `[anchor, ...chunk]`.
    Chunks never run concurrently.
+   Immich makes the first id that passes its access check the target (section 12).
+   A vanished anchor therefore turns a chunk into a merge of the candidates into each other.
+   The anchor's existence is therefore confirmed in the assignment re-read immediately before each chunk, and the run stops when it is gone.
 4. **Loose faces go out one call per face**, `PUT /faces/{anchorId}` with body `{"id": faceId}`, sequentially and verified in groups of 50.
    The journal records them alongside merged people.
    To the user it is one action: the button reads "Merge 37 people and 12 faces".
 5. **Each chunk is verified before the next.**
-   Every id must report success, and a re-read of assignments must show the candidate faces on the anchor.
+   Every id must report success, the anchor's own result first among them, and a re-read of assignments must show the candidate faces on the anchor.
    A mismatch stops the run.
 6. **A final report** lists merged, failed, and not-attempted people and faces.
    The journal records the outcome.
@@ -828,7 +831,9 @@ No `v4.0.0` tag existed yet.
 - **Merging is `POST /people/merge` with `{ids}`,** the first id the target, and the permission is `person.merge`.
   Fewer than two ids answer 400 "At least two people are required for merging", and a duplicate id answers 400 "Cannot merge a person into themselves".
   The answer is an array of `{id, success, error?}` in input order and includes the target with `success: true`.
-  An unknown id answers `{success: false, error: "not_found"}`, and a failure while merging a source answers `error: "unknown"`.
+  An id that fails the access check, unknown or another user's, answers `{success: false, error: "no_permission"}`, and a failure while merging a source answers `error: "unknown"`.
+  The access check drops such an id before the target is chosen, so the first id that passes becomes the target.
+  A request whose anchor no longer exists therefore merges the candidates into each other rather than failing (section 7, Merge Flow).
   A merge moves every face of each source to the target and deletes the source.
   The deprecated `POST /people/{id}/merge` is not used.
   The API sets no maximum on the number of ids, so the chunk size is the tool's own choice.
