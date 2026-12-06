@@ -1,4 +1,7 @@
+import asyncio
 import io
+from collections.abc import Generator
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -9,11 +12,11 @@ from stub_immich import StubImmich
 from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.candidates import CandidateEngine
-from immich_people_merge.face_store import FaceStore
+from immich_people_merge.face_store import FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import identity_look
-from immich_people_merge.workbench import Workbench
+from immich_people_merge.workbench import Searched, Workbench
 
 
 def image_calls(stub: StubImmich) -> int:
@@ -161,10 +164,9 @@ def test_candidates_cap_defaults_to_the_setting_and_is_bounded(tmp_path: Path, c
     assert client.get("/api/candidates?anchor=nobody").status_code == 404
 
 
-def test_candidates_with_an_unusable_default_cap_are_422(tmp_path: Path, corpus: Corpus) -> None:
+def test_settings_refuse_a_cap_the_query_would_refuse(tmp_path: Path, corpus: Corpus) -> None:
     client, _ = make_app(tmp_path, library_stub(corpus))
-    assert client.put("/api/settings", json={"default_distance_cap": 3.0}).status_code == 200
-    assert client.get("/api/candidates", params={"anchor": corpus.largest_person[0]}).status_code == 422
+    assert client.put("/api/settings", json={"default_distance_cap": 3.0}).status_code == 422
 
 
 def test_a_search_sees_a_merge_made_through_immich(tmp_path: Path, corpus: Corpus) -> None:
@@ -378,3 +380,157 @@ def test_production_wiring_has_no_face_source_yet(tmp_path: Path) -> None:
     status = deps.workbench.status()
     assert status.state == "unconfigured"
     assert status.error == "Reading faces from Postgres is not built yet (phase 6)"
+
+
+def test_candidates_report_the_generation_their_search_used(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, bench = make_app(tmp_path, library_stub(corpus))
+    original = bench.search
+    anchor = corpus.largest_person[0]
+
+    def search_then_move_on(anchor_id: str, cap: float) -> Searched:
+        searched = original(anchor_id, cap)
+        bench._store.assignment_generation += 5  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+        return searched
+
+    monkeypatch.setattr(bench, "search", search_then_move_on)
+    assert client.get("/api/candidates", params={"anchor": anchor}).json()["assignment_generation"] == 0
+
+
+class DroppedBody(httpx.SyncByteStream):
+    def __iter__(self) -> Generator[bytes]:
+        raise httpx.ReadTimeout("timed out")
+        yield b""
+
+
+def serve_answer(stub: StubImmich, response: httpx.Response) -> None:
+    stub.handle = lambda _request: response  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("route", ["/img/face/{face}", "/img/asset/{asset}"])
+def test_an_unreadable_error_body_is_502_and_closes_the_client(tmp_path: Path, corpus: Corpus, route: str) -> None:
+    stub = library_stub(corpus)
+    serve_answer(stub, httpx.Response(500, stream=DroppedBody()))
+    created: list[ImmichClient] = []
+    client, _ = make_app(tmp_path, stub, created=created)
+    face = corpus.faces.face_ids[0]
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    response = client.get(route.format(face=face, asset=asset))
+    assert response.status_code == 502
+    assert "unreachable" in response.json()["detail"]
+    assert created[0]._http.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_proxy_closes_the_client_when_the_browser_leaves_before_the_body(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    created: list[ImmichClient] = []
+    app = make_app(tmp_path, stub, created=created)[0].app
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    sent: list[dict[str, object]] = []
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "path": f"/img/asset/{asset}",
+        "raw_path": f"/img/asset/{asset}".encode(),
+        "query_string": b"",
+        "headers": [],
+        "scheme": "http",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "root_path": "",
+    }
+    asyncio.run(app(scope, receive, send))  # type: ignore[arg-type]
+    assert created
+    assert all(client._http.is_closed for client in created)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_proxy_closes_the_client_when_the_stream_never_starts(tmp_path: Path, corpus: Corpus) -> None:
+    from immich_people_merge.api import _AssetProxy  # pyright: ignore[reportPrivateUsage]
+
+    stub = library_stub(corpus)
+    client = ImmichClient(URL, KEY, transport=stub.transport())
+    asset = corpus.faces.assets[0].id
+    proxy = _AssetProxy(client, client.stream_asset_image(asset, "preview"))
+    proxy.close()
+    proxy.close()
+    assert client._http.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_content_type_that_is_not_a_raster_image_is_refused(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    serve_answer(stub, httpx.Response(200, content=b"<svg/>", headers={"content-type": "image/svg+xml"}))
+    created: list[ImmichClient] = []
+    client, _ = make_app(tmp_path, stub, created=created)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    response = client.get(f"/img/asset/{asset}")
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Immich returned image/svg+xml, which the tool does not display"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert created[0]._http.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("kind", ["image/png", "image/webp", "image/avif", "image/gif", "image/jpeg; charset=x"])
+def test_raster_types_pass_through(tmp_path: Path, corpus: Corpus, kind: str) -> None:
+    stub = library_stub(corpus)
+    serve_answer(stub, httpx.Response(200, content=b"bytes", headers={"content-type": kind}))
+    client, _ = make_app(tmp_path, stub)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    response = client.get(f"/img/asset/{asset}")
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0] == kind.split(";")[0]
+
+
+def test_every_img_response_is_nosniff_and_other_routes_are_not(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    face = corpus.faces.face_ids[0]
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    for route in (
+        f"/img/face/{face}",
+        f"/img/face/{face}?s=320",
+        f"/img/asset/{asset}",
+        "/img/face/nope",
+        "/img/face/x?s=9",
+    ):
+        assert client.get(route).headers["x-content-type-options"] == "nosniff", route
+    assert "x-content-type-options" not in client.get("/api/store").headers
+
+
+def test_a_zero_stored_image_size_is_502_naming_the_face(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    faces = corpus.faces
+    sizes = faces.image_sizes.copy()
+    sizes[0] = (0, 3000)
+    broken = FixtureSource(replace(faces, image_sizes=sizes), corpus.assignments)
+    bench = Workbench(broken)
+    bench.load()
+    client, _ = make_app(tmp_path, stub, bench)
+    response = client.get(f"/img/face/{faces.face_ids[0]}")
+    assert response.status_code == 502
+    assert faces.face_ids[0] in response.json()["detail"]
+    assert "0x3000" in response.json()["detail"]
+    assert image_calls(stub) == 0
+
+
+def test_an_unexpected_error_opening_the_stream_still_closes_the_client(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+
+    def explode(_request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("transport bug")
+
+    stub.handle = explode  # type: ignore[method-assign]
+    created: list[ImmichClient] = []
+    client, _ = make_app(tmp_path, stub, created=created)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    with pytest.raises(RuntimeError, match="transport bug"):
+        client.get(f"/img/asset/{asset}")
+    assert created[0]._http.is_closed  # pyright: ignore[reportPrivateUsage]

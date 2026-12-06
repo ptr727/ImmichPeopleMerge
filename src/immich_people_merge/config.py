@@ -12,6 +12,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+# The largest distance cap a search accepts, for the setting and for the API query alike.
+MAX_DISTANCE_CAP = 1.0
+
 
 def read_secret(env: Mapping[str, str], name: str) -> str | None:
     """Return a secret from NAME_FILE or NAME; the file wins, and a missing secret is None."""
@@ -82,7 +85,7 @@ class Settings(BaseModel):
     """Tool settings persisted in settings.json."""
 
     schema_version: int = 1
-    default_distance_cap: float = Field(default=0.6, gt=0)
+    default_distance_cap: float = Field(default=0.6, gt=0, le=MAX_DISTANCE_CAP)
     merge_chunk_size: int = Field(default=50, ge=1)
     dry_run: bool = True
     theme: Literal["dark", "light"] = "dark"

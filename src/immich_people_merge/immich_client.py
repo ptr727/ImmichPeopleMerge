@@ -237,7 +237,10 @@ def _raise_for_status(response: httpx.Response, path: str, *, read: bool = False
     if response.status_code == 200:
         return
     if read:
-        response.read()
+        try:
+            response.read()
+        except httpx.HTTPError as error:
+            raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
     if response.status_code == 401:
         raise ImmichError("Immich rejected the API key (HTTP 401)", 401)
     if response.status_code == 403:

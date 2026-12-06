@@ -85,3 +85,21 @@ def test_version_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert get_version() == "9.9.9"
     monkeypatch.delenv("PEOPLEMERGE_VERSION")
     assert get_version()
+
+
+@pytest.mark.parametrize("cap", [0, -0.1, 1.01, 3.0])
+def test_distance_cap_is_bounded_to_the_query_range(cap: float) -> None:
+    with pytest.raises(ValueError, match="default_distance_cap"):
+        Settings(default_distance_cap=cap)
+    assert Settings(default_distance_cap=1.0).default_distance_cap == 1.0
+
+
+def test_a_hand_edit_past_the_cap_keeps_the_last_good_settings(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path)
+    write_settings(store.path, Settings(default_distance_cap=0.4))
+    assert store.get().default_distance_cap == 0.4
+    store.path.write_text(json.dumps({"default_distance_cap": 3.0}), encoding="utf-8")
+    os.utime(store.path, (1, 1))
+    assert store.get().default_distance_cap == 0.4
+    assert store.error is not None
+    assert "default_distance_cap" in store.error

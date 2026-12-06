@@ -13,7 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from immich_people_merge.candidates import CandidateEngine, SearchResult
-from immich_people_merge.face_store import LOOSE, FaceSource, FaceStore, PersonRecord
+from immich_people_merge.face_store import LOOSE, AssetRecord, FaceSource, FaceStore, PersonRecord
 
 State = Literal["unconfigured", "loading", "ready", "error"]
 MICROSECOND = np.timedelta64(1, "us")
@@ -84,6 +84,42 @@ class AssetFaces:
 
 
 @dataclass(frozen=True)
+class Searched:
+    """A search result with the assignment generation it was computed against, captured under the same lock."""
+
+    result: SearchResult
+    assignment_generation: int
+
+
+@dataclass(frozen=True)
+class _Lookup:
+    """What never changes after a load: face and asset ids with their boxes, sizes, and dates. Read without the lock."""
+
+    face_index: dict[str, int]
+    face_ids: list[str]
+    face_asset: NDArray[np.int32]
+    boxes: NDArray[np.int32]
+    image_sizes: NDArray[np.int32]
+    assets: list[AssetRecord]
+    asset_index: dict[str, int]
+
+    def face(self, face_id: str) -> FaceRow:
+        row = self.face_index.get(face_id)
+        if row is None:
+            raise UnknownIdError(face_id)
+        asset = self.assets[int(self.face_asset[row])]
+        box = self.boxes[row]
+        return FaceRow(
+            id=face_id,
+            asset_id=asset.id,
+            box=(int(box[0]), int(box[1]), int(box[2]), int(box[3])),
+            image_width=int(self.image_sizes[row][0]),
+            image_height=int(self.image_sizes[row][1]),
+            photo_date=asset.local_datetime,
+        )
+
+
+@dataclass(frozen=True)
 class PeoplePage:
     total: int
     people: tuple[PersonRow, ...]
@@ -109,6 +145,7 @@ class Workbench:
         self._state: State = "unconfigured"
         self._error: str | None = unconfigured_reason if source is None else None
         self._status = StoreStatus(self._state, self._error)
+        self._lookup: _Lookup | None = None
         self._asset_index: dict[str, int] = {}
         self._asset_us: NDArray[np.int64] = np.empty(0, dtype=np.int64)
         self._asset_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
@@ -167,6 +204,15 @@ class Workbench:
                 ).astype(np.intp)
                 self._derived_generation = -1
                 self._publish(store)
+                self._lookup = _Lookup(
+                    store.face_index,
+                    store.face_ids,
+                    store.face_asset,
+                    store.boxes,
+                    store.image_sizes,
+                    store.assets,
+                    self._asset_index,
+                )
         except Exception as error:  # any load failure is shown to the user as the error state
             self._set_state("error", f"{type(error).__name__}: {error}"[:500])
         finally:
@@ -205,13 +251,13 @@ class Workbench:
             self._reread(store)
             return self._status
 
-    def search(self, anchor_id: str, cap: float) -> SearchResult:
+    def search(self, anchor_id: str, cap: float) -> Searched:
         """Re-read assignments and search, as one step, so the answer matches Immich as of this call."""
         with self._lock:
             store, engine = self._ready()
             self._reread(store)
             try:
-                return engine.search(anchor_id, cap)
+                return Searched(engine.search(anchor_id, cap), store.assignment_generation)
             except KeyError as error:
                 raise UnknownIdError(anchor_id) from error
 
@@ -237,7 +283,9 @@ class Workbench:
 
     def _person_row(self, store: FaceStore, row: int) -> PersonRow:
         person = store.people[row]
-        thumbnail = person.feature_face_id if person.feature_face_id in store.face_index else None
+        feature = store.face_index.get(person.feature_face_id) if person.feature_face_id else None
+        # A feature face that has since moved to another person is no thumbnail for this one.
+        thumbnail = person.feature_face_id if feature is not None and store.face_person[feature] == row else None
         if thumbnail is None and self._first_face[row] >= 0:
             thumbnail = store.face_ids[int(self._first_face[row])]
         return PersonRow(person.id, person.name, person.is_hidden, int(store.person_face_counts[row]), thumbnail)
@@ -320,19 +368,19 @@ class Workbench:
                 )
             return AssetFaces(asset_id, store.assets[asset_row].local_datetime, tuple(faces))
 
+    def _lookup_or_raise(self) -> _Lookup:
+        lookup = self._lookup
+        if lookup is None or self._state != "ready":
+            raise NotReady(self._state, self._error)
+        return lookup
+
     def face(self, face_id: str) -> FaceRow:
-        """One face's asset, box, and image size."""
-        with self._lock:
-            store, _ = self._ready()
-            row = store.face_index.get(face_id)
-            if row is None:
-                raise UnknownIdError(face_id)
-            return self._face_row(store, row)
+        """One face's asset, box, and image size. It reads an immutable snapshot, so it never waits for a search."""
+        return self._lookup_or_raise().face(face_id)
 
     def has_asset(self, asset_id: str) -> bool:
-        with self._lock:
-            self._ready()
-            return asset_id in self._asset_index
+        """Whether the store holds the asset. Like `face`, it never takes the lock."""
+        return asset_id in self._lookup_or_raise().asset_index
 
 
 def _name_key(person: PersonRecord, row: int) -> tuple[str, str, int]:

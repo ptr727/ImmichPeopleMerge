@@ -1,7 +1,7 @@
 """FastAPI application: health, status, the workbench routes, images, and the built frontend."""
 
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, MutableMapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -11,18 +11,21 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from immich_people_merge import face_settings, get_version
-from immich_people_merge.config import Environment, SettingsFileError, SettingsStore
+from immich_people_merge.config import MAX_DISTANCE_CAP, Environment, SettingsFileError, SettingsStore
 from immich_people_merge.face_settings import Gates, SettingsClient, WriteRefused
 from immich_people_merge.immich_client import ImageBytes, ImmichClient, ImmichError, KeyInfo, has_permission
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
-from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, crop_face
+from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.workbench import NotReady, PersonRow, StoreStatus, UnknownIdError, Workbench
 
 NO_FACE_SOURCE = "Reading faces from Postgres is not built yet (phase 6)"
 FACE_SIZES = (160, 320)
+# Only raster types a browser displays safely are relayed, so a proxied image can never carry script.
+DISPLAYABLE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/avif", "image/gif")
 FACE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 ASSET_CACHE_CONTROL = "private, max-age=86400"
 
@@ -230,6 +233,74 @@ def update_tool_settings(deps: Dependencies, changes: dict[str, Any]) -> dict[st
     return after.model_dump()
 
 
+class _AssetProxy:
+    """One proxied asset: the client and its open stream, closed exactly once whether or not the body is read."""
+
+    def __init__(self, client: ImmichApi, stream: AbstractContextManager[tuple[str, Iterator[bytes]]]) -> None:
+        self._client = client
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._chunks: Iterator[bytes] = iter(())
+        self._entered = False
+        self._closed = False
+
+    def open(self) -> str:
+        """Open the stream and return its content type."""
+        content_type, self._chunks = self._stream.__enter__()
+        self._entered = True
+        return content_type
+
+    def chunks(self) -> Iterator[bytes]:
+        try:
+            yield from self._chunks
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            if self._entered:
+                self._stream.__exit__(None, None, None)
+        finally:
+            self._client.close()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """A streaming response that closes its proxy however the exchange ends, including a disconnect before any body."""
+
+    def __init__(self, proxy: _AssetProxy, content: Iterator[bytes], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._proxy = proxy
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._proxy.close()
+
+
+class _NoSniff:
+    """ASGI middleware adding X-Content-Type-Options: nosniff to every /img response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith("/img/"):
+            await self._app(scope, receive, send)
+            return
+
+        async def guarded(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                message["headers"] = [*message.get("headers", []), (b"x-content-type-options", b"nosniff")]
+            await send(message)
+
+        await self._app(scope, receive, guarded)
+
+
 def _status_json(status: StoreStatus) -> dict[str, Any]:
     return {
         "state": status.state,
@@ -254,6 +325,7 @@ def _not_found(error: UnknownIdError) -> HTTPException:
 def create_app(deps: Dependencies) -> FastAPI:
     """Build the app around injected dependencies."""
     app = FastAPI(title="ImmichPeopleMerge", docs_url=None, redoc_url=None)
+    app.add_middleware(_NoSniff)
     workbench = deps.workbench
     cache_holder: list[ImageCache] = []
     cache_lock = threading.Lock()
@@ -356,15 +428,14 @@ def create_app(deps: Dependencies) -> FastAPI:
 
     @app.get("/api/candidates")
     def get_candidates(anchor: str, cap: float | None = None) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        if cap is not None and not 0 < cap <= 1:
-            raise HTTPException(status_code=422, detail="cap must be above 0 and at most 1")
+        if cap is not None and not 0 < cap <= MAX_DISTANCE_CAP:
+            raise HTTPException(status_code=422, detail=f"cap must be above 0 and at most {MAX_DISTANCE_CAP:g}")
         used = deps.settings.get().default_distance_cap if cap is None else cap
         try:
-            result = workbench.search(anchor, used)
+            searched = workbench.search(anchor, used)
         except UnknownIdError as error:
             raise _not_found(error) from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+        result = searched.result
         return {
             "anchor_id": result.anchor_id,
             "cap": result.cap,
@@ -373,7 +444,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             "candidate_faces": result.candidate_faces,
             "survivors": result.survivors,
             "seconds": result.seconds,
-            "assignment_generation": workbench.status().assignment_generation,
+            "assignment_generation": searched.assignment_generation,
             "candidates": [
                 {
                     "kind": candidate.kind,
@@ -436,8 +507,9 @@ def create_app(deps: Dependencies) -> FastAPI:
             return Response(cached, media_type="image/jpeg", headers=headers)
         client = immich_client()
         try:
+            check_image_size(face.id, face.image_width, face.image_height)
             preview = client.asset_image(face.asset_id, "preview")
-            crop = crop_face(preview.content, face.box, (face.image_width, face.image_height), s)
+            crop = crop_face(preview.content, face.box, (face.image_width, face.image_height), s, face.id)
         except ImmichError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
         except (OSError, ValueError) as error:
@@ -457,21 +529,20 @@ def create_app(deps: Dependencies) -> FastAPI:
         if not workbench.has_asset(asset_id):
             raise HTTPException(status_code=404, detail=f"{asset_id} is not in the face store")
         client = immich_client()
-        stream = client.stream_asset_image(asset_id, size)
+        proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size))
         try:
-            content_type, chunks = stream.__enter__()
+            content_type = proxy.open()
+            if content_type.split(";")[0].strip().lower() not in DISPLAYABLE_TYPES:
+                raise ImmichError(f"Immich returned {content_type}, which the tool does not display")
         except (ImmichError, ValueError) as error:
-            client.close()
+            proxy.close()
             raise HTTPException(status_code=502, detail=str(error)) from error
-
-        def body() -> Iterator[bytes]:
-            try:
-                yield from chunks
-            finally:
-                stream.__exit__(None, None, None)
-                client.close()
-
-        return StreamingResponse(body(), media_type=content_type, headers={"Cache-Control": ASSET_CACHE_CONTROL})
+        except BaseException:
+            proxy.close()
+            raise
+        return _ClosingStreamingResponse(
+            proxy, proxy.chunks(), media_type=content_type, headers={"Cache-Control": ASSET_CACHE_CONTROL}
+        )
 
     static_dir = deps.env.static_dir
     if static_dir.is_dir():

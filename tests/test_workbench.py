@@ -1,4 +1,7 @@
+import itertools
 import threading
+import time
+from collections import Counter
 from datetime import datetime, timedelta
 
 import pytest
@@ -13,7 +16,7 @@ from immich_people_merge.face_store import (
 )
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.synthetic import Corpus
-from immich_people_merge.workbench import NotReady, UnknownIdError, Workbench
+from immich_people_merge.workbench import NotReady, Searched, UnknownIdError, Workbench
 
 
 def loaded(corpus: Corpus) -> Workbench:
@@ -237,14 +240,14 @@ def test_search_rereads_assignments_after_a_merge(corpus: Corpus) -> None:
     bench = Workbench(stub.face_source())
     bench.load()
     anchor = corpus.largest_person[0]
-    before = bench.search(anchor, 0.6)
+    before = bench.search(anchor, 0.6).result
     person_candidates = [c for c in before.candidates if c.kind == "person" and c.person_id != anchor]
     assert person_candidates
     absorbed = person_candidates[0]
     generation = bench.status().assignment_generation
     client = ImmichClient(URL, KEY, transport=stub.transport())
     client.merge_people([anchor, str(absorbed.person_id)])
-    after = bench.search(anchor, 0.6)
+    after = bench.search(anchor, 0.6).result
     assert absorbed.person_id not in {c.person_id for c in after.candidates}
     assert after.anchor_faces == before.anchor_faces + absorbed.face_count
     assert bench.status().assignment_generation == generation + 1
@@ -273,31 +276,135 @@ def test_search_unknown_anchor_and_bad_cap(corpus: Corpus) -> None:
         bench.search(corpus.largest_person[0], 0.0)
 
 
-def test_concurrent_searches_and_refreshes_stay_consistent(corpus: Corpus) -> None:
+class RecordingSource:
+    """Records every assignment snapshot the workbench reads, in the order it read them."""
+
+    def __init__(self, inner: FaceSource) -> None:
+        self.inner = inner
+        self.seen: list[AssignmentSnapshot] = []
+
+    def load_faces(self) -> FaceSnapshot:
+        return self.inner.load_faces()
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        snapshot = self.inner.load_assignments()
+        self.seen.append(snapshot)
+        return snapshot
+
+
+def snapshots_by_generation(seen: list[AssignmentSnapshot]) -> dict[int, AssignmentSnapshot]:
+    """The generation moves exactly when a read differs from the one before it, and reads are serialized."""
+    by_generation = {0: seen[0]}
+    generation = 0
+    for before, after in itertools.pairwise(seen):
+        if after.people != before.people or after.face_person != before.face_person:
+            generation += 1
+        by_generation[generation] = after
+    return by_generation
+
+
+def test_searches_stay_consistent_while_assignments_change(corpus: Corpus) -> None:
     stub = library_stub(corpus)
-    bench = Workbench(stub.face_source())
+    assert stub.library is not None
+    source = RecordingSource(stub.face_source())
+    bench = Workbench(source)
     bench.load()
     anchors = [corpus.largest_person[i] for i in range(3)]
-    expected = {anchor: [c.id for c in bench.search(anchor, 0.5).candidates] for anchor in anchors}
+    pool = [pid for pid, person in stub.library.people.items() if person.name is None]
+    client = ImmichClient(URL, KEY, transport=stub.transport())
+    results: list[tuple[str, Searched]] = []
     errors: list[BaseException] = []
+    merging = threading.Event()
+    merging.set()
 
-    def worker(index: int) -> None:
+    def merge() -> None:
         try:
-            for round_number in range(15):
-                anchor = anchors[(index + round_number) % len(anchors)]
-                if (index + round_number) % 3 == 0:
-                    bench.refresh()
-                    bench.people(limit=20)
-                else:
-                    result = bench.search(anchor, 0.5)
-                    assert [c.id for c in result.candidates] == expected[anchor]
+            for step in range(30):
+                target = anchors[step % 3] if step % 2 == 0 else pool[2 * step]
+                client.merge_people([target, pool[2 * step + 1]])
+                time.sleep(0.003)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            merging.clear()
+
+    def search(index: int) -> None:
+        try:
+            step = 0
+            while merging.is_set() or step < 5:
+                anchor = anchors[(index + step) % 3]
+                step += 1
+                try:
+                    results.append((anchor, bench.search(anchor, 0.6)))
+                except UnknownIdError:
+                    continue
         except BaseException as error:
             errors.append(error)
 
-    threads = [threading.Thread(target=worker, args=(index,)) for index in range(4)]
+    def refresh() -> None:
+        try:
+            while merging.is_set():
+                bench.refresh()
+                bench.people(limit=5)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=merge), threading.Thread(target=refresh)]
+    threads += [threading.Thread(target=search, args=(index,)) for index in range(3)]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(30)
+        thread.join(60)
     assert errors == []
-    assert bench.status().assignment_generation == 0
+    by_generation = snapshots_by_generation(source.seen)
+    assert len(results) > 10
+    assert len({searched.assignment_generation for _, searched in results}) > 1
+    for anchor, searched in results:
+        snapshot = by_generation[searched.assignment_generation]
+        holders = Counter(owner for owner in snapshot.face_person.values() if owner is not None)
+        assert searched.result.anchor_faces == holders[anchor]
+        for candidate in searched.result.candidates:
+            if candidate.kind == "person":
+                assert candidate.person_id is not None
+                assert candidate.person_id in holders
+                assert candidate.face_count == holders[candidate.person_id]
+            else:
+                assert snapshot.face_person[candidate.best_face.id] is None
+
+
+def test_face_and_asset_lookups_do_not_wait_for_a_search(corpus: Corpus) -> None:
+    bench = loaded(corpus)
+    face = corpus.faces.face_ids[0]
+    asset = corpus.faces.assets[0].id
+    answers: list[object] = []
+    with bench._lock:  # pyright: ignore[reportPrivateUsage]
+        worker = threading.Thread(target=lambda: answers.extend([bench.face(face).id, bench.has_asset(asset)]))
+        worker.start()
+        worker.join(5)
+        assert not worker.is_alive()
+    assert answers == [face, True]
+
+
+def test_assignment_reads_do_wait_for_the_lock(corpus: Corpus) -> None:
+    bench = loaded(corpus)
+    done = threading.Event()
+    with bench._lock:  # pyright: ignore[reportPrivateUsage]
+        worker = threading.Thread(target=lambda: (bench.people(), done.set()))
+        worker.start()
+        assert not done.wait(0.3)
+    worker.join(5)
+    assert done.is_set()
+
+
+def test_a_moved_feature_face_is_no_thumbnail(corpus: Corpus) -> None:
+    people = list(corpus.assignments.people)
+    first, second = people[0], people[1]
+    first_faces = [face for face, owner in corpus.assignments.face_person.items() if owner == first.id]
+    second_faces = [face for face, owner in corpus.assignments.face_person.items() if owner == second.id]
+    # The second person names a face that belongs to the first.
+    stale = PersonRecord(second.id, second.name, second.is_hidden, first_faces[0])
+    assignments = AssignmentSnapshot([people[0], stale, *people[2:]], corpus.assignments.face_person)
+    bench = Workbench(FixtureSource(corpus.faces, assignments))
+    bench.load()
+    assert bench.person(second.id).thumbnail_face_id == second_faces[0]
+    assert bench.person(second.id).thumbnail_face_id != first_faces[0]

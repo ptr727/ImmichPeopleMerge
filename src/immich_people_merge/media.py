@@ -9,6 +9,8 @@ from pathlib import Path
 
 from PIL import Image
 
+from immich_people_merge.immich_client import ImmichError
+
 CACHE_MAX_BYTES = 2 * 1024**3
 # Crop side as a multiple of the longer box edge, which leaves about 40 percent of padding.
 CROP_PADDING = 1.4
@@ -18,14 +20,23 @@ EVICT_TO_FRACTION = 0.9
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
-def crop_face(preview: bytes, box: tuple[int, int, int, int], image_size: tuple[int, int], size: int) -> bytes:
+def check_image_size(face_id: str, width: int, height: int) -> None:
+    """Refuse a stored image size that cannot scale a box; a zero size would divide by zero."""
+    if width <= 0 or height <= 0:
+        raise ImmichError(f"Face {face_id} has a stored image size of {width}x{height}, which cannot be scaled")
+
+
+def crop_face(
+    preview: bytes, box: tuple[int, int, int, int], image_size: tuple[int, int], size: int, face_id: str = "unknown"
+) -> bytes:
     """Cut a square around a stored face box out of a preview image and return it as a JPEG of size x size.
 
     The box and image_size are in the original image's coordinates, so the box is scaled by the ratio of the
     fetched image to image_size. Part of the square outside the image is neutral gray and the square is never
     shifted, so the face stays centered. The preview is taken as the sensor stored it, with no EXIF transpose.
-    Whether rotated assets still land on their boxes is verified against real photos in Tier 2.
+    Whether rotated assets land on their boxes is still to be verified against real photos in Tier 2.
     """
+    check_image_size(face_id, image_size[0], image_size[1])
     with Image.open(io.BytesIO(preview)) as opened:
         image = opened.convert("RGB")
     fetched_width, fetched_height = image.size

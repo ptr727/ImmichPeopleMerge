@@ -48,7 +48,7 @@ def run_script(*args: str) -> subprocess.CompletedProcess[str]:
 def test_help_exits_zero() -> None:
     result = run_script("--help")
     assert result.returncode == 0
-    for option in ("--stub-port", "--app-port", "--corpus", "--seed", "--static-dir"):
+    for option in ("--host", "--stub-port", "--app-port", "--corpus", "--seed", "--static-dir"):
         assert option in result.stdout
 
 
@@ -128,3 +128,49 @@ def test_build_stub_has_both_keys_and_a_library() -> None:
     assert stub.library is not None
     assert set(stub.keys) == {stub_server.MAIN_KEY, stub_server.ADMIN_KEY}
     assert "person.merge" in stub.keys[stub_server.MAIN_KEY].permissions
+
+
+def occupied_port() -> tuple[socket.socket, int]:
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))
+    holder.listen()
+    return holder, int(holder.getsockname()[1])
+
+
+def test_a_taken_app_port_exits_nonzero_naming_the_port() -> None:
+    holder, taken = occupied_port()
+    try:
+        started = time.monotonic()
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--stub-port", str(free_port()), "--app-port", str(taken)],
+            capture_output=True,
+            text=True,
+            timeout=40,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert str(taken) in result.stderr
+        assert time.monotonic() - started < 30
+    finally:
+        holder.close()
+
+
+def test_a_taken_stub_port_exits_nonzero_naming_the_port() -> None:
+    holder, taken = occupied_port()
+    try:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--stub-port", str(taken), "--app-port", str(free_port())],
+            capture_output=True,
+            text=True,
+            timeout=40,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert str(taken) in result.stderr
+    finally:
+        holder.close()
+
+
+def test_host_option_is_parsed_and_defaults_to_loopback() -> None:
+    assert stub_server.build_parser().parse_args([]).host == "127.0.0.1"
+    assert stub_server.build_parser().parse_args(["--host", "0.0.0.0"]).host == "0.0.0.0"

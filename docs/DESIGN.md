@@ -291,7 +291,7 @@ An unreadable file keeps the last good settings.
 | Field | Type and default | Meaning |
 | --- | --- | --- |
 | `schema_version` | integer, `1` | Version of the settings file layout |
-| `default_distance_cap` | float, `0.6` | Initial distance cap for a candidate search |
+| `default_distance_cap` | float above 0 and at most 1, `0.6` | Initial distance cap for a candidate search |
 | `merge_chunk_size` | integer, `50` | People per merge call |
 | `dry_run` | boolean, `true` | Simulates merges instead of sending them |
 | `theme` | `dark` or `light`, `dark` | UI theme |
@@ -435,6 +435,8 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 - `GET /img/asset/{assetId}?size=preview|fullsize` is a streamed proxy.
   The browser never talks to Immich, so the API key stays on the server.
   An asset not in the store answers 404, so the browser cannot make the server fetch an arbitrary asset.
+  Only `image/jpeg`, `image/png`, `image/webp`, `image/avif`, and `image/gif` are relayed, and any other type answers 502.
+  Every `/img` response carries `X-Content-Type-Options: nosniff`.
   `fullsize` may answer with a redirect to `/assets/{id}/original`, which needs `asset.download`, and the client follows redirects that stay on Immich's origin only.
 
 ### HTTP API
@@ -459,6 +461,7 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 A search re-reads assignments first, which is the re-read whenever an anchor is selected (Database Reads).
 The `/img` routes are registered before the frontend's catch-all route.
 The store loads on a background thread at startup.
+Face and asset lookups read an immutable snapshot and never wait for a search.
 Production wiring has no face source until phase 6, so its workbench stays `unconfigured` and says so.
 
 ### Security
@@ -718,6 +721,7 @@ Its output is generated at test time rather than committed.
 - **Sizes:** small (about 30 identities, 600 faces) for unit and browser tests, and large (350,000 faces) for performance.
 - **Stub Immich:** an in-process server implementing the endpoints used, including people, faces, merge semantics, image rendering, admin config read and write, and injectable failures.
   `tests/stub_server.py` serves it over real HTTP beside the app, for browser tests and manual review.
+  Its `--host` option binds both servers, so a browser container on a Docker network can reach them.
 - **Covers:** engine exactness against brute force, exemplar-path recall, and chunking and verification.
   It also covers partial failure, stale-response races, the settings write flow, and every browser test in section 9.
 

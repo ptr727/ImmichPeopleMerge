@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from immich_people_merge.immich_client import ImmichError
 from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, crop_face
 
 
@@ -152,3 +153,9 @@ def test_cache_needs_a_positive_bound_and_a_failed_write_leaves_nothing(
 
 def test_default_bound_is_two_gibibytes() -> None:
     assert CACHE_MAX_BYTES == 2 * 1024**3
+
+
+@pytest.mark.parametrize("size", [(0, 100), (100, 0), (-5, 100)])
+def test_a_non_positive_stored_size_names_the_face(size: tuple[int, int]) -> None:
+    with pytest.raises(ImmichError, match="face-7"):
+        crop_face(solid(10, 10, (1, 2, 3)), (0, 0, 5, 5), size, 160, "face-7")

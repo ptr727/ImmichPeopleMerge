@@ -253,13 +253,16 @@ class StubImmich:
             return _error(400, "Cannot merge a person into themselves")
         with self.lock:
             library = self.library
-            # Immich's access check drops an id it cannot place, reporting it as no_permission, and the first id that
-            # passes becomes the target. A missing target therefore merges the remaining people into the first source.
+            # Immich's access check drops an id it cannot place and reports it as no_permission.
+            # The first id that passes becomes the target.
+            # A missing target therefore merges the remaining people into the first source.
+            # Immich's not_found outcome arises only for an id that passes the access check and then vanishes.
+            # The stub does not model that case.
             results: dict[str, dict[str, Any]] = {
                 person_id: {
                     "id": person_id,
                     "success": False,
-                    "error": "not_found" if person_id in library.people else "no_permission",
+                    "error": "no_permission",
                 }
                 for person_id in wanted
             }
@@ -296,7 +299,17 @@ class StubImmich:
                 return _error(400, "Not found or no person.update access")
             if face_id not in library.face_person:
                 return _error(400, "Not found or no face.update access")
+            old_id = library.face_person[face_id]
             library.face_person[face_id] = person_id
+            # Immich's reassignFacesById gives a person without a feature face the face that moved to it.
+            # It gives the person that lost its feature face another of its own, or none.
+            if person.feature_face_id is None:
+                person.feature_face_id = face_id
+            old = library.people.get(old_id) if old_id is not None else None
+            if old is not None and old_id != person_id and old.feature_face_id == face_id:
+                old.feature_face_id = next(
+                    (other for other, owner in library.face_person.items() if owner == old_id), None
+                )
             return _ok({"id": person_id, "name": person.name or "", "isHidden": person.is_hidden, "thumbnailPath": ""})
 
     def _image(self, asset_id: str, route: str, request: httpx.Request) -> httpx.Response:

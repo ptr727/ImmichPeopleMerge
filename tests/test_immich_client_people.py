@@ -177,11 +177,42 @@ def test_redirect_loop_and_missing_location_are_refused() -> None:
         bare.asset_image(A, "fullsize")
 
 
+class TrackedBody(httpx.SyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __iter__(self) -> Generator[bytes]:
+        yield b"abc"
+        yield b"def"
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def test_stream_yields_type_and_chunks_then_closes() -> None:
-    client = answer(httpx.Response(200, content=b"abcdef", headers={"content-type": "image/webp"}))
+    body = TrackedBody()
+    client = answer(httpx.Response(200, stream=body, headers={"content-type": "image/webp"}))
     with client.stream_asset_image(B, "thumbnail") as (content_type, chunks):
         assert content_type == "image/webp"
         assert b"".join(chunks) == b"abcdef"
+    assert body.closed
+
+
+class BrokenErrorBody(httpx.SyncByteStream):
+    def __iter__(self) -> Generator[bytes]:
+        raise httpx.ReadTimeout("timed out")
+        yield b""
+
+
+@pytest.mark.parametrize("call", ["asset", "stream"])
+def test_an_error_body_that_cannot_be_read_is_an_immich_error(call: str) -> None:
+    client = answer(httpx.Response(500, stream=BrokenErrorBody()))
+    with pytest.raises(ImmichError, match="unreachable"):
+        if call == "asset":
+            client.asset_image(A, "preview")
+        else:
+            with client.stream_asset_image(A, "preview"):
+                pytest.fail("the stream opened")
 
 
 def test_stream_raises_on_error_status_when_opened() -> None:
@@ -200,3 +231,11 @@ def test_a_body_that_breaks_while_reading_is_unreachable() -> None:
     client = answer(httpx.Response(200, stream=BrokenBody(), headers={"content-type": "image/jpeg"}))
     with pytest.raises(ImmichError, match="unreachable"):
         client.asset_image(A, "preview")
+
+
+def test_leaving_the_stream_unread_still_closes_it() -> None:
+    body = TrackedBody()
+    client = answer(httpx.Response(200, stream=body, headers={"content-type": "image/webp"}))
+    with client.stream_asset_image(B, "thumbnail"):
+        assert not body.closed
+    assert body.closed

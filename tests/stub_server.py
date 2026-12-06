@@ -12,6 +12,7 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,12 +45,15 @@ MAIN_PERMISSIONS = [
 ADMIN_PERMISSIONS = ["adminConfig.read", "adminConfig.update", "queue.read"]
 HOP_BY_HOP = {"transfer-encoding", "connection", "content-length", "keep-alive"}
 HOST = "127.0.0.1"
+# Seconds the app gets to bind its port before the run is abandoned.
+START_TIMEOUT = 10.0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stub_server.py", description="Serve the stub Immich and the app wired to it over real HTTP."
     )
+    parser.add_argument("--host", default=HOST, help="address both servers bind (default 127.0.0.1)")
     parser.add_argument("--stub-port", type=int, default=2283, help="port of the stub Immich (default 2283)")
     parser.add_argument("--app-port", type=int, default=8080, help="port of the app (default 8080)")
     parser.add_argument("--corpus", choices=("small", "large"), default="small", help="synthetic corpus size")
@@ -119,8 +123,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
-    stub_http = ThreadingHTTPServer((HOST, args.stub_port), make_handler(stub))
+    try:
+        stub_http = ThreadingHTTPServer((args.host, args.stub_port), make_handler(stub))
+    except OSError as error:
+        print(f"stub_server: cannot bind the stub Immich to {args.host}:{args.stub_port}: {error}", file=sys.stderr)
+        return 1
     stub_http.daemon_threads = True
+    # The app reaches the stub on a loopback address even when both servers listen on every interface.
     stub_url = f"http://{HOST}:{stub_http.server_address[1]}"
     with tempfile.TemporaryDirectory(prefix="stub-server-") as scratch:
         env = Environment(
@@ -142,7 +151,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             database_check=lambda _url: DatabaseStatus(reachable=True, schema_ok=True, counts=counts),
             workbench=workbench,
         )
-        server = uvicorn.Server(uvicorn.Config(create_app(deps), host=HOST, port=args.app_port, log_level="warning"))
+        server = uvicorn.Server(
+            uvicorn.Config(create_app(deps), host=args.host, port=args.app_port, log_level="warning")
+        )
         threads = [
             threading.Thread(target=stub_http.serve_forever, name="stub-http", daemon=True),
             threading.Thread(target=server.run, name="app", daemon=True),
@@ -150,8 +161,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         workbench.start()
         for thread in threads:
             thread.start()
-        print(f"stub Immich: {stub_url}", flush=True)
-        print(f"app: http://{HOST}:{args.app_port}", flush=True)
+        deadline = time.monotonic() + START_TIMEOUT
+        while not server.started and threads[1].is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not server.started:
+            print(
+                f"stub_server: the app did not start on {args.host}:{args.app_port}, is the port in use?",
+                file=sys.stderr,
+            )
+            server.should_exit = True
+            stub_http.shutdown()
+            stub_http.server_close()
+            return 1
+        print(f"stub Immich: http://{args.host}:{stub_http.server_address[1]}", flush=True)
+        print(f"app: http://{args.host}:{args.app_port}", flush=True)
         stop.wait()
         server.should_exit = True
         stub_http.shutdown()

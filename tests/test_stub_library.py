@@ -261,3 +261,49 @@ def test_face_source_reflects_a_merge(corpus: Corpus) -> None:
 def test_face_source_needs_a_library() -> None:
     with pytest.raises(ValueError, match="no library"):
         StubImmich().face_source()
+
+
+def test_reassign_gives_a_person_without_a_feature_face_the_moved_face(corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    assert stub.library is not None
+    person = corpus.largest_person[0]
+    stub.library.people[person].feature_face_id = None
+    loose = next(face for face, owner in stub.library.face_person.items() if owner is None)
+    client(stub).reassign_face(person, loose)
+    assert stub.library.people[person].feature_face_id == loose
+    other = next(face for face, owner in stub.library.face_person.items() if owner is None)
+    client(stub).reassign_face(person, other)
+    assert stub.library.people[person].feature_face_id == loose
+
+
+def test_reassign_moves_a_feature_face_off_the_person_that_lost_it(corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    assert stub.library is not None
+    old, new = unnamed(stub, 2)
+    featured = stub.library.people[old].feature_face_id
+    assert featured is not None
+    client(stub).reassign_face(new, featured)
+    replacement = stub.library.people[old].feature_face_id
+    assert replacement != featured
+    if replacement is not None:
+        assert stub.library.face_person[replacement] == old
+
+
+def test_reassign_off_a_one_face_person_leaves_no_feature_face(corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    assert stub.library is not None
+    ones = [pid for pid in stub.library.people if len(faces_of(stub, pid)) == 1]
+    old = ones[0]
+    new = next(pid for pid in stub.library.people if pid != old)
+    (face,) = faces_of(stub, old)
+    client(stub).reassign_face(new, face)
+    assert stub.library.people[old].feature_face_id is None
+
+
+def test_merge_answers_no_permission_for_every_unplaceable_id(corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    a, b, _ = unnamed(stub, 3)
+    ghost = "00000000-0000-4000-8000-0000000000ff"
+    results = client(stub).merge_people([ghost, a, b])
+    assert results[0] == BulkIdResult(ghost, False, "no_permission")
+    assert results[1].success
