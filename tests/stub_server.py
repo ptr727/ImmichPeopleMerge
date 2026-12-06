@@ -1,0 +1,165 @@
+"""Serve the stub Immich and the app wired to it over real HTTP, for browser tests and manual review.
+
+    uv run python tests/stub_server.py --corpus small --stub-port 2283 --app-port 8080
+
+The stub holds a synthetic library, and the app reads its faces from that library.
+A merge made through the stub therefore shows in the next search.
+Stop it with SIGINT or SIGTERM.
+"""
+
+import argparse
+import signal
+import sys
+import tempfile
+import threading
+from collections.abc import Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import FrameType
+
+import httpx
+import uvicorn
+from stub_immich import KeyRecord, Library, StubImmich
+
+from immich_people_merge import synthetic
+from immich_people_merge.api import Dependencies, create_app
+from immich_people_merge.config import Environment, SettingsStore
+from immich_people_merge.immich_schema import DatabaseStatus
+from immich_people_merge.workbench import Workbench
+
+MAIN_KEY = "stub-main-key"
+ADMIN_KEY = "stub-admin-key"
+MAIN_PERMISSIONS = [
+    "user.read",
+    "person.read",
+    "person.merge",
+    "face.read",
+    "face.update",
+    "asset.read",
+    "asset.view",
+    "asset.download",
+    "userPreference.read",
+    "userPreference.update",
+]
+ADMIN_PERMISSIONS = ["adminConfig.read", "adminConfig.update", "queue.read"]
+HOP_BY_HOP = {"transfer-encoding", "connection", "content-length", "keep-alive"}
+HOST = "127.0.0.1"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="stub_server.py", description="Serve the stub Immich and the app wired to it over real HTTP."
+    )
+    parser.add_argument("--stub-port", type=int, default=2283, help="port of the stub Immich (default 2283)")
+    parser.add_argument("--app-port", type=int, default=8080, help="port of the app (default 8080)")
+    parser.add_argument("--corpus", choices=("small", "large"), default="small", help="synthetic corpus size")
+    parser.add_argument("--seed", type=int, default=0, help="corpus seed (default 0)")
+    parser.add_argument("--static-dir", type=Path, default=Path("frontend/dist"), help="built frontend to serve")
+    return parser
+
+
+def make_handler(stub: StubImmich) -> type[BaseHTTPRequestHandler]:
+    """A request handler that adapts each HTTP request to an httpx request for the stub."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _serve(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            request = httpx.Request(
+                self.command,
+                f"http://{self.headers.get('Host') or HOST}{self.path}",
+                headers=list(self.headers.items()),
+                content=body,
+            )
+            try:
+                response = stub.handle(request)
+            except httpx.HTTPError:
+                # An unreachable stub answers by dropping the connection, as a dead server would.
+                self.close_connection = True
+                return
+            self.send_response(response.status_code)
+            for name, value in response.headers.items():
+                if name.lower() not in HOP_BY_HOP:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(response.content)))
+            self.end_headers()
+            self.wfile.write(response.content)
+
+        do_GET = do_POST = do_PUT = do_DELETE = _serve  # noqa: N815
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    return Handler
+
+
+def build_stub(corpus_name: str, seed: int) -> StubImmich:
+    corpus = synthetic.large(seed) if corpus_name == "large" else synthetic.small(seed)
+    stub = StubImmich(version=(3, 4, 2), library=Library.from_corpus(corpus))
+    stub.keys[MAIN_KEY] = KeyRecord(MAIN_PERMISSIONS, admin=False)
+    stub.keys[ADMIN_KEY] = KeyRecord(ADMIN_PERMISSIONS)
+    return stub
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run both servers until a signal arrives; exit 130 after SIGINT and 0 after SIGTERM."""
+    args = build_parser().parse_args(argv)
+    stub = build_stub(args.corpus, args.seed)
+    assert stub.library is not None
+    faces = stub.library.corpus.faces
+    stop = threading.Event()
+    received: list[int] = []
+
+    def on_signal(number: int, _frame: FrameType | None) -> None:
+        received.append(number)
+        stop.set()
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    stub_http = ThreadingHTTPServer((HOST, args.stub_port), make_handler(stub))
+    stub_http.daemon_threads = True
+    stub_url = f"http://{HOST}:{stub_http.server_address[1]}"
+    with tempfile.TemporaryDirectory(prefix="stub-server-") as scratch:
+        env = Environment(
+            immich_url=stub_url,
+            immich_external_url=stub_url,
+            api_key=MAIN_KEY,
+            admin_api_key=ADMIN_KEY,
+            database_url=None,
+            config_dir=Path(scratch) / "config",
+            cache_dir=Path(scratch) / "cache",
+            port=args.app_port,
+            static_dir=args.static_dir,
+        )
+        workbench = Workbench(stub.face_source())
+        counts = {"faces": len(faces.face_ids), "people": len(stub.library.people)}
+        deps = Dependencies(
+            env=env,
+            settings=SettingsStore(env.config_dir),
+            database_check=lambda _url: DatabaseStatus(reachable=True, schema_ok=True, counts=counts),
+            workbench=workbench,
+        )
+        server = uvicorn.Server(uvicorn.Config(create_app(deps), host=HOST, port=args.app_port, log_level="warning"))
+        threads = [
+            threading.Thread(target=stub_http.serve_forever, name="stub-http", daemon=True),
+            threading.Thread(target=server.run, name="app", daemon=True),
+        ]
+        workbench.start()
+        for thread in threads:
+            thread.start()
+        print(f"stub Immich: {stub_url}", flush=True)
+        print(f"app: http://{HOST}:{args.app_port}", flush=True)
+        stop.wait()
+        server.should_exit = True
+        stub_http.shutdown()
+        for thread in threads:
+            thread.join(timeout=10)
+        stub_http.server_close()
+    return 130 if signal.SIGINT in received else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

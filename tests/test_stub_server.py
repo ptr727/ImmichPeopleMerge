@@ -1,0 +1,130 @@
+import json
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+import stub_server
+
+TESTS = Path(__file__).parent
+SCRIPT = TESTS / "stub_server.py"
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def fetch(url: str, key: str | None = None) -> tuple[int, bytes, str]:
+    request = urllib.request.Request(url, headers={"x-api-key": key} if key else {})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, response.read(), response.headers.get("content-type", "")
+    except urllib.error.HTTPError as error:
+        return error.code, error.read(), error.headers.get("content-type", "")
+
+
+def post(url: str, key: str, body: object, method: str = "POST") -> tuple[int, bytes]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        method=method,
+        headers={"x-api-key": key, "content-type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return response.status, response.read()
+
+
+def run_script(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=60, check=False)
+
+
+def test_help_exits_zero() -> None:
+    result = run_script("--help")
+    assert result.returncode == 0
+    for option in ("--stub-port", "--app-port", "--corpus", "--seed", "--static-dir"):
+        assert option in result.stdout
+
+
+def test_unknown_argument_exits_two() -> None:
+    result = run_script("--bogus")
+    assert result.returncode == 2
+    assert "--bogus" in result.stderr
+
+
+def test_bad_corpus_choice_exits_two() -> None:
+    assert run_script("--corpus", "huge").returncode == 2
+
+
+def start(stub_port: int, app_port: int) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, str(SCRIPT), "--stub-port", str(stub_port), "--app-port", str(app_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def wait_ready(app_port: int, process: subprocess.Popen[str]) -> dict[str, object]:
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        assert process.poll() is None, process.communicate()
+        try:
+            status, body, _ = fetch(f"http://127.0.0.1:{app_port}/api/store")
+        except OSError:
+            time.sleep(0.2)
+            continue
+        if status == 200 and json.loads(body)["state"] == "ready":
+            return json.loads(body)
+        time.sleep(0.2)
+    raise AssertionError("the app never became ready")
+
+
+@pytest.mark.parametrize(("sent", "code"), [(signal.SIGTERM, 0), (signal.SIGINT, 130)])
+def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, code: int) -> None:
+    stub_port, app_port = free_port(), free_port()
+    process = start(stub_port, app_port)
+    try:
+        status = wait_ready(app_port, process)
+        assert status["faces"] == 584
+        people = json.loads(fetch(f"http://127.0.0.1:{app_port}/api/people?limit=1")[1])
+        face = people["people"][0]["thumbnail_face_id"]
+        code_ok, body, content_type = fetch(f"http://127.0.0.1:{app_port}/img/face/{face}")
+        assert (code_ok, content_type) == (200, "image/jpeg")
+        assert body[:2] == b"\xff\xd8"
+        everyone = json.loads(fetch(f"http://127.0.0.1:{app_port}/api/people?limit=500")[1])["people"]
+        merge_status, merged = post(
+            f"http://127.0.0.1:{stub_port}/api/people/merge",
+            stub_server.MAIN_KEY,
+            {"ids": [everyone[-1]["id"], everyone[-2]["id"]]},
+        )
+        assert merge_status == 200
+        assert [row["success"] for row in json.loads(merged)] == [True, True]
+        refreshed = json.loads(post(f"http://127.0.0.1:{app_port}/api/refresh", "", {})[1])
+        assert refreshed["assignment_generation"] == 1
+        version = json.loads(fetch(f"http://127.0.0.1:{stub_port}/api/server/version", stub_server.MAIN_KEY)[1])
+        assert version["major"] == 3
+        assert fetch(f"http://127.0.0.1:{stub_port}/api/server/version")[0] == 401
+        process.send_signal(sent)
+        assert process.wait(timeout=20) == code
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def test_build_stub_has_both_keys_and_a_library() -> None:
+    stub = stub_server.build_stub("small", 0)
+    assert stub.library is not None
+    assert set(stub.keys) == {stub_server.MAIN_KEY, stub_server.ADMIN_KEY}
+    assert "person.merge" in stub.keys[stub_server.MAIN_KEY].permissions
