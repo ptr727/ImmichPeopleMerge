@@ -1,0 +1,326 @@
+from dataclasses import replace
+from datetime import datetime
+
+import numpy as np
+import pytest
+
+from immich_people_merge import synthetic
+from immich_people_merge.candidates import Candidate, CandidateEngine, SearchResult, UnknownAnchorError
+from immich_people_merge.face_store import (
+    AssetRecord,
+    AssignmentSnapshot,
+    FaceSnapshot,
+    FaceStore,
+    PersonRecord,
+)
+
+CAPS = (0.3, 0.5, 0.8, 2.0)
+
+
+def build(min_faces: int = 1) -> tuple[synthetic.Corpus, FaceStore]:
+    corpus = synthetic.small(min_faces=min_faces)
+    return corpus, FaceStore(corpus.faces, corpus.assignments)
+
+
+def brute_force(store: FaceStore, anchor_id: str, cap: float) -> list[dict[str, object]]:
+    """A plain full distance matrix, written without the engine's chunking or grouping."""
+    people = [p.id for p in store.people]
+    anchor_person = people.index(anchor_id)
+    faces = store.embeddings
+    owner = store.face_person.tolist()
+    anchor_faces = [i for i, p in enumerate(owner) if p == anchor_person]
+    other_faces = [i for i, p in enumerate(owner) if p != anchor_person]
+    distance = 1.0 - faces[other_faces].astype(np.float64) @ faces[anchor_faces].astype(np.float64).T
+    anchor_assets = {int(store.face_asset[i]) for i in anchor_faces}
+    groups: dict[object, list[int]] = {}
+    for position, face in enumerate(other_faces):
+        key: object = owner[face] if owner[face] >= 0 else ("loose", face)
+        groups.setdefault(key, []).append(position)
+    found = []
+    for key, positions in groups.items():
+        per_face = distance[positions].min(axis=1)
+        if per_face.min() > cap:
+            continue
+        best = positions[int(per_face.argmin())]
+        found.append(
+            {
+                "id": people[key] if isinstance(key, int) else store.face_ids[other_faces[positions[0]]],
+                "best": float(per_face.min()),
+                "face": store.face_ids[other_faces[best]],
+                "anchor": store.face_ids[anchor_faces[int(distance[best].argmin())]],
+                "in_cap": int((per_face <= cap).sum()),
+                "co": len({int(store.face_asset[other_faces[p]]) for p in positions} & anchor_assets),
+                "tie_faces": {
+                    store.face_ids[other_faces[p]]
+                    for p, d in zip(positions, per_face, strict=True)
+                    if d - per_face.min() < 1e-6
+                },
+                "tie_anchors": {
+                    store.face_ids[anchor_faces[a]]
+                    for a, d in enumerate(distance[best])
+                    if d - distance[best].min() < 1e-6
+                },
+            }
+        )
+    found.sort(key=lambda item: (item["best"], item["id"]))  # type: ignore[arg-type,return-value]
+    return found
+
+
+def assert_matches(store: FaceStore, result: SearchResult, anchor_id: str, cap: float) -> None:
+    expected = brute_force(store, anchor_id, cap)
+    assert [c.id for c in result.candidates] == [item["id"] for item in expected]
+    for candidate, item in zip(result.candidates, expected, strict=True):
+        assert candidate.best_distance == pytest.approx(item["best"], abs=1e-5)
+        assert candidate.best_face.id in item["tie_faces"]  # type: ignore[operator]
+        assert candidate.anchor_face_id in item["tie_anchors"]  # type: ignore[operator]
+        assert candidate.in_cap_count == item["in_cap"]
+        assert candidate.co_occurrence == item["co"]
+
+
+def assert_same_candidates(actual: tuple[Candidate, ...], expected: tuple[Candidate, ...]) -> None:
+    """Equal except that distances may differ in the last float32 bits when block shapes differ."""
+    assert [c.id for c in actual] == [c.id for c in expected]
+    for got, want in zip(actual, expected, strict=True):
+        assert got.best_distance == pytest.approx(want.best_distance, abs=1e-6)
+        assert replace(got, best_distance=0.0) == replace(want, best_distance=0.0)
+
+
+def anchors_of(corpus: synthetic.Corpus) -> list[str]:
+    return [corpus.largest_person[i] for i in (0, 2, 3, 12)]
+
+
+def test_engine_matches_brute_force() -> None:
+    corpus, store = build()
+    engine = CandidateEngine(store)
+    for anchor_id in anchors_of(corpus):
+        for cap in CAPS:
+            result = engine.search(anchor_id, cap)
+            assert result.method == "exact"
+            assert_matches(store, result, anchor_id, cap)
+
+
+def test_exemplar_path_equals_exact_path() -> None:
+    corpus, store = build()
+    exact = CandidateEngine(store)
+    pruned = CandidateEngine(store, budget=1, max_exemplars=4, block_cells=500)
+    for anchor_id in anchors_of(corpus):
+        for cap in CAPS:
+            expected = exact.search(anchor_id, cap)
+            result = pruned.search(anchor_id, cap)
+            assert result.method == "exemplar"
+            assert result.survivors <= result.candidate_faces
+            assert_same_candidates(result.candidates, expected.candidates)
+            assert_matches(store, result, anchor_id, cap)
+    tight = pruned.search(corpus.largest_person[0], 0.3)
+    assert tight.survivors < tight.candidate_faces
+
+
+def test_exemplar_path_with_more_exemplars_than_anchor_faces() -> None:
+    corpus, store = build()
+    anchor_id = corpus.largest_person[4]
+    result = CandidateEngine(store, budget=1, max_exemplars=10_000).search(anchor_id, 0.5)
+    assert result.method == "exemplar"
+    assert_same_candidates(result.candidates, CandidateEngine(store).search(anchor_id, 0.5).candidates)
+
+
+@pytest.mark.parametrize("min_faces", [1, 2, 10])
+def test_identity_recovery(min_faces: int) -> None:
+    corpus, store = build(min_faces)
+    engine = CandidateEngine(store)
+    for identity in corpus.named_identities:
+        anchor_id = corpus.largest_person.get(identity)
+        if anchor_id is None:
+            continue
+        expected = {
+            face_id
+            for face_id, who in zip(store.face_ids, corpus.identity_of_face.tolist(), strict=True)
+            if who == identity
+        }
+        members = {face_id for face_id, person in corpus.assignments.face_person.items() if person == anchor_id}
+        for _ in range(20):
+            found = engine.search(anchor_id, 0.3).candidates
+            if not found:
+                break
+            for candidate in found:
+                if candidate.person_id is None:
+                    members.add(candidate.best_face.id)
+                else:
+                    members |= {f for f, p in corpus.assignments.face_person.items() if p == candidate.person_id}
+            store.apply_assignments(
+                AssignmentSnapshot(
+                    store.people, {**corpus.assignments.face_person, **dict.fromkeys(members, anchor_id)}
+                )
+            )
+        assert members == expected
+        store.apply_assignments(corpus.assignments)
+
+
+def test_lookalikes_sit_between_the_default_threshold_and_the_cap() -> None:
+    corpus, store = build()
+    engine = CandidateEngine(store)
+    nearest: list[float] = []
+    for first, second in corpus.lookalike_pairs:
+        anchor_id = corpus.largest_person[first]
+        partner = {
+            p
+            for p, who in zip(corpus.assignments.face_person.values(), corpus.identity_of_face.tolist(), strict=True)
+            if who == second
+        }
+        partner.discard(None)
+        near = [c for c in engine.search(anchor_id, 0.3).candidates if c.person_id in partner]
+        wide = [c for c in engine.search(anchor_id, 0.8).candidates if c.person_id in partner]
+        assert near == []
+        assert wide
+        assert all(0.3 < c.best_distance < 0.8 for c in wide)
+        nearest.append(min(c.best_distance for c in wide))
+    assert 0.3 < min(nearest) < 0.6
+
+
+def test_candidate_fields_for_person_and_loose_face() -> None:
+    corpus, store = build()
+    result = CandidateEngine(store).search(corpus.largest_person[0], 2.0)
+    kinds = {c.kind for c in result.candidates}
+    assert kinds == {"person", "face"}
+    person = next(c for c in result.candidates if c.kind == "person" and c.name is not None)
+    assert person.face_count == int(store.person_face_counts[store.person_index[person.id]])
+    assert person.best_face.asset_id in {a.id for a in store.assets}
+    row = store.face_index[person.best_face.id]
+    assert person.best_face.box == tuple(store.boxes[row].tolist())
+    assert person.photo_date == store.assets[int(store.face_asset[row])].local_datetime
+    loose = next(c for c in result.candidates if c.kind == "face")
+    assert (loose.person_id, loose.name, loose.is_hidden, loose.face_count) == (None, None, False, 1)
+    assert loose.co_occurrence in (0, 1)
+    assert loose.id == loose.best_face.id
+    assert any(c.is_hidden for c in result.candidates)
+    assert any(c.co_occurrence > 0 for c in result.candidates)
+    distances = [c.best_distance for c in result.candidates]
+    assert distances == sorted(distances)
+    assert result.anchor_faces + result.candidate_faces == len(store.face_ids)
+
+
+def test_cache_hit_and_generation_invalidation() -> None:
+    corpus, store = build()
+    engine = CandidateEngine(store, cache_size=2)
+    anchor_id = corpus.largest_person[0]
+    first = engine.search(anchor_id, 0.5)
+    assert engine.search(anchor_id, 0.5) is first
+    assert engine.search(anchor_id, 0.4) is not first
+    store.apply_assignments(corpus.assignments)
+    assert engine.search(anchor_id, 0.5) is first
+    moved = dict(corpus.assignments.face_person)
+    moved[next(face_id for face_id, person in moved.items() if person is None)] = anchor_id
+    store.apply_assignments(AssignmentSnapshot(corpus.assignments.people, moved))
+    second = engine.search(anchor_id, 0.5)
+    assert second is not first
+    other = corpus.largest_person[2]
+    engine.search(other, 0.5)
+    engine.search(other, 0.6)
+    assert engine.search(anchor_id, 0.5) is not second
+
+
+def test_error_paths_and_empty_anchor() -> None:
+    corpus, store = build()
+    engine = CandidateEngine(store)
+    with pytest.raises(UnknownAnchorError):
+        engine.search("no-such-person", 0.5)
+    with pytest.raises(KeyError):
+        engine.search("no-such-person", 0.5)
+    for bad in (0.0, -0.1, 2.5, float("nan")):
+        with pytest.raises(ValueError, match="distance cap"):
+            engine.search(corpus.largest_person[0], bad)
+    with pytest.raises(ValueError, match="at least 1"):
+        CandidateEngine(store, max_exemplars=0)
+    emptied = AssignmentSnapshot(store.people, {})
+    store.apply_assignments(emptied)
+    result = engine.search(corpus.largest_person[0], 0.5)
+    assert result.candidates == ()
+    assert result.anchor_faces == 0
+    assert result.method == "exact"
+
+
+def test_nothing_in_cap_returns_no_candidates() -> None:
+    corpus, store = build()
+    result = CandidateEngine(store).search(corpus.largest_person[0], 1e-6)
+    assert result.candidates == ()
+    assert result.survivors == result.candidate_faces
+
+
+def test_candidate_is_a_value() -> None:
+    corpus, store = build()
+    candidate = CandidateEngine(store).search(corpus.largest_person[0], 0.5).candidates[0]
+    assert isinstance(candidate, Candidate)
+    assert candidate.id == (candidate.person_id or candidate.best_face.id)
+
+
+def test_anchor_blocks_merge_to_the_brute_force_answer() -> None:
+    corpus, store = build()
+    engine = CandidateEngine(store, anchor_block=7, block_cells=50)
+    for anchor_id in anchors_of(corpus):
+        for cap in CAPS:
+            assert_matches(store, engine.search(anchor_id, cap), anchor_id, cap)
+    with pytest.raises(ValueError, match="anchor_block"):
+        CandidateEngine(store, anchor_block=0)
+
+
+@pytest.mark.parametrize("cap", [0.3, 0.5, 0.8])
+@pytest.mark.parametrize("offset", [5e-5, 1e-4, 2e-4, 5e-4])
+def test_exemplar_radius_survives_float32_rounding(cap: float, offset: float) -> None:
+    """An anchor face a hair from its exemplar has a float32 dot of exactly 1, which must not zero the radius."""
+    alpha = float(np.arccos(1 - cap)) - 1e-6
+    angles = [0.0, offset, offset + alpha]
+    embeddings = np.array([[np.cos(t), np.sin(t)] for t in angles], dtype=np.float32)
+    faces = FaceSnapshot(
+        ["x", "a", "c"],
+        embeddings,
+        np.array([0, 1, 2], dtype=np.int32),
+        np.zeros((3, 4), dtype=np.int32),
+        np.ones((3, 2), dtype=np.int32),
+        [AssetRecord(f"s{i}", datetime(2020, 1, 1)) for i in range(3)],
+    )
+    people = [PersonRecord("anchor", None, False), PersonRecord("other", None, False)]
+    store = FaceStore(faces, AssignmentSnapshot(people, {"x": "anchor", "a": "anchor", "c": "other"}))
+    exact = CandidateEngine(store).search("anchor", cap)
+    pruned = CandidateEngine(store, budget=1, max_exemplars=1).search("anchor", cap)
+    assert pruned.method == "exemplar"
+    assert [c.id for c in pruned.candidates] == [c.id for c in exact.candidates] == ["other"]
+
+
+def test_gathered_blocks_stay_within_block_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    corpus, store = build()
+    block_cells = store.dimension * 40
+    sizes: list[int] = []
+    original = CandidateEngine._gather  # pyright: ignore[reportPrivateUsage]
+
+    def spy(self: CandidateEngine, rows: np.ndarray) -> np.ndarray:  # type: ignore[type-arg]
+        block = original(self, rows)
+        sizes.append(int(block.size))
+        return block
+
+    monkeypatch.setattr(CandidateEngine, "_gather", spy)
+    anchor_id = corpus.largest_person[0]
+    for engine in (
+        CandidateEngine(store, block_cells=block_cells),
+        CandidateEngine(store, block_cells=block_cells, budget=1, max_exemplars=4),
+    ):
+        assert_matches(store, engine.search(anchor_id, 0.5), anchor_id, 0.5)
+    assert sizes
+    assert max(sizes) <= block_cells
+
+
+def test_co_occurrence_counts_photos_not_faces() -> None:
+    embeddings = np.array([[1.0, 0.0], [0.99, 0.1], [0.98, 0.2], [0.97, 0.24], [0.9, 0.4]], dtype=np.float32)
+    # Photo 0 holds two anchor faces and two faces of the candidate, photo 1 holds one more of the candidate.
+    faces = FaceSnapshot(
+        ["a1", "a2", "c1", "c2", "c3"],
+        embeddings,
+        np.array([0, 0, 0, 0, 1], dtype=np.int32),
+        np.zeros((5, 4), dtype=np.int32),
+        np.ones((5, 2), dtype=np.int32),
+        [AssetRecord("photo0", datetime(2020, 1, 1)), AssetRecord("photo1", datetime(2021, 1, 1))],
+    )
+    people = [PersonRecord("anchor", None, False), PersonRecord("cand", None, False)]
+    mapping = {"a1": "anchor", "a2": "anchor", "c1": "cand", "c2": "cand", "c3": "cand"}
+    store = FaceStore(faces, AssignmentSnapshot(people, mapping))
+    candidate = CandidateEngine(store).search("anchor", 2.0).candidates[0]
+    assert candidate.face_count == 3
+    assert candidate.co_occurrence == 1

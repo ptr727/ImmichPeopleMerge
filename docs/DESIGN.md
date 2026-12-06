@@ -252,8 +252,8 @@ One container, one process.
 | `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. |
 | `immich_client` | exists | REST client: server version, current user, key permissions. It grows to the full REST surface below. |
 | `api` | exists | FastAPI routes: `/healthz` and `/api/status` today, then the routes the frontend calls |
-| `face_store` | planned | Embeddings in memory as one L2-normalized float32 matrix (N x 512) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has `PostgresSource` and `FixtureSource` implementations, so most tests need no database. |
-| `candidates` | planned | The candidate engine (below) |
+| `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has a `FixtureSource` implementation today and a `PostgresSource` planned for phase 6, so most tests need no database. |
+| `candidates` | exists | The candidate engine (below) |
 | `merge` | planned | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, chunking, verification, and the journal |
 | `media` | planned | Face-crop and asset-image endpoints with caching |
 
@@ -345,12 +345,15 @@ The required schema in `immich_schema` is verified against Immich 3.4.2.
 - `face_search("faceId", embedding)`
 - `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "sourceType", "deletedAt", "isVisible", "ownerId")`
 - `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden", "thumbnailPath")`
-- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height)`
+- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height, "isEdited")`
 - `system_metadata(key, value)`, key `system-config`, for the recognition distance shown as a marker on the slider.
 
-The first three tables are identical in 3.4.2 and `v4.0.0-rc.0`.
-The `asset` and `system_metadata` reads were not compared between the two versions.
-See section 12.
+All five reads are identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column on 2026-12-06.
+`system_metadata` stores only the values that differ from the defaults, as nested JSON, so a missing `machineLearning.facialRecognition.maxDistance` means the default `0.5`.
+
+Faces are read with the filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
+A face is read when `asset_face."deletedAt"` is null, `asset_face."isVisible"` is true, `asset.visibility` is `timeline`, and `asset."deletedAt"` is null.
+`isVisible` is false only for a face outside an edited photo's crop.
 
 The status counts are faces, people, named people, and loose faces.
 
@@ -362,7 +365,8 @@ The UI shows load progress while the store is not ready.
 
 ### Candidate Engine
 
-- **Input:** anchor person id, a distance cap (default from `default_distance_cap`), and filters.
+- **Input:** anchor person id and a distance cap (default from `default_distance_cap`).
+  Filtering by kind, name, and hidden flag happens in the browser, so the engine takes no filters.
 - **A candidate is either a person or a loose face** (a face on no person).
   Both are ranked in one list by the same distance, and each carries its kind.
   A loose face is a candidate of exactly one face.
@@ -372,15 +376,33 @@ The UI shows load progress while the store is not ready.
 - **Why minimum face-to-face distance:** it is the same test Immich's recognition applies.
   A candidate under 0.3 is one Immich would have joined had its approximate search not missed it.
   A centroid per person fails for an anchor whose faces span decades.
-- **Cost control:** when anchor faces times candidate faces exceeds a budget, select up to 1,024 anchor exemplars by farthest-point sampling.
-  Find candidate faces within the cap plus the sampling radius, then recompute those survivors exactly against all anchor faces.
-  The response states whether it is exact or exemplar-bounded.
-- **Targets, to be measured in phase 1 and tuned:** under 5 s for a 2,000-face anchor and under 20 s for a 36,000-face anchor.
-  Results are cached per anchor until assignments change.
+- **Cost control:** when anchor faces times candidate faces exceeds a budget (2 billion by default), select up to 256 anchor exemplars by farthest-point sampling.
+  Each exemplar carries a radius, the largest Euclidean distance from it to the anchor faces assigned to it.
+  Cosine distance is not a metric, so the bounds use the Euclidean distance e = sqrt(2d) on unit vectors.
+  A candidate face survives when, for some exemplar x, e(c, x) minus the radius of x is within the cap.
+  By the triangle inequality every face within the cap of any anchor face survives, and the survivors are then recomputed exactly against all anchor faces.
+  The exemplar path is therefore exact, not an approximation, and the response states which path ran.
+  Its value is in skipping most of the product at small caps, because a large cap lets nearly every face survive.
+- **Targets:** under 5 s for a 2,000-face anchor and under 20 s for a 36,000-face anchor.
+  Results are cached per anchor, cap, and assignment generation until assignments change.
+- **Measured** on a 64-core Linux host with the large synthetic corpus (348,000 faces, 146,000 people, 512 dimensions), store load 0.5 s, each figure the range over repeated runs on a host with other load:
+
+  | Anchor faces | Cap | Method | Survivors | Seconds |
+  | --- | --- | --- | --- | --- |
+  | 1,934 | 0.6 | exact | 346,551 | 0.9 to 1.0 |
+  | 35,030 | 0.6 | exemplar | 313,455 | 13.5 to 18.6 |
+  | 1,934 | 0.3 | exact | 346,551 | 0.6 to 1.0 |
+  | 35,030 | 0.3 | exemplar | 7,170 | 1.5 to 2.6 |
+
+  At cap 0.6 the exemplar filter keeps every face, so the 36,000-face search costs the exemplar pass (about 2.6 s) plus the full exact product (about 14 s).
+  With 1,024 exemplars the sampling pass alone took about 9 s and pruned nothing more, which is why the default is 256.
+  The process peaked at 3.2 GB resident including the generator's own tables, and the store itself is about 0.7 GB.
 - **Output per candidate:** kind, person id where there is one, name, hidden flag, and face count.
   It also carries best distance, best face (id, asset id, box), matched anchor face, in-cap face count, photo date, and a co-occurrence count.
 - **Co-occurrence** is the number of photos containing both an anchor face and a candidate face.
   One person rarely appears twice in a photo, so a nonzero count is a strong "different person" warning.
+- **The store and engine are not thread-safe.**
+  The HTTP API (phase 3) serializes searches and assignment re-reads against one store, for example with one worker thread or a lock.
 - **The whole candidate list up to the cap is returned in one response.**
   Filtering by distance is then done in the browser.
   This is the structural fix for the flicker.
@@ -392,6 +414,8 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 
 - `GET /img/face/{faceId}?s=160|320` returns a square crop with about 40 percent padding.
   It is cut server-side from the Immich `preview` image by scaling the stored box to the fetched image's dimensions.
+  The stored box and its `imageWidth` and `imageHeight` are in the original image's coordinates, even when detection ran on an edited preview.
+  So for an edited asset (`asset."isEdited"`) the crop applies the asset's edits to the box first, or is cut from the unedited image.
   Face ids are immutable, so responses carry `Cache-Control: immutable` and sit in a size-bounded disk cache.
   When the face is the person's feature face, Immich's existing person thumbnail may be used instead.
 - `GET /img/asset/{assetId}?size=preview|fullsize` is a streamed proxy.
@@ -416,7 +440,8 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   The optional admin key carries `adminConfig.read`, and `adminConfig.update` only when settings writes are wanted.
   Neither key is ever sent to the browser.
 - **Writes are derived from the key, live.**
-  At startup the app reads `GET /api-keys/me`.
+  At startup the app reads `GET /api-keys/me`, which needs no permission of its own.
+  It returns the key's permissions as a flat list of strings such as `person.merge`, and a full-access key reads `["all"]`.
   A key without `person.merge` forces dry-run mode, and the UI says so.
   The `dry_run` setting forces it regardless.
 - **Main key permissions needed:**
@@ -426,7 +451,7 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 - **Admin key permissions:**
   `adminConfig.read` shows live settings.
   `adminConfig.update` plus the in-app toggle enables settings writes.
-  The permission for `PUT /users/me/preferences` is to be confirmed (section 12).
+  `PUT /users/me/preferences` needs `userPreference.update`.
 - **The container runs non-root with a read-only root filesystem** and writable volumes only for `/config` and `/cache`.
 - **Version 1 has no login of its own.**
   It must sit on a trusted network behind a reverse proxy, the same exposure power tools has today.
@@ -628,7 +653,7 @@ Its output is generated at test time rather than committed.
 - **Embeddings:** identities placed on the unit sphere with several appearance modes each, split into over-fragmented "people" at controlled distances.
   The corpus includes look-alike identities at confusing distances, co-occurrence photos, loose faces, and a named and unnamed mix.
   The generator takes a "minimum faces" parameter that turns small clusters into loose faces.
-  A test asserts the same identities are recovered at 1, 2, and 10.
+  A test asserts that each named identity is recovered whole, starting from its largest person, at 1, 2, and 10.
 - **Images:** procedurally drawn faces whose features derive from the identity seed, with per-face variation, composed into photos of 1 to 5 faces at known boxes.
   A reviewer can see at a glance whether a grid holds one identity.
   A pixel test can check that each crop lands on its box.
@@ -721,44 +746,58 @@ No other operating system is required.
 | Phase | Work | Done when |
 | --- | --- | --- |
 | P0 | Skeleton: Status page, live settings, container image, and a disposable test Immich instance | Done. The status page shows version, key permissions, derived modes, schema check, and counts against the test instance. |
-| P1 | Engine: synthetic generator, `face_store` with `FixtureSource`, candidate engine, unit tests | Engine matches brute force, and timings are recorded for the large corpus |
+| P1 | Engine: synthetic generator, `face_store` with `FixtureSource`, candidate engine, unit tests | Done. The engine matches brute force in tests, and the large-corpus timings are in section 5. |
 | P2 | Face Settings explorer, read-only first, then gated writes | Read-only page passes against the stub, and the gated write flow passes against the disposable test instance |
 | P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | API tests pass against the stub |
 | P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Section 9 screenshots reviewed and assertions pass |
 | P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | 120-person stub merge and injected-failure runs pass |
-| P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows | Tier 2 passes against Immich 3.4.2 and 4.0 (the release candidate until 4.0.0 is out) |
+| P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Tier 2 passes against Immich 3.4.2 and 4.0 (the release candidate until 4.0.0 is out) |
 | P7 | Beta and first public release, with develop prereleases and develop-tagged images | A beta build is published and its image runs |
 | P8 | Trial on a real library in dry-run, using a disposable copy | The maintainer accepts the workflow on the real library |
 | P9 | Enable merges, first release, README with synthetic screenshots | First real merges verified in Immich |
 
 ## 12. Verify Before Relying On
 
+### Confirmed From Source
+
+Read at the `v3.4.2` and `v4.0.0-rc.0` tags on 2026-12-06.
+No `v4.0.0` tag existed yet.
+
+- **`PUT /faces/{id}` takes the person in the path and the face in the body.**
+  The service passes the path id as the person group and the body id to the face lookup, and the repository moves that face.
+  Tier 2 still confirms it on both versions before any real use.
+- **The API's person id is `person."personGroupId"`,** and `asset_face` carries `"personGroupId"` with no person id column, at both tags.
+- **`GET /api-keys/me` needs no permission.**
+  Its permission list is a flat array of strings, `["all"]` for a full-access key, and it refuses a session that is not an API key.
+- **Merging is `POST /people/merge` with `{ids}`,** the first id the target.
+  The API sets no maximum on the number of ids, so the chunk size is the tool's own choice.
+  A merge never writes the target's `faceAssetId`, so merging into a named person keeps its feature photo.
+  It copies a source's name and birth date only where the target has none.
+- **`asset_face."isVisible"`** is false only for a face outside an edited photo's crop, and Immich's own face counts exclude it (section 5).
+- **Face boxes are stored in original image coordinates.**
+  Detection on an edited preview maps its box back through the edits before storing it (section 5, Images).
+- **Detection and recognition `force`.**
+  Detection with `force` undefined queues every asset and keeps existing faces, which is likely the UI's Refresh (the UI mapping is inferred).
+  `false` queues only assets never processed, and `true` deletes machine learning faces first.
+  Recognition with `force` undefined or `false` queues only faces on no person, and `true` takes every machine learning face off its person.
+- **`PUT /users/me/preferences` needs `userPreference.update`** at both tags.
+- **Settings with a config file in use differ between versions.**
+  At 3.4.2 `PUT /admin/config` refuses with 400 while `IMMICH_CONFIG_FILE` is set, and `GET /server/features` reports `configFile`.
+  At 4.0 the config is layered default, database, file, then environment, each later layer winning per field.
+  A field set by the file or the environment is locked, and a write that changes a locked field is refused with 400.
+- **`GET /admin/config/fields` (4.0 only)** needs `adminConfig.read` and returns an array.
+  Each element holds the field's key, environment variable name, effective value, its sources lowest priority first, and `isEditable`.
+- **The `asset` and `system_metadata` reads** are identical at both tags (section 5).
+
+### Still to Verify
+
 - **Immich 4.0 final against the release candidate.**
   Re-diff the four schema files, the person and face controllers, and the permission enum at the `v4.0.0` tag, and read what #33591 removed.
-- **The `asset` and `system_metadata` reads on 4.0.**
-  Confirm `asset."localDateTime"`, `asset."deletedAt"`, and the `system-config` key shape.
-  Note that 4.0 lets database-stored config override the config file.
 - **The `vector` to `real[]` cast** on both database images, and its load time for 350,000 rows.
-- **Edited assets on 4.0.**
-  Detection now runs on edited previews, so confirm which image (`edited` true or false) a stored box belongs to.
-- **`PUT /faces/{id}` argument order.**
-  Version 1 uses it for loose faces.
-  The path id is the person and the body id is the face, as the controller text says.
-  One research read of the service code suggested the reverse, so confirm it in Tier 2 on both versions before any real use.
-- **Permission required by `GET /api-keys/me`** and the exact shape of its permission list.
-- **Whether merging into a named person changes its feature photo** (power tools issue #137).
-- **Box coordinate space.**
-  Confirm the stored box scales correctly onto `preview` and `fullsize` images, including rotated and edited assets.
-- **`asset_face."isVisible"` semantics** and whether invisible faces should be excluded.
+- **Box scaling onto real images** in Tier 2, on `preview` and `fullsize`, including rotated and edited assets.
 - **`fullsize` availability** for formats a browser cannot display from `original`.
 - **Immich's known merge race reports** (issues #31871, #29587, #31507) before choosing the chunk size.
 - **Licenses of the Tier 2 images**, one by one.
-- **Detection "Refresh" mode.**
-  Confirm the semantics when `force` is undefined.
-- **The shape of 4.0's `GET /admin/config/fields`.**
-- **`PUT /admin/config` with a config file in use.**
-  Confirm the behavior and how the tool detects a file-managed config.
-- **The permission needed for `PUT /users/me/preferences`.**
 - **cp314 aarch64 wheels** for every dependency.
 
 ## 13. README Requirements

@@ -26,7 +26,7 @@ REQUIRED: dict[str, list[str]] = {
         "ownerId",
     ],
     "person": ["ownerId", "personGroupId", "name", "faceAssetId", "isHidden", "thumbnailPath"],
-    "asset": ["id", "ownerId", "localDateTime", "deletedAt", "visibility", "width", "height"],
+    "asset": ["id", "ownerId", "localDateTime", "deletedAt", "visibility", "width", "height", "isEdited"],
     "system_metadata": ["key", "value"],
 }
 
@@ -35,11 +35,18 @@ COLUMNS_SQL = (
     "WHERE table_schema = current_schema() AND table_name = ANY(%s)"
 )
 
+# The filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
+VISIBLE_FACES: LiteralString = (
+    'FROM asset_face JOIN asset ON asset.id = asset_face."assetId" '
+    'WHERE asset_face."deletedAt" IS NULL AND asset_face."isVisible" IS TRUE '
+    "AND asset.visibility = 'timeline' AND asset.\"deletedAt\" IS NULL"
+)
+
 COUNTS_SQL: dict[str, LiteralString] = {
-    "faces": 'SELECT count(*) FROM asset_face WHERE "deletedAt" IS NULL',
+    "faces": "SELECT count(*) " + VISIBLE_FACES,
     "people": "SELECT count(*) FROM person",
     "named_people": "SELECT count(*) FROM person WHERE coalesce(name, '') <> ''",
-    "loose_faces": 'SELECT count(*) FROM asset_face WHERE "personGroupId" IS NULL AND "deletedAt" IS NULL',
+    "loose_faces": "SELECT count(*) " + VISIBLE_FACES + ' AND asset_face."personGroupId" IS NULL',
 }
 
 
