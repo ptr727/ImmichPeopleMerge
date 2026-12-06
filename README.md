@@ -39,18 +39,39 @@ See [Release History][history] for complete release notes and older versions.
 
 ## Table of Contents <!-- omit from toc -->
 
+- [How This Project Is Built](#how-this-project-is-built)
 - [Questions or Issues](#questions-or-issues)
+- [Contributing](#contributing)
 - [3rd Party Tools](#3rd-party-tools)
 - [License](#license)
+
+## How This Project Is Built
+
+ImmichPeopleMerge is built mostly by an AI coding agent, [Claude Code][claude-code-link], working under a human maintainer.
+It is the maintainer's first project built this way, and this section says so plainly rather than leaving it to be guessed.
+
+- **The maintainer writes the specification.** The problem, the requirements, the design decisions, and the [design document][design] come from the maintainer.
+- **The agent writes most of the code, tests, and documentation.** It works from that specification and the rules in [AGENTS.md][agents].
+- **The maintainer validates the result.** Each feature is tested by hand against a disposable copy of a real Immich library before it is trusted.
+- **Automated gates check every change.** Linters, strict type checkers, and tests run on every change, and an independent agent review runs before each pull request.
+
+A change is not merged because an agent wrote it or because the gates pass.
+It is merged once the maintainer has tested it and accepts it.
 
 ## Questions or Issues
 
 Report bugs and ask questions in [GitHub Issues][issues-link].
 
+## Contributing
+
+Contributions from people and from AI agents are welcome, and both are held to the same bar.
+[CONTRIBUTING.md][contributing] explains how to write an issue and a pull request, with guidance for agents doing either.
+
 ## 3rd Party Tools
 
 The third-party tools, libraries, and actions this project depends on.
 
+- [Claude Code][claude-code-link]: AI coding agent that writes most of this project.
 - [Codecov][codecov-link]: Coverage reporting service.
 - [cspell][cspell-link]: Spell checker.
 - [Docker][docker-link]: Container build and runtime platform.
@@ -94,11 +115,15 @@ Licensed under the [MIT License][license]\
 
 <!-- Repo -->
 
+[agents]: ./AGENTS.md
+[contributing]: ./CONTRIBUTING.md
+[design]: ./docs/DESIGN.md
 [history]: ./HISTORY.md
 [license]: ./LICENSE
 
 <!-- External -->
 
+[claude-code-link]: https://claude.com/claude-code
 [codecov-link]: https://about.codecov.io/
 [cspell-link]: https://cspell.org
 [dependabot-link]: https://github.com/dependabot
