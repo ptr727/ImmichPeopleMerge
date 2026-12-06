@@ -1,0 +1,803 @@
+# ImmichPeopleMerge Design and Implementation Plan
+
+ImmichPeopleMerge is a purpose-built, full-screen workbench for merging the people that Immich's face recognition over-splits.
+This document is the reference for implementers.
+Sections 1 to 3 record what was found and decided.
+Sections 4 to 10 are the specification.
+Section 11 is the phased work order.
+Section 12 lists the facts an implementer must verify before relying on them.
+Section 13 says what the README must cover.
+
+## 1. Context and Problem
+
+A strict face recognition distance (a maximum distance of 0.3) splits one real person into many Immich "people".
+  It avoids mixing two real people into one.
+That choice only works if merging the splits is fast and safe.
+Today it is neither.
+
+- **Immich's merge view** lets a user select at most 5 people per merge.
+  It hides most candidates and ranks by a single face per person.
+  It gives no way to open or zoom the source photo.
+- **immich-power-tools' merge dialog** shows at most 12 candidates and flickers between populated and empty as the threshold changes.
+  It is a small modal on a large screen.
+  It links to the person page but not to the photo.
+
+The intended outcome is a dedicated web app for one job.
+The user picks a person and sees every similar person at a chosen distance.
+The user verifies each by looking at the actual face in its actual photo.
+The user then merges hundreds of people in one action.
+
+### A Large Test Library
+
+The design is sized against a large test library with these measured facts.
+
+| Fact | Value |
+| --- | --- |
+| Immich version | 3.4.2 is the latest release, `v4.0.0-rc.0` is tagged, and 4.0.0 is expected soon |
+| Live faces / embeddings | 349,421 / 349,406 |
+| People | 147,691, one library owner |
+| Named people | 284 |
+| Unnamed people with exactly 1 face | 125,138 |
+| Unnamed people with 2 to 9 faces | 21,160 |
+| Named people with 1,000+ faces | 15, holding 101,631 faces |
+| Largest person | 35,967 faces |
+| Faces on no person (loose faces) | 1,615 |
+| Recognition settings | maximum distance 0.3, minimum faces 2 (an earlier run at 1 created most single-face people) |
+| Embedding | `vector(512)`, cosine distance, VectorChord `vchordrq` index |
+| One-vector exact scan in Postgres | 1.2 s |
+
+The tool must therefore handle an anchor person with tens of thousands of faces and a candidate pool of about 147,000 people.
+
+### What Immich's Minimum Faces Settings Do to the Data
+
+Two different settings share the name, and neither may change how this tool works.
+
+- **Minimum recognized faces** (recognition setting `minFaces`) decides whether a face with too few neighbors becomes a person.
+  At 1, every face becomes a person, so splits arrive as single-face people.
+  At 2 or more, such a face stays on no person, so splits arrive as loose faces.
+  A library that has run at different values holds both.
+- **Minimum faces** (per-user preference `people.minimumFaces`) only decides which unnamed people Immich's own pages show.
+
+The same real-world split shows up as a small person or as a loose face, depending on a setting.
+The user may change that setting at any time.
+The tool treats both as candidates (section 5).
+Large counts of small clusters are its normal case, not an edge case.
+
+## 2. Research Findings
+
+### Immich (read at tag v3.4.2)
+
+- **The 5 limit is a client constant, not a server rule.**
+  `MergeFaceSelector.svelte` refuses a sixth selection.
+  The server's `POST /people/merge` takes `{ids: uuid[]}` with the first id as the target.
+  It enforces only "at least two" and "no duplicates", and returns a per-id result list.
+  The older `POST /people/{id}/merge` is deprecated since v3.2.1.
+- **Most candidates are invisible in Immich's picker.**
+  `GET /people` returns an unnamed person only if they have at least the user's `people.minimumFaces` preference.
+  With a preference of 2, single-face people never appear.
+- **Immich ranks by one face per person.**
+  The `closestPersonId` ordering compares the two people's feature-face embeddings only, and returns no distance value.
+- **No REST endpoint exposes embeddings or distances.**
+  A tool that ranks by similarity must read `face_search` from the database, as power tools and the deduper already do.
+- **No face-crop endpoint exists.**
+  A client crops from the asset image using the bounding box from `GET /faces?id=<assetId>`.
+  Asset image sizes are `thumbnail`, `preview`, `fullsize`, and `original`.
+- **A merge is irreversible.**
+  The server moves the faces, deletes the merged person, and offers no undo endpoint.
+- **The `person` table has no id column.**
+  It is keyed by `"personGroupId"` and `"ownerId"`.
+- **Upstream contribution is closed to this work.**
+  `CONTRIBUTING.md` asks contributors not to open LLM-generated pull requests.
+  Related requests (discussions #3894, #18849, #17056, #10534) are open or closed without a plan to build this.
+
+### Immich Configuration and Job Semantics
+
+- **The config API exists in both versions.**
+  `GET /admin/config` and `PUT /admin/config` (permissions `adminConfig.read` and `adminConfig.update`) exist in 3.4.2 and `v4.0.0-rc.0`.
+  `GET /admin/config/defaults` exists in both.
+  `GET /config` returns the user-visible subset.
+  `/system-config` is deprecated.
+- **4.0 adds `GET /admin/config/fields`.**
+  It gives each property's effective value and its source (default, database, or file).
+- **`AdminConfigFacialRecognitionDto` fields:**
+  `enabled`, `modelName`, `minScore` (0.1 to 1), `maxDistance` (0.1 to 2), and `minFaces` (1 or more).
+- **Two separate minimum faces settings.**
+  The per-user People-page threshold is the preference `people.minimumFaces`, read in `person.repository.ts`.
+  It is separate from the recognition `minFaces`.
+- **Job semantics, from `person.service.ts` at v3.4.2:**
+  - Detection with `force=true` deletes every ML face and cleans up empty people.
+  - Recognition with `force=true` ("Reset") unassigns every ML face and deletes people left empty, named ones included.
+  - Recognition with `force=false` ("Missing") handles only faces on no person.
+  - The nightly recognition run skips when no face was added since its last run.
+  - Recognition filters matches with `minBirthDate`.
+  - Recognition requires `visibility = Timeline` for core faces.
+- **Job control.**
+  `PUT /jobs/{name}` is the only endpoint that queues these runs, and it is deprecated in both versions.
+  `GET /queues` (permission `queue.read`) is the non-deprecated status read.
+
+### Immich 4.0 (read at tag `v4.0.0-rc.0` and the draft release and migration posts)
+
+Immich 4.0 will very likely ship before this tool does, so 4.0 is the primary target and 3.4 the secondary one.
+
+- **What this design touches is unchanged in the release candidate.**
+  `asset-face.table.ts`, `face-search.table.ts`, `person.table.ts`, and `person-group.table.ts` are byte-identical to 3.4.2.
+  The `/people` and `/faces` routes are the same, and `POST /people/merge` is present.
+  The person, face, asset, user, and API-key permission names are identical.
+- **The database moves to PostgreSQL 19 and VectorChord 1.5.0** (from 14 and 0.4.3).
+  The changelog lists "memory-efficient vector indexing", so the index layout and its tuning settings may change.
+- **Deprecated items are being removed** (#33591), without a list.
+  The deprecated `POST /people/{id}/merge` still exists in rc.0 but is treated as gone.
+- **`PersonResponseDto.name` and `thumbnailPath` become nullable**, returning `null` from v5.
+- **Form-body parsing is off by default**, so every write must send `Content-Type: application/json`.
+- **`AssetMediaSize` drops `original`** in favor of `GET /assets/{id}/original`.
+- **List endpoints move to keyset cursor pagination** (#32458), and which endpoints is not stated.
+- **Face detection now runs on edited previews** (#33778), and person thumbnails follow editor rotation (#33270).
+- **Nothing in 4.0 improves merging.**
+  There is no limit change, no bulk merge, no face review, and no supported integration path for third-party tools.
+  The team says it will slow development after 4.0.
+
+These findings lead to the compatibility rules in section 5.
+
+### immich-power-tools (v0.26.0, AGPL-3.0)
+
+- **The flicker is in the code.**
+  `PersonMergeDropdown.tsx` refetches on every threshold keystroke with no debounce and no request cancellation.
+  It replaces the grid with a loader on each change, and a second effect refetches whenever the result is empty.
+- **The 12 are not the best 12.**
+  `similar-faces.ts` ends in `.limit(12)` with no `ORDER BY`, compares only one face of the source person, and applies the named/nameless filter after the limit.
+- **Merges go out in batches of 5** through a proxy to the Immich merge endpoint.
+- **Large feature PRs stall.**
+  A four-part face-review stack (#309 to #312) has had no review since mid-2026.
+  Small fix PRs merge in days to weeks.
+
+### Existing Tools Surveyed
+
+| Tool | Closest strength | Why it does not meet the need |
+| --- | --- | --- |
+| `alarazr/immich-face-workbench` (MIT, 2 stars) | Similar groups from averaged embeddings, bulk merge, audit log | Needs Docker socket access, no login, no container image, no full-photo zoom, one day of commits |
+| `SerkanBe/immich-people-workbench` (AGPL-3.0, 2 stars) | Photo context, queued changes with explicit sync | Naming-focused, with no distance-based candidate search found |
+| `pabera/immich-face-fix` (11 stars) | Full photo with boxes, undo | Fixes faces between one chosen pair, with no candidate discovery |
+| power tools PRs #309 to #312 and issue #360 branch | Face crops, lightbox, range select | Unmerged, unreviewed |
+
+Nobody has shipped the workflow this plan describes.
+Ideas worth borrowing are the audit log and backup discipline of Face Workbench, and the photo-context view of People Workbench.
+
+## 3. Decisions
+
+- **Name and license.**
+  The project is ImmichPeopleMerge, MIT licensed.
+  The Python package is `immich_people_merge`, and the environment prefix is `PEOPLEMERGE_`.
+- **Custom purpose-built app**, not a power tools rework and not an Immich pull request.
+- **Generic and shareable.**
+  The repository serves any Immich user.
+  Deployment specifics belong to each deployer.
+- **Python 3.14.**
+- **Base image `python:3.14-slim` (Debian).**
+  The numpy, psycopg-binary, and Pillow manylinux wheels exist for both architectures, so arm64 compiles nothing under emulation.
+  glibc's allocator suits a single process holding a 700 MB numpy matrix.
+  Alpine was rejected because it is musl-based and its wheel coverage is riskier.
+- **Images for amd64 and arm64.**
+  The build stages are a Node frontend stage and a Python builder stage on the build platform, then a slim final stage.
+- **Settings and state live in `/config`.**
+  `settings.json` holds the tool's settings and is applied live.
+  `state.db` (SQLite) holds the journal and audit tables.
+  The image cache is a separate disposable volume.
+- **Secrets stay file-based.**
+- **Version 1 is the merge core.**
+  Undo, persistent "not this person", unnamed duplicate groups, and removing wrong faces are future features (section 10).
+- **Loose-face assignment is in version 1**, so the tool works the same at any minimum faces setting.
+- **Version 1 has no login of its own.**
+  Login through Immich stays a future feature.
+- **Live visual inspection is a hard requirement.**
+  A CLI plus a static review page was rejected for lacking it.
+- **Immich's minimum faces settings affect only Immich's own workflow.**
+  The tool's workflow is the same at any value, and it is optimized for large cluster counts.
+- **A Face Settings explorer is part of version 1.**
+  It is read-write but gated.
+  A write needs an admin key with `adminConfig.update`, an in-app toggle that is on, and a config that is not file-managed.
+  Each write is diffed, re-read before the write, verified after (exactly one field changed), and journaled.
+- **Jobs are explained and deep-linked, never started.**
+  The only start endpoint, `PUT /jobs/{name}`, is deprecated.
+  The tool shows which job and mode is needed, shows queue status read-only, and links to Immich's Job Queues page.
+- **Development and first trials run against a disposable copy of a real Immich**, never a live library.
+  Real merges are enabled only after a dry-run trial.
+- **The README describes how to configure Immich** for this workflow, including a strict recognition distance (section 13).
+- **Testing covers both** a corpus that can live in git and a tester's real, unmerged library (section 8).
+
+## 4. Version 1 Scope
+
+### Goals
+
+1. **Every candidate is reachable.**
+   There is no fixed cap.
+   Single-face people and faces on no person are both included, so the result does not depend on Immich's minimum faces settings.
+2. **The view is stable.**
+   Changing the distance never empties, reloads, or reorders the grid unexpectedly.
+3. **The layout uses the screen.**
+   It is designed for 2560x1440 and usable down to 1280x720.
+4. **Verify before merging.**
+   The user sees a face crop, a side-by-side with the anchor's nearest face, and the source photo with zoom and pan up to original resolution.
+5. **Bulk merge.**
+   Hundreds of people merge in one confirmed action, with progress, per-chunk verification, and a failure report.
+6. **Safe by construction.**
+   Database access is read-only, writes go only through the Immich API, a dry-run mode exists, and every merge is recorded.
+7. **A Face Settings explorer.**
+   It shows every ML face option, explains what each does to existing data, and says what to run after a change (section 6).
+
+### Non-Goals
+
+- Starting detection or recognition jobs.
+- Merging without a human decision.
+- Mobile or touch layouts.
+- Multi-user and shared-people semantics beyond the key owner's own people.
+- The future features in section 10.
+
+## 5. Architecture
+
+One container, one process.
+
+- **Backend:** Python 3.14, FastAPI with uvicorn, psycopg 3, numpy, httpx, Pillow, and pydantic.
+  The vector math is exact and trivial in numpy.
+- **Frontend:** Vite, React, TypeScript, and Tailwind.
+  The plan adds Radix primitives (shadcn/ui), TanStack Query for fetch caching and cancellation, and TanStack Virtual for the grid.
+  The frontend is built to static files that the backend serves.
+- **State:** a SQLite database and a settings file in `/config`, plus a bounded image cache in `/cache`.
+
+### Modules
+
+| Module | Status | Responsibility |
+| --- | --- | --- |
+| `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
+| `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. |
+| `immich_client` | exists | REST client: server version, current user, key permissions. It grows to the full REST surface below. |
+| `api` | exists | FastAPI routes: `/healthz` and `/api/status` today, then the routes the frontend calls |
+| `face_store` | planned | Embeddings in memory as one L2-normalized float32 matrix (N x 512) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has `PostgresSource` and `FixtureSource` implementations, so most tests need no database. |
+| `candidates` | planned | The candidate engine (below) |
+| `merge` | planned | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, chunking, verification, and the journal |
+| `media` | planned | Face-crop and asset-image endpoints with caching |
+
+The frontend lives in `frontend/` and today holds a Status page.
+
+### Configuration and State
+
+Process configuration comes from environment variables.
+`load_environment` never raises for a missing value.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `IMMICH_URL` | Internal Immich base URL | unset |
+| `IMMICH_EXTERNAL_URL` | Browser-facing Immich URL for deep links | unset |
+| `IMMICH_API_KEY` or `IMMICH_API_KEY_FILE` | Key for people, faces, merge, and images | unset |
+| `IMMICH_ADMIN_API_KEY` or `IMMICH_ADMIN_API_KEY_FILE` | Optional admin key for settings reads and writes | unset |
+| `DATABASE_URL` or `DATABASE_URL_FILE` | Read-only Postgres URL | unset |
+| `PEOPLEMERGE_CONFIG_DIR` | Directory for `settings.json` and `state.db` | `/config` |
+| `PEOPLEMERGE_CACHE_DIR` | Image cache directory | `/cache` |
+| `PEOPLEMERGE_PORT` | Listen port | `8080` |
+| `PEOPLEMERGE_STATIC_DIR` | Built frontend files | `/app/static` |
+
+A secret read from `NAME_FILE` wins over `NAME`.
+The `Environment` representation reports only whether each secret is set.
+The file form is the documented one.
+
+`settings.json` holds the tool's own settings, validated by pydantic.
+It is created with defaults when absent and written atomically.
+It is applied live, with no restart, whether changed from the UI or by a hand edit detected through the file's mtime.
+An unreadable file keeps the last good settings.
+
+| Field | Type and default | Meaning |
+| --- | --- | --- |
+| `schema_version` | integer, `1` | Version of the settings file layout |
+| `default_distance_cap` | float, `0.6` | Initial distance cap for a candidate search |
+| `merge_chunk_size` | integer, `50` | People per merge call |
+| `dry_run` | boolean, `true` | Simulates merges instead of sending them |
+| `theme` | `dark` or `light`, `dark` | UI theme |
+| `allow_immich_config_writes` | boolean, `false` | The in-app toggle that gates Immich settings writes |
+
+`state.db` is SQLite with a `schema_version` table and numbered migrations.
+Each migration runs in one transaction with its version row.
+Migration 1 creates three tables.
+
+| Table | Columns |
+| --- | --- |
+| `merge_journal` | `id`, `created_at`, `anchor_person_id`, `payload_json`, `outcome` |
+| `immich_config_changes` | `id`, `created_at`, `path`, `before_json`, `after_json`, `outcome` |
+| `settings_audit` | `id`, `created_at`, `before_json`, `after_json` |
+
+Future dismissals and undo data are added here as later migrations.
+
+### Compatibility Rules
+
+The coupling to Immich is kept small and in two files, so a new Immich version is a bounded change.
+
+1. **Never query through the vector index.**
+   No distance operator, no `vchordrq` setting, no index hint.
+   The tool reads the embedding column and does the math itself.
+   A change of index type, vector extension version, or Postgres major version does not reach it.
+2. **Read embeddings as a core Postgres type.**
+   Select `embedding::real[]` rather than depending on the vector extension's wire format, and take the dimension from the data.
+   All embeddings must share one dimension, or startup fails saying so.
+3. **All SQL lives in `immich_schema`, all REST calls in `immich_client`.**
+   Nothing else knows a table, column, or route name.
+4. **The REST surface is:**
+   - server version, current user, and key permissions (`GET /api-keys/me`),
+   - `POST /people/merge`,
+   - `PUT /faces/{personId}` to put a loose face on a person,
+   - asset images (`thumbnail` with `size=preview` or `fullsize`, and `original`),
+   - `GET /admin/config`, `PUT /admin/config`, `GET /admin/config/defaults`, and in 4.0 `GET /admin/config/fields`,
+   - `GET /users/me/preferences` and `PUT /users/me/preferences`,
+   - `GET /queues`.
+
+   People and faces are listed from the database, not from paginated list endpoints.
+5. **Only non-deprecated endpoints are used**, always with a JSON content type.
+   A `null` or empty person name both mean unnamed.
+6. **Startup checks the schema and the server version.**
+   A missing table or column stops the tool, naming it.
+   Each release carries the range of Immich versions its Tier 2 suite passed on.
+   On a version outside that range, browsing still works if the schema check passes.
+   Merging is off unless `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true` is set (planned), and the UI says why.
+7. **Tier 2 runs against every supported version** (section 8), starting with 3.4.2 and `v4.0.0-rc.0`.
+
+### Database Reads (read-only)
+
+The required schema in `immich_schema` is verified against Immich 3.4.2.
+
+- `face_search("faceId", embedding)`
+- `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "sourceType", "deletedAt", "isVisible", "ownerId")`
+- `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden", "thumbnailPath")`
+- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height)`
+- `system_metadata(key, value)`, key `system-config`, for the recognition distance shown as a marker on the slider.
+
+The first three tables are identical in 3.4.2 and `v4.0.0-rc.0`.
+The `asset` and `system_metadata` reads were not compared between the two versions.
+See section 12.
+
+The status counts are faces, people, named people, and loose faces.
+
+Embeddings load once at startup through a binary `COPY` of `embedding::real[]`.
+That takes about 715 MB in memory for the test library, so the container is sized at 1.5 GB.
+A face's embedding never changes, so a refresh only adds new face ids and drops vanished ones.
+Person assignments are re-read with one query whenever an anchor is selected and after every merge chunk.
+The UI shows load progress while the store is not ready.
+
+### Candidate Engine
+
+- **Input:** anchor person id, a distance cap (default from `default_distance_cap`), and filters.
+- **A candidate is either a person or a loose face** (a face on no person).
+  Both are ranked in one list by the same distance, and each carries its kind.
+  A loose face is a candidate of exactly one face.
+- **Computation:** cosine distance between every anchor face and every candidate face, as chunked matrix products.
+  For each candidate keep the best (minimum) distance and the candidate face that achieved it.
+  Also keep the anchor face it matched and how many of the candidate's faces fall inside the cap.
+- **Why minimum face-to-face distance:** it is the same test Immich's recognition applies.
+  A candidate under 0.3 is one Immich would have joined had its approximate search not missed it.
+  A centroid per person fails for an anchor whose faces span decades.
+- **Cost control:** when anchor faces times candidate faces exceeds a budget, select up to 1,024 anchor exemplars by farthest-point sampling.
+  Find candidate faces within the cap plus the sampling radius, then recompute those survivors exactly against all anchor faces.
+  The response states whether it is exact or exemplar-bounded.
+- **Targets, to be measured in phase 1 and tuned:** under 5 s for a 2,000-face anchor and under 20 s for a 36,000-face anchor.
+  Results are cached per anchor until assignments change.
+- **Output per candidate:** kind, person id where there is one, name, hidden flag, and face count.
+  It also carries best distance, best face (id, asset id, box), matched anchor face, in-cap face count, photo date, and a co-occurrence count.
+- **Co-occurrence** is the number of photos containing both an anchor face and a candidate face.
+  One person rarely appears twice in a photo, so a nonzero count is a strong "different person" warning.
+- **The whole candidate list up to the cap is returned in one response.**
+  Filtering by distance is then done in the browser.
+  This is the structural fix for the flicker.
+
+Distances are shown in Immich's own unit (cosine distance, two decimals), never as a percentage.
+The slider and Immich's "Maximum recognition distance" setting then mean the same thing.
+
+### Images
+
+- `GET /img/face/{faceId}?s=160|320` returns a square crop with about 40 percent padding.
+  It is cut server-side from the Immich `preview` image by scaling the stored box to the fetched image's dimensions.
+  Face ids are immutable, so responses carry `Cache-Control: immutable` and sit in a size-bounded disk cache.
+  When the face is the person's feature face, Immich's existing person thumbnail may be used instead.
+- `GET /img/asset/{assetId}?size=preview|fullsize` is a streamed proxy.
+  The browser never talks to Immich, so the API key stays on the server.
+
+### Security
+
+- **Credentials come from files** (`IMMICH_API_KEY_FILE`, `IMMICH_ADMIN_API_KEY_FILE`, `DATABASE_URL_FILE`), never from plain environment values in the documented setup.
+- **The database role is read-only**, with `SELECT` on the tables above and nothing else.
+  The README gives the SQL to create it.
+  The generic form is:
+
+  ```sql
+  CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
+  GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
+  GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
+  GRANT SELECT ON face_search, asset_face, person, asset, system_metadata TO peoplemerge_ro;
+  ```
+
+- **Two keys with separate powers.**
+  The main key carries the people, face, and asset permissions.
+  The optional admin key carries `adminConfig.read`, and `adminConfig.update` only when settings writes are wanted.
+  Neither key is ever sent to the browser.
+- **Writes are derived from the key, live.**
+  At startup the app reads `GET /api-keys/me`.
+  A key without `person.merge` forces dry-run mode, and the UI says so.
+  The `dry_run` setting forces it regardless.
+- **Main key permissions needed:**
+  `user.read`, `person.read`, `person.merge`, `face.read`, `face.update` (to put a loose face on a person), `asset.read`, `asset.view`, and `queue.read` for queue status.
+  `asset.download` is needed only for original-resolution zoom.
+  A key with `person.merge` but not `face.update` can merge people while loose faces stay view-only, and the UI says so.
+- **Admin key permissions:**
+  `adminConfig.read` shows live settings.
+  `adminConfig.update` plus the in-app toggle enables settings writes.
+  The permission for `PUT /users/me/preferences` is to be confirmed (section 12).
+- **The container runs non-root with a read-only root filesystem** and writable volumes only for `/config` and `/cache`.
+- **Version 1 has no login of its own.**
+  It must sit on a trusted network behind a reverse proxy, the same exposure power tools has today.
+  The README states this plainly.
+
+## 6. Face Settings Explorer
+
+The explorer is a Settings page that shows Immich's ML face options, explains them, and optionally changes them.
+It never starts a job.
+
+### Settings Covered
+
+- `machineLearning.enabled`
+- `facialRecognition.enabled`
+- `facialRecognition.modelName`
+- `facialRecognition.minScore`
+- `facialRecognition.maxDistance`
+- `facialRecognition.minFaces`
+- User preference `people.enabled`
+- User preference `people.minimumFaces`
+
+### What Each Setting Shows
+
+- **Live value**, read from `GET /admin/config` (or `/users/me/preferences` for the user preferences).
+- **Default**, read from `GET /admin/config/defaults`.
+- **Source** (default, database, or file), from `GET /admin/config/fields` on 4.0.
+  On 3.4.2 the source is shown as unknown.
+- **Meaning** in plain language.
+- **Effect on existing data.**
+- **Required follow-up**, which names the job and mode to run in Immich.
+
+Each explanatory statement is sourced from Immich server code at the tested tag.
+The citation is kept in a code comment next to the statement.
+
+### Effects and Follow-Ups
+
+The statements below derive only from the job semantics in section 2.
+
+| Setting | What it does | Changing it affects | What to run afterwards |
+| --- | --- | --- | --- |
+| `facialRecognition.maxDistance` | Largest embedding distance at which two faces join one person | Faces processed from now on | Face Recognition "Missing" applies it to faces on no person. "Reset" re-clusters everything and deletes people left empty, named ones included. |
+| `facialRecognition.minFaces` | Neighbors a face needs before it becomes a person | Faces processed from now on | Face Recognition "Missing" applies it to faces on no person. "Reset" re-clusters everything and deletes people left empty, named ones included. |
+| `facialRecognition.minScore` | Detection confidence threshold | Detection of faces from now on | Face Detection "Missing" applies it to assets not yet processed. Detection with force deletes every ML face and their people. Detection "Refresh" semantics (verify). |
+| `facialRecognition.modelName` | Model that produces embeddings | Every embedding, since embeddings differ per model | Re-detect everything, which is detection with force and deletes every ML face and their people, then run recognition |
+| `facialRecognition.enabled` | Turns face recognition on or off | Whether recognition runs | Face Recognition "Missing" after turning it back on handles faces on no person |
+| `machineLearning.enabled` | Turns all machine learning on or off | Whether detection and recognition can run | Run the pending detection and recognition jobs after turning it back on |
+| `people.minimumFaces` | Smallest unnamed person Immich's People page shows | Which unnamed people appear on that page | None, since no job is needed |
+| `people.enabled` | Shows or hides the People feature for the user | The user's view of people | None, since no job is needed |
+
+Rows for `facialRecognition.enabled`, `machineLearning.enabled`, and `people.enabled` state only what the setting's name and the job semantics support.
+Their exact behavior is confirmed against Immich source before the text ships (verify).
+
+The tool never needs a Reset to do its work.
+Merging does not depend on recognition settings, so the explorer presents Reset as destructive and rarely wanted.
+
+### Write Flow
+
+A write is possible only when all three gates hold.
+
+1. The admin key has `adminConfig.update`.
+2. The `allow_immich_config_writes` setting is on.
+3. The config is not file-managed, according to the field source.
+   Behavior of `PUT /admin/config` when a config file is in use is to be confirmed (verify).
+
+The flow for one change is:
+
+1. GET the full config.
+2. Change exactly one field and show the diff.
+3. On confirmation, GET again and abort if anything changed meanwhile.
+4. PUT the config.
+5. GET again and verify that exactly one field changed, and that it has the new value.
+6. Journal the change in `immich_config_changes` with before and after values.
+7. Show the required follow-up from the table above.
+
+User preferences are written through `PUT /users/me/preferences` with the same re-read and verify steps.
+
+### Queue Status
+
+The page shows queue status read-only from `GET /queues`.
+A warning appears while detection or recognition is running, because merging during a recognition run can race.
+The page deep-links to Immich's settings and Job Queues pages using `IMMICH_EXTERNAL_URL`.
+The tool starts no job.
+
+## 7. User Experience Specification
+
+### Layout
+
+```text
++--------------------------------------------------------------------------------------------+
+| [Anchor: (face) Name  12,404 faces v]  [Unnamed only] [Hidden] [Min faces]  Sort: Distance  |
+| Distance  0.20 |--#####=====O-------------| 0.60   0.42      412 candidates  37 selected    |
+|                 histogram under the track, marker at Immich's 0.30         [Merge 37 -> Name]|
++----------------------------------------------------------+---------------------------------+
+| 0.30 to 0.35   (84)                    [select band]     | COMPARE                         |
+| [face][face][face][face][face][face][face][face][face]   | [candidate face] [anchor face]  |
+| [face][face][face][face][face][face][face][face][face]   |  distance 0.34   matched face   |
+| 0.35 to 0.40   (131)                   [select band]     +---------------------------------+
+| [face][face][face][face][face][face][face][face][face]   | SOURCE PHOTO  zoom, pan, boxes  |
+| [face][face][face][face][face][face][face][face][face]   |                                 |
+| ...  virtualized, thousands of rows                      | [other faces of this candidate] |
+|                                                          | [anchor faces near this date]   |
+|                                                          | 2014-07-03, 1 face, Open in Immich|
++----------------------------------------------------------+---------------------------------+
+```
+
+- **Pages.**
+  The workbench above is the main page.
+  A Settings page holds the Face Settings explorer (section 6) and the tool's own settings.
+  A Status page shows the Immich URL and version, key permissions and the derived modes, the schema check result, counts, and the tool version.
+- **Top bar:** anchor picker (searchable, with thumbnail and face count, named people first), filter chips, and sort.
+  It also holds the distance slider, live counts, and the primary merge button.
+- **Grid:** a virtualized contact sheet, grouped under distance-band headers.
+  Each card is a square face crop with a distance badge and a face-count badge when above 1.
+  A mark distinguishes a loose face from a person, and a warning mark shows co-occurrence.
+  There are three density levels.
+  A filter chip shows people, loose faces, or both (the default).
+- **Inspector:** resizable, about 35 percent of the width, collapsible.
+  It shows the focused candidate: the candidate face beside the anchor face it matched, and the source photo with every face boxed and named.
+  It also shows the candidate's other faces and anchor faces closest in date to this photo.
+  Links open the person and the photo in Immich.
+- **Lightbox:** a full-viewport photo viewer that opens zoomed to the face, steps through candidates with the arrow keys, and toggles selection without leaving it.
+
+### Behavior Rules
+
+1. **The result set is fetched once per anchor and held.**
+   Slider, filters, and sort act on it in the browser.
+   Dragging the slider makes no network request.
+2. **Existing content stays until its replacement is ready.**
+   A refetch keeps the previous grid visible.
+   Superseded requests are cancelled, and a response is applied only if it matches the current anchor.
+3. **Nothing is selected by default.**
+   Selection is by click, by Space, by Shift range, or by a band's "select band" action.
+4. **Clicking a card toggles its selection and focuses it.**
+   Hovering previews it in the inspector after a short dwell.
+   Moving the pointer from a card to the inspector must not change what the inspector shows.
+5. **Dismiss ("not this person") lasts for the session only** in version 1 and dims the card.
+6. **After a merge the grid removes the merged cards in place.**
+   The anchor now has more faces, so new candidates may exist.
+   A banner offers "Refresh candidates" rather than refreshing on its own.
+7. **Named candidates are hidden by default.**
+   Selecting one, or one with a co-occurrence warning, is called out in the confirmation.
+
+### Keyboard
+
+| Key | Action |
+| --- | --- |
+| Arrows | Move focus |
+| Space | Toggle selection |
+| Shift + arrows or click | Range select |
+| A | Select the focused band |
+| X | Dismiss |
+| Enter | Open the lightbox |
+| Z | Toggle zoom between face and whole photo |
+| M | Open the merge confirmation |
+| Esc | Close or clear |
+| ? | Shortcut help |
+
+### Merge Flow
+
+1. **Confirmation** shows the anchor, the count of people and faces, any warnings, and a contact sheet of every selected face for a last scan.
+   In dry-run mode the button reads "Simulate merge".
+2. **The journal entry is written first** to `merge_journal`.
+   It holds the time, the anchor id, and for each candidate its id, name, hidden flag, feature face, and every face id.
+   This is the recovery record and the basis for future undo.
+3. **Chunks of at most `merge_chunk_size` ids (default 50) go out one at a time** as `POST /people/merge` with `[anchor, ...chunk]`.
+   Chunks never run concurrently.
+4. **Loose faces go out one call per face**, `PUT /faces/{anchorId}` with body `{"id": faceId}`, sequentially and verified in groups of 50.
+   The journal records them alongside merged people.
+   To the user it is one action: the button reads "Merge 37 people and 12 faces".
+5. **Each chunk is verified before the next.**
+   Every id must report success, and a re-read of assignments must show the candidate faces on the anchor.
+   A mismatch stops the run.
+6. **A final report** lists merged, failed, and not-attempted people and faces.
+   The journal records the outcome.
+
+### Quality Bar
+
+- **States:** loading (skeletons), empty (with a hint to raise the cap), error (with retry), and startup indexing (with progress).
+  All are designed, not left to defaults.
+- **No layout shift:** every image sits in a fixed-ratio box.
+- **Accessibility:** visible focus rings, a roving tab index on the grid, and WCAG AA contrast.
+  Distance and warnings are never conveyed by color alone, and reduced motion is respected.
+- **Themes:** neutral dark by default for photo review, plus light.
+- **Scale is the normal case.**
+  An anchor with 10,000 or more candidates, nearly all of them single faces, must be as comfortable to work as one with 50.
+  Band-level selection, range selection, and lightbox stepping exist for this.
+- **Budgets:** smooth scrolling with 10,000 candidates, slider response under 50 ms, and inspector image under 300 ms from cache.
+
+## 8. Testing
+
+Three tiers, each answering a different question.
+No test ever writes to a real library.
+
+### Tier 1: Synthetic Corpus, in Git
+
+A deterministic generator, seeded, committed as code.
+Its output is generated at test time rather than committed.
+
+- **Embeddings:** identities placed on the unit sphere with several appearance modes each, split into over-fragmented "people" at controlled distances.
+  The corpus includes look-alike identities at confusing distances, co-occurrence photos, loose faces, and a named and unnamed mix.
+  The generator takes a "minimum faces" parameter that turns small clusters into loose faces.
+  A test asserts the same identities are recovered at 1, 2, and 10.
+- **Images:** procedurally drawn faces whose features derive from the identity seed, with per-face variation, composed into photos of 1 to 5 faces at known boxes.
+  A reviewer can see at a glance whether a grid holds one identity.
+  A pixel test can check that each crop lands on its box.
+- **Sizes:** small (about 30 identities, 600 faces) for unit and browser tests, and large (350,000 faces) for performance.
+- **Stub Immich:** an in-process server implementing the endpoints used, including merge semantics, admin config read and write, and injectable failures.
+- **Covers:** engine exactness against brute force, exemplar-path recall, and chunking and verification.
+  It also covers partial failure, stale-response races, the settings write flow, and every browser test in section 9.
+
+### Tier 2: Real Immich, Public-Domain Photos
+
+A disposable Compose project (Immich server, machine learning, Postgres, Redis at a pinned version) with its own project name and throwaway volumes.
+It is torn down after the run.
+
+- **Corpus:** a manifest in git listing each image's URL, SHA-256, license, and identity label, plus a fetch script and a local cache.
+  NASA astronaut portraits and crew photos are the suggested source.
+  They are United States government works, with many photos per person across years, and group shots.
+  The implementer confirms each image's license and records it.
+  Image files are committed only if link rot justifies downscaled copies.
+- **Procedure:** upload through the API and wait for detection and recognition at a strict distance so people over-split.
+  Then name one cluster per identity and run the tool against it.
+  Repeat with minimum recognized faces at 1 and at 3.
+  The run then covers both single-face people and loose faces, including the real loose-face assignment call.
+- **Covers:** the schema check and SQL against a real Immich schema, and ranking quality against the labels.
+  It also covers real merges through the real API, key-permission handling, the journal, and the settings write flow against a real config.
+- **Version matrix:** the same run against each supported Immich version, starting with 3.4.2 and `v4.0.0-rc.0` (then 4.0.0).
+  Each run uses the database image that version's Compose file names.
+  This catches schema drift and removed endpoints, and it sets the tested range the startup check enforces.
+
+### Tier 3: A Disposable Copy of a Real Library, Dry-Run
+
+The tool runs against a disposable copy of a real library, for example a filesystem snapshot clone of the Immich database and media.
+The copy runs its own Immich server, never the live one, and the tool uses a read-only database role.
+The first run is a dry run, with an API key lacking `person.merge`, which forces dry-run.
+
+- **What it proves:** the whole workflow on real unmerged faces at real scale, and real performance.
+  Merges are simulated in an in-memory overlay, so the same unmerged state returns on restart with no snapshot to take or store.
+- **Settings writes** are proven on the copy before they are ever enabled against a live Immich.
+- **Data rule:** real faces never enter git, pull requests, or issues.
+  Screenshots from this tier stay on the tester's own machine.
+- **Optional benchmark export:** a command writes embeddings and assignments (no names, no images) to a local file for repeatable performance runs.
+  Embeddings are biometric data and are never committed.
+- **Only if dry-run proves insufficient:** real merges against the disposable copy, with media mounted read-only and jobs paused.
+
+### Going Live
+
+Merges are enabled by issuing a key with `person.merge` and turning `dry_run` off.
+The first real merge is one candidate, checked in Immich.
+Then ten.
+Then normal use.
+
+## 9. Visual Verification Environment
+
+Implementation and visual verification run on a Linux Docker host.
+No other operating system is required.
+
+- **Browser:** Playwright's official container image (`mcr.microsoft.com/playwright`, pinned to the `@playwright/test` version), on a private Docker network with the app and the Tier 1 stub.
+  No browser libraries are installed on the host.
+- **Screenshots:** viewport-only PNGs at 1280x720, 1920x1080, and 2560x1440, device scale factor 1.
+  Never capture an image wider or taller than 3,000 pixels, since the agent's image reader rejects it.
+  The agent opens each screenshot with its image-capable file reader, critiques it against section 7, and iterates.
+- **States to capture:** startup indexing, populated grid, slider at three positions, inspector, lightbox zoomed, and selection.
+  Also capture confirmation, progress, partial-failure report, empty, error, and the Settings and Status pages, in both themes.
+- **Assertions, not just pictures:**
+  - Dragging the slider issues no candidate request, and the card count never reaches zero mid-drag.
+  - A delayed first response cannot overwrite a newer anchor's results.
+  - Keyboard navigation and range selection work without a pointer.
+  - Merging 120 selected people produces three sequential chunk calls to the stub.
+  - Moving the pointer from a card to the inspector leaves the inspector unchanged.
+- **Flicker check:** record a Playwright trace or video of a slider drag and review it.
+- **Maintainer review:** synthetic-corpus screenshots go to the maintainer for review.
+  Final acceptance is the maintainer using the Tier 3 dry-run deployment from a desktop browser on a large display.
+
+## 10. Future Features (Planned, Not in Version 1)
+
+- **Undo for merges.**
+  Replay a journal entry: create a person, restore its name, and move its recorded faces back.
+- **Persistent "not this person".**
+  Store rejected anchor and candidate pairs in `state.db` so they stay hidden across sessions.
+- **Unnamed duplicate groups.**
+  A mode with no anchor that groups unnamed people resembling each other.
+  A stranger split into many clusters is then merged or hidden in one action.
+- **Remove wrong faces.**
+  Review a person's outlier faces and move them out.
+- **"Also close to" warning.**
+  Show when a candidate is nearly as close to another named person.
+- **Login through Immich** and multi-user support.
+
+## 11. Implementation Phases
+
+| Phase | Work | Done when |
+| --- | --- | --- |
+| P0 | Skeleton: Status page, live settings, container image, and a disposable test Immich instance | Done. The status page shows version, key permissions, derived modes, schema check, and counts against the test instance. |
+| P1 | Engine: synthetic generator, `face_store` with `FixtureSource`, candidate engine, unit tests | Engine matches brute force, and timings are recorded for the large corpus |
+| P2 | Face Settings explorer, read-only first, then gated writes | Read-only page passes against the stub, and the gated write flow passes against the disposable test instance |
+| P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | API tests pass against the stub |
+| P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Section 9 screenshots reviewed and assertions pass |
+| P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | 120-person stub merge and injected-failure runs pass |
+| P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows | Tier 2 passes against Immich 3.4.2 and 4.0 (the release candidate until 4.0.0 is out) |
+| P7 | Beta and first public release, with develop prereleases and develop-tagged images | A beta build is published and its image runs |
+| P8 | Trial on a real library in dry-run, using a disposable copy | The maintainer accepts the workflow on the real library |
+| P9 | Enable merges, first release, README with synthetic screenshots | First real merges verified in Immich |
+
+## 12. Verify Before Relying On
+
+- **Immich 4.0 final against the release candidate.**
+  Re-diff the four schema files, the person and face controllers, and the permission enum at the `v4.0.0` tag, and read what #33591 removed.
+- **The `asset` and `system_metadata` reads on 4.0.**
+  Confirm `asset."localDateTime"`, `asset."deletedAt"`, and the `system-config` key shape.
+  Note that 4.0 lets database-stored config override the config file.
+- **The `vector` to `real[]` cast** on both database images, and its load time for 350,000 rows.
+- **Edited assets on 4.0.**
+  Detection now runs on edited previews, so confirm which image (`edited` true or false) a stored box belongs to.
+- **`PUT /faces/{id}` argument order.**
+  Version 1 uses it for loose faces.
+  The path id is the person and the body id is the face, as the controller text says.
+  One research read of the service code suggested the reverse, so confirm it in Tier 2 on both versions before any real use.
+- **Permission required by `GET /api-keys/me`** and the exact shape of its permission list.
+- **Whether merging into a named person changes its feature photo** (power tools issue #137).
+- **Box coordinate space.**
+  Confirm the stored box scales correctly onto `preview` and `fullsize` images, including rotated and edited assets.
+- **`asset_face."isVisible"` semantics** and whether invisible faces should be excluded.
+- **`fullsize` availability** for formats a browser cannot display from `original`.
+- **Immich's known merge race reports** (issues #31871, #29587, #31507) before choosing the chunk size.
+- **Licenses of the Tier 2 images**, one by one.
+- **Detection "Refresh" mode.**
+  Confirm the semantics when `force` is undefined.
+- **The shape of 4.0's `GET /admin/config/fields`.**
+- **`PUT /admin/config` with a config file in use.**
+  Confirm the behavior and how the tool detects a file-managed config.
+- **The permission needed for `PUT /users/me/preferences`.**
+- **cp314 aarch64 wheels** for every dependency.
+
+## 13. README Requirements
+
+The README is part of the deliverable.
+It is generic: no host names, paths, or library details from any real installation.
+
+### Configuring Immich for This Workflow
+
+The README explains the settings below, what each does to the data, and the reasoning, so a reader can choose rather than copy.
+
+- **Maximum recognition distance.**
+  Recommend a strict value (0.3 is the example) and explain the trade.
+  Strict means one real person is split into several people, which this tool makes cheap to fix.
+  Loose means two real people are mixed into one, which is hard to untangle.
+  Describe tuning it in small steps and looking at the result, and note that Immich's documentation suggests staying between 0.3 and 0.7.
+- **Minimum recognized faces.**
+  Explain that 1 turns every face into a person, and that 2 or more leaves a face with too few neighbors on no person.
+  State plainly that the tool shows both as candidates, so this setting is a choice about Immich's own People pages, not about the tool.
+- **The People page "minimum faces" preference.**
+  Explain that it only hides small unnamed people in Immich, and that the tool ignores it.
+- **Recognition jobs.**
+  Explain what the "Missing" and "Reset" runs do.
+  Warn that Reset un-assigns every detected face and removes people left empty, named ones included.
+- **What changing a setting does not do.**
+  Existing assignments are kept, so a library that has run at several values holds a mix, which the tool handles.
+
+### Also in the README
+
+- **Requirements:** supported Immich versions (the tested range), the read-only database role with its SQL, and the API key permissions with what each is for.
+- **The Face Settings explorer.**
+  Document what the page shows, that it never starts a job, and how to run the follow-up jobs in Immich.
+- **The gated write toggle.**
+  Document that settings writes need the `allow_immich_config_writes` setting on, an admin key with `adminConfig.update`, and a config that is not file-managed.
+  Document the diff, verify, and journal steps.
+- **The two keys.**
+  Document the main key and the optional admin key, their permissions, and that a key without `person.merge` forces dry-run.
+- **Configuration:** the environment variables, `settings.json` fields, and the `/config` and `/cache` volumes.
+- **Security:** no login of its own, so it belongs on a trusted network behind a reverse proxy.
+- **Safety:** dry-run mode, the merge journal, and that an Immich merge cannot be undone in version 1.
+- **Upgrades:** stop the tool during an Immich major upgrade, and expect merging to stay off on an untested version.
+- **Screenshots** from the synthetic corpus only.
