@@ -250,13 +250,15 @@ One container, one process.
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
 | `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. |
-| `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues. It grows to the rest of the REST surface below. |
-| `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, and the `/api/face-settings` routes today, then the routes the frontend calls |
+| `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Every id put in a path is checked as a UUID first. |
+| `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has a `FixtureSource` implementation today and a `PostgresSource` planned for phase 6, so most tests need no database. |
 | `candidates` | exists | The candidate engine (below) |
 | `merge` | planned | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, chunking, verification, and the journal |
-| `media` | planned | Face-crop and asset-image endpoints with caching |
+| `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. |
+| `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
+| `synthetic_images` | exists | Procedurally drawn photos for the synthetic corpus, used by the stub Immich |
 
 The frontend lives in `frontend/` and today holds a Status page.
 
@@ -324,7 +326,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    - server version and features, current user, and key permissions (`GET /api-keys/me`),
    - `POST /people/merge`,
    - `PUT /faces/{personId}` to put a loose face on a person,
-   - asset images (`thumbnail` with `size=preview` or `fullsize`, and `original`),
+   - asset images (`GET /assets/{id}/thumbnail` with `size` and `edited=false`, and `GET /assets/{id}/original` where `fullsize` redirects to it),
    - `GET /admin/config`, `PUT /admin/config`, `GET /admin/config/defaults`, and in 4.0 `GET /admin/config/fields`,
    - `GET /users/me/preferences` and `PUT /users/me/preferences`,
    - `GET /queues`.
@@ -405,7 +407,7 @@ The UI shows load progress while the store is not ready.
 - **Co-occurrence** is the number of photos containing both an anchor face and a candidate face.
   One person rarely appears twice in a photo, so a nonzero count is a strong "different person" warning.
 - **The store and engine are not thread-safe.**
-  The HTTP API (phase 3) serializes searches and assignment re-reads against one store, for example with one worker thread or a lock.
+  The workbench serializes every search, assignment re-read, and store read behind one lock, because FastAPI runs its sync endpoints on a thread pool.
 - **The whole candidate list up to the cap is returned in one response.**
   Filtering by distance is then done in the browser.
   This is the structural fix for the flicker.
@@ -416,13 +418,48 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 ### Images
 
 - `GET /img/face/{faceId}?s=160|320` returns a square crop with about 40 percent padding.
-  It is cut server-side from the Immich `preview` image by scaling the stored box to the fetched image's dimensions.
-  The stored box and its `imageWidth` and `imageHeight` are in the original image's coordinates, even when detection ran on an edited preview.
-  So for an edited asset (`asset."isEdited"`) the crop applies the asset's edits to the box first, or is cut from the unedited image.
-  Face ids are immutable, so responses carry `Cache-Control: immutable` and sit in a size-bounded disk cache.
-  When the face is the person's feature face, Immich's existing person thumbnail may be used instead.
+  The side is 1.4 times the longer box edge, centered on the box center.
+  Where the square leaves the image it is filled with neutral gray, and it is never shifted.
+  It is cut server-side from the Immich `preview` image, fetched with `edited=false`, by scaling the stored box by the fetched size over `imageWidth` and `imageHeight`.
+  The stored box and those dimensions are in the original image's coordinates, even when detection ran on an edited preview.
+  The unedited image is the original image scaled, so plain scaling maps the box onto it.
+  Immich's thumbnail route defaults `edited` to false, and the client sends it explicitly anyway.
+  The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
+  EXIF orientation is not applied, and rotated assets are still to verify in Tier 2.
+  Face ids are immutable, so responses carry `Cache-Control: public, max-age=31536000, immutable` and sit in a size-bounded disk cache under `/cache/faces`.
+  The cache is 2 GiB by default and writes atomically.
+  Once over the bound it evicts the oldest entries by mtime down to 90 percent.
+  A hit refreshes an entry's mtime.
+  A second request for a face makes no Immich call.
+  A face id not in the store answers 404.
 - `GET /img/asset/{assetId}?size=preview|fullsize` is a streamed proxy.
   The browser never talks to Immich, so the API key stays on the server.
+  An asset not in the store answers 404, so the browser cannot make the server fetch an arbitrary asset.
+  `fullsize` may answer with a redirect to `/assets/{id}/original`, which needs `asset.download`, and the client follows redirects that stay on Immich's origin only.
+
+### HTTP API
+
+Every route uses the main key and never sends a key to the browser.
+Until the store is ready every workbench route answers 503 with `{"detail": {"state": ..., "error": ...}}`, and `/api/store` reports the state.
+An id that is not in the store answers 404.
+Immich failures on the `/img` routes answer 502 with the failure text.
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, or `error`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation |
+| `POST /api/refresh` | Re-reads assignments and returns the same document |
+| `GET /api/people?q=&limit=` | `{total, people}` for people with at least one face, named first by name and then unnamed by face count. `q` matches a name substring or an id prefix, and `limit` is 1 to 500 with a default of 50. Each person has `id`, `name`, `is_hidden`, `face_count`, and `thumbnail_face_id`, which is the feature face when Immich has one, else the first face. |
+| `GET /api/people/{id}` | One person of the same shape |
+| `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
+| `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`, each as in the candidate engine's output with ISO 8601 dates. |
+| `GET /api/assets/{id}/faces` | Every face on the asset with its box, image size, person id, name, and hidden flag |
+| `GET /img/face/{faceId}?s=` | The face crop. `s` is 160 or 320 and any other value answers 422. |
+| `GET /img/asset/{assetId}?size=` | The asset proxy. `size` is `preview` or `fullsize`. |
+
+A search re-reads assignments first, which is the re-read whenever an anchor is selected (Database Reads).
+The `/img` routes are registered before the frontend's catch-all route.
+The store loads on a background thread at startup.
+Production wiring has no face source until phase 6, so its workbench stays `unconfigured` and says so.
 
 ### Security
 
@@ -450,7 +487,7 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 - **Main key permissions needed:**
   `user.read`, `person.read`, `person.merge`, `face.read`, `face.update` (to put a loose face on a person), `asset.read`, and `asset.view`.
   `userPreference.read` shows the key owner's People preferences, and `userPreference.update` changes them.
-  `asset.download` is needed only for original-resolution zoom.
+  `asset.download` is needed only for original-resolution zoom, because `size=fullsize` may redirect to the `original` route.
   A key with `person.merge` but not `face.update` can merge people while loose faces stay view-only, and the UI says so.
 - **Admin key permissions:**
   The key must belong to an admin, since every admin config route and `GET /queues` require one.
@@ -676,7 +713,8 @@ Its output is generated at test time rather than committed.
   A reviewer can see at a glance whether a grid holds one identity.
   A pixel test can check that each crop lands on its box.
 - **Sizes:** small (about 30 identities, 600 faces) for unit and browser tests, and large (350,000 faces) for performance.
-- **Stub Immich:** an in-process server implementing the endpoints used, including merge semantics, admin config read and write, and injectable failures.
+- **Stub Immich:** an in-process server implementing the endpoints used, including people, faces, merge semantics, image rendering, admin config read and write, and injectable failures.
+  `tests/stub_server.py` serves it over real HTTP beside the app, for browser tests and manual review.
 - **Covers:** engine exactness against brute force, exemplar-path recall, and chunking and verification.
   It also covers partial failure, stale-response races, the settings write flow, and every browser test in section 9.
 
@@ -766,7 +804,7 @@ No other operating system is required.
 | P0 | Skeleton: Status page, live settings, container image, and a disposable test Immich instance | Done. The status page shows version, key permissions, derived modes, schema check, and counts against the test instance. |
 | P1 | Engine: synthetic generator, `face_store` with `FixtureSource`, candidate engine, unit tests | Done. The engine matches brute force in tests, and the large-corpus timings are in section 5. |
 | P2 | Face Settings explorer, read-only first, then gated writes. The stub Immich starts here as an `httpx` transport covering the settings routes. | Read-only page passes against the stub, and the gated write flow passes against the disposable test instance |
-| P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | API tests pass against the stub |
+| P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | Done. The API tests pass against the stub, which serves people, faces, merge, and images and runs over HTTP through `tests/stub_server.py`. |
 | P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Section 9 screenshots reviewed and assertions pass |
 | P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | 120-person stub merge and injected-failure runs pass |
 | P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Tier 2 passes against Immich 3.4.2 and 4.0 (the release candidate until 4.0.0 is out) |
@@ -787,10 +825,21 @@ No `v4.0.0` tag existed yet.
 - **The API's person id is `person."personGroupId"`,** and `asset_face` carries `"personGroupId"` with no person id column, at both tags.
 - **`GET /api-keys/me` needs no permission.**
   Its permission list is a flat array of strings, `["all"]` for a full-access key, and it refuses a session that is not an API key.
-- **Merging is `POST /people/merge` with `{ids}`,** the first id the target.
+- **Merging is `POST /people/merge` with `{ids}`,** the first id the target, and the permission is `person.merge`.
+  Fewer than two ids answer 400 "At least two people are required for merging", and a duplicate id answers 400 "Cannot merge a person into themselves".
+  The answer is an array of `{id, success, error?}` in input order and includes the target with `success: true`.
+  An unknown id answers `{success: false, error: "not_found"}`, and a failure while merging a source answers `error: "unknown"`.
+  A merge moves every face of each source to the target and deletes the source.
+  The deprecated `POST /people/{id}/merge` is not used.
   The API sets no maximum on the number of ids, so the chunk size is the tool's own choice.
   A merge never writes the target's `faceAssetId`, so merging into a named person keeps its feature photo.
   It copies a source's name and birth date only where the target has none.
+- **`GET /assets/{id}/thumbnail?size=thumbnail|preview|fullsize&edited=false`** needs `asset.view`.
+  `edited` defaults to false and returns the unedited image, so the stored face boxes map onto it by plain scaling.
+  `fullsize` may answer with a redirect to `/assets/{id}/original`, which needs `asset.download`.
+  An unknown asset answers 400.
+- **`PUT /faces/{personId}` needs `face.update`** and returns the person's DTO.
+  An unknown person or face answers 400 "Not found or no ... access".
 - **`asset_face."isVisible"`** is false only for a face outside an edited photo's crop, and Immich's own face counts exclude it (section 5).
 - **Face boxes are stored in original image coordinates.**
   Detection on an edited preview maps its box back through the edits before storing it (section 5, Images).
