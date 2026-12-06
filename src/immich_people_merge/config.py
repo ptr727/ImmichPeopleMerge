@@ -8,9 +8,9 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
 def read_secret(env: Mapping[str, str], name: str) -> str | None:
@@ -81,9 +81,12 @@ def load_environment(env: Mapping[str, str] | None = None) -> Environment:
 class Settings(BaseModel):
     """Tool settings persisted in settings.json."""
 
+    model_config = ConfigDict(extra="forbid")
+
     schema_version: int = 1
-    default_distance_cap: float = 0.6
-    merge_chunk_size: int = 50
+    # A cosine distance between L2-normalized vectors lies in [0, 2].
+    default_distance_cap: float = Field(default=0.6, gt=0, le=2)
+    merge_chunk_size: int = Field(default=50, ge=1, le=500)
     dry_run: bool = True
     theme: Literal["dark", "light"] = "dark"
     allow_immich_config_writes: bool = False
@@ -114,18 +117,32 @@ class SettingsStore:
         self._mtime_ns: int | None = None
         self._settings = Settings()
 
+    def _load(self) -> Settings:
+        if not self.path.exists():
+            self._settings = Settings()
+            write_settings(self.path, self._settings)
+            self._mtime_ns = self.path.stat().st_mtime_ns
+            return self._settings
+        mtime_ns = self.path.stat().st_mtime_ns
+        if mtime_ns != self._mtime_ns:
+            # An unreadable file keeps the last good settings rather than crashing a poll.
+            with contextlib.suppress(OSError, ValueError):
+                self._settings = Settings.model_validate(json.loads(self.path.read_text(encoding="utf-8")))
+            self._mtime_ns = mtime_ns
+        return self._settings
+
     def get(self) -> Settings:
         """Return current settings, creating the file with defaults when absent."""
         with self._lock:
-            if not self.path.exists():
-                self._settings = Settings()
-                write_settings(self.path, self._settings)
-                self._mtime_ns = self.path.stat().st_mtime_ns
-                return self._settings
-            mtime_ns = self.path.stat().st_mtime_ns
-            if mtime_ns != self._mtime_ns:
-                # An unreadable file keeps the last good settings rather than crashing a poll.
-                with contextlib.suppress(OSError, ValueError):
-                    self._settings = Settings.model_validate(json.loads(self.path.read_text(encoding="utf-8")))
-                self._mtime_ns = mtime_ns
-            return self._settings
+            return self._load()
+
+    def update(self, changes: dict[str, Any]) -> tuple[Settings, Settings]:
+        """Apply a partial change and return (before, after); raises pydantic.ValidationError when invalid."""
+        with self._lock:
+            before = self._load()
+            # schema_version describes the file layout, so a caller never sets it.
+            after = Settings.model_validate({**before.model_dump(), **changes, "schema_version": before.schema_version})
+            write_settings(self.path, after)
+            self._settings = after
+            self._mtime_ns = self.path.stat().st_mtime_ns
+            return before, after

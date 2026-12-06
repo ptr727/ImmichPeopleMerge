@@ -9,7 +9,16 @@ TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 
 
 class ImmichError(Exception):
-    """A readable failure talking to Immich."""
+    """A readable failure talking to Immich; status is the HTTP status when Immich answered."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def has_permission(permissions: list[str] | None, permission: str) -> bool:
+    """Whether a key's permission list grants one permission; a full-access key reads ["all"]."""
+    return permissions is not None and ("all" in permissions or permission in permissions)
 
 
 @dataclass(frozen=True)
@@ -20,7 +29,7 @@ class KeyInfo:
 
 
 class ImmichClient:
-    """Thin read-only Immich client for the status page."""
+    """Thin Immich client; every route the tool calls is named here and nowhere else."""
 
     def __init__(self, base_url: str, api_key: str | None, transport: httpx.BaseTransport | None = None) -> None:
         headers = {"Accept": "application/json"}
@@ -32,22 +41,34 @@ class ImmichClient:
         """Release the connection pool."""
         self._http.close()
 
-    def _get(self, path: str) -> dict[str, Any]:
+    def _request(self, method: str, path: str, body: object = None) -> Any:
         try:
-            response = self._http.get(path)
+            # httpx sends no body for json=None.
+            response = self._http.request(method, path, json=body)
         except httpx.HTTPError as error:
             raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
-        if response.status_code in (401, 403):
-            raise ImmichError(f"Immich rejected the API key (HTTP {response.status_code})")
+        if response.status_code == 401:
+            raise ImmichError("Immich rejected the API key (HTTP 401)", 401)
+        if response.status_code == 403:
+            # A 403 names the missing permission or the admin requirement, which the user needs to fix the key.
+            raise ImmichError(f"Immich refused {path} for this API key (HTTP 403){_reason(response)}", 403)
         if response.status_code != 200:
-            raise ImmichError(f"Immich answered HTTP {response.status_code} for {path}")
+            raise ImmichError(
+                f"Immich answered HTTP {response.status_code} for {path}{_reason(response)}", response.status_code
+            )
         try:
-            body = response.json()
+            return response.json()
         except ValueError as error:
             raise ImmichError(f"Immich returned invalid JSON for {path}") from error
-        if not isinstance(body, dict):
+
+    def _object(self, method: str, path: str, body: object = None) -> dict[str, Any]:
+        result = self._request(method, path, body)
+        if not isinstance(result, dict):
             raise ImmichError(f"Immich returned an unexpected body for {path}")
-        return cast("dict[str, Any]", body)
+        return cast("dict[str, Any]", result)
+
+    def _get(self, path: str) -> dict[str, Any]:
+        return self._object("GET", path)
 
     def server_version(self) -> str:
         """Return the server version as major.minor.patch."""
@@ -65,3 +86,61 @@ class ImmichClient:
         if not isinstance(raw, list):
             return KeyInfo(None)
         return KeyInfo([str(item) for item in cast("list[object]", raw)])
+
+    def server_features(self) -> dict[str, Any]:
+        """Return the server feature flags; configFile reports a config file in use."""
+        return self._get("/api/server/features")
+
+    def admin_config(self) -> dict[str, Any]:
+        """Return the full admin config; needs adminConfig.read on an admin's key."""
+        return self._get("/api/admin/config")
+
+    def admin_config_defaults(self) -> dict[str, Any]:
+        """Return the admin config defaults; needs adminConfig.read on an admin's key."""
+        return self._get("/api/admin/config/defaults")
+
+    def admin_config_fields(self) -> list[dict[str, Any]] | None:
+        """Return each field's value sources and editability, or None where Immich has no such route (3.x)."""
+        try:
+            result = self._request("GET", "/api/admin/config/fields")
+        except ImmichError as error:
+            if error.status == 404:
+                return None
+            raise
+        if not isinstance(result, list):
+            raise ImmichError("Immich returned an unexpected body for /api/admin/config/fields")
+        return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
+
+    def update_admin_config(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Replace the admin config; Immich takes only the full object."""
+        return self._object("PUT", "/api/admin/config", config)
+
+    def my_preferences(self) -> dict[str, Any]:
+        """Return the key owner's preferences; needs userPreference.read."""
+        return self._get("/api/users/me/preferences")
+
+    def update_my_preferences(self, changes: dict[str, Any]) -> dict[str, Any]:
+        """Update the key owner's preferences; every field of the body is optional."""
+        return self._object("PUT", "/api/users/me/preferences", changes)
+
+    def queues(self) -> list[dict[str, Any]]:
+        """Return each queue's name and statistics; needs queue.read on an admin's key."""
+        result = self._request("GET", "/api/queues")
+        if not isinstance(result, list):
+            raise ImmichError("Immich returned an unexpected body for /api/queues")
+        return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
+
+
+def _reason(response: httpx.Response) -> str:
+    """Immich's own error message, which names a locked field or a config file in use."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    if isinstance(body, dict):
+        message = cast("dict[str, Any]", body).get("message")
+        if isinstance(message, str) and message:
+            return f": {message[:300]}"
+        if isinstance(message, list) and message:
+            return f": {'; '.join(str(item) for item in cast('list[object]', message))[:300]}"
+    return ""

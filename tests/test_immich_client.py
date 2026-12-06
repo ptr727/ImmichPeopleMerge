@@ -54,3 +54,47 @@ def test_unreachable() -> None:
 
     with pytest.raises(ImmichError, match="unreachable"):
         client_for(httpx.MockTransport(handler)).server_version()
+
+
+def test_forbidden_names_immichs_reason() -> None:
+    body = {"message": "Missing required permission: queue.read"}
+    client = client_for(httpx.MockTransport(lambda _r: httpx.Response(403, json=body)))
+    with pytest.raises(ImmichError, match=r"HTTP 403\): Missing required permission: queue.read") as caught:
+        client.queues()
+    assert caught.value.status == 403
+
+
+@pytest.mark.parametrize(
+    ("response", "suffix"),
+    [
+        (httpx.Response(400, json={"message": ["a", "b"]}), "HTTP 400 for /api/admin/config: a; b"),
+        (httpx.Response(400, json={"message": ""}), "HTTP 400 for /api/admin/config"),
+        (httpx.Response(400, json=["x"]), "HTTP 400 for /api/admin/config"),
+        (httpx.Response(400, text="plain"), "HTTP 400 for /api/admin/config"),
+    ],
+)
+def test_error_reason_forms(response: httpx.Response, suffix: str) -> None:
+    client = client_for(httpx.MockTransport(lambda _r: response))
+    with pytest.raises(ImmichError) as caught:
+        client.update_admin_config({"a": 1})
+    assert str(caught.value).endswith(suffix)
+
+
+def test_fields_route_absent_on_3x() -> None:
+    client = client_for(httpx.MockTransport(lambda _r: httpx.Response(404, json={"message": "Cannot GET"})))
+    assert client.admin_config_fields() is None
+    failing = client_for(httpx.MockTransport(lambda _r: httpx.Response(500)))
+    with pytest.raises(ImmichError, match="HTTP 500"):
+        failing.admin_config_fields()
+
+
+@pytest.mark.parametrize("call", ["admin_config_fields", "queues"])
+def test_list_routes_refuse_an_object(call: str) -> None:
+    client = client_for(httpx.MockTransport(lambda _r: httpx.Response(200, json={"a": 1})))
+    with pytest.raises(ImmichError, match="unexpected body"):
+        getattr(client, call)()
+
+
+def test_list_routes_skip_non_objects() -> None:
+    client = client_for(httpx.MockTransport(lambda _r: httpx.Response(200, json=[{"name": "q"}, 3])))
+    assert client.queues() == [{"name": "q"}]

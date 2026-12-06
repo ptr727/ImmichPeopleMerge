@@ -4,18 +4,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from fastapi import FastAPI
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ValidationError
 
-from immich_people_merge import get_version
+from immich_people_merge import face_settings, get_version
 from immich_people_merge.config import Environment, SettingsStore
-from immich_people_merge.immich_client import ImmichClient, ImmichError, KeyInfo
+from immich_people_merge.face_settings import Gates, SettingsClient, WriteRefused
+from immich_people_merge.immich_client import ImmichClient, ImmichError, KeyInfo, has_permission
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
+from immich_people_merge.state import config_changes, record_settings_change
 
 
-class ImmichApi(Protocol):
-    """The client surface the status endpoint uses."""
+class ImmichApi(SettingsClient, Protocol):
+    """The client surface the app uses."""
 
     def server_version(self) -> str:
         """Return the server version."""
@@ -99,9 +102,10 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
         "key": key,
         "admin_key": admin,
         "modes": {
-            "merge_enabled": "person.merge" in key_perms and not settings.dry_run,
-            "settings_readable": "adminConfig.read" in admin_perms,
-            "settings_writable": "adminConfig.update" in admin_perms and settings.allow_immich_config_writes,
+            "merge_enabled": has_permission(key_perms, "person.merge") and not settings.dry_run,
+            "settings_readable": has_permission(admin_perms, "adminConfig.read"),
+            "settings_writable": has_permission(admin_perms, "adminConfig.update")
+            and settings.allow_immich_config_writes,
         },
         "database": {
             "reachable": database.reachable,
@@ -111,6 +115,94 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
             "error": database.error,
         },
     }
+
+
+class SettingChange(BaseModel):
+    """A requested value for one explorer setting; fingerprint is required to apply it."""
+
+    key: str
+    value: bool | int | float | str
+    fingerprint: str | None = None
+
+
+def _permissions(deps: Dependencies, key: str | None) -> list[str] | None:
+    if key is None or deps.env.immich_url is None:
+        return None
+    client = deps.client_factory(deps.env.immich_url, key)
+    try:
+        return client.api_key_info().permissions
+    except ImmichError:
+        return None
+    finally:
+        client.close()
+
+
+def _gates(deps: Dependencies) -> Gates:
+    return Gates(
+        admin_permissions=_permissions(deps, deps.env.admin_api_key),
+        user_permissions=_permissions(deps, deps.env.api_key),
+        writes_allowed=deps.settings.get().allow_immich_config_writes,
+    )
+
+
+def build_face_settings(deps: Dependencies) -> dict[str, Any]:
+    """The explorer document; every failure is reported in it, never raised."""
+    env = deps.env
+    if env.immich_url is None:
+        document = face_settings.build_document(None, None, _gates(deps), env.immich_external_url)
+        document["errors"].insert(0, "IMMICH_URL is not set")
+        return document
+    admin = None if env.admin_api_key is None else deps.client_factory(env.immich_url, env.admin_api_key)
+    user = None if env.api_key is None else deps.client_factory(env.immich_url, env.api_key)
+    try:
+        return face_settings.build_document(admin, user, _gates(deps), env.immich_external_url)
+    finally:
+        for client in (admin, user):
+            if client is not None:
+                client.close()
+
+
+def change_setting(deps: Dependencies, change: SettingChange, *, confirm: bool) -> dict[str, Any]:
+    """Preview or apply one setting change after re-checking every write gate."""
+    spec = face_settings.SPEC_BY_KEY.get(change.key)
+    if spec is None:
+        raise WriteRefused(f"{change.key} is not a setting this tool covers", 404)
+    if confirm and change.fingerprint is None:
+        raise WriteRefused("Applying a change needs the fingerprint from its preview", 422)
+    env = deps.env
+    key = env.admin_api_key if spec.scope == "admin" else env.api_key
+    if env.immich_url is None or key is None:
+        raise WriteRefused("Immich or the key this setting needs is not configured", 409)
+    client = deps.client_factory(env.immich_url, key)
+    try:
+        lock = None
+        if spec.scope == "admin":
+            lock = face_settings.admin_lock(
+                client.admin_config_fields(), client.server_features().get("configFile"), spec.key
+            )
+        block = face_settings.write_block(spec, _gates(deps), lock)
+        if block is not None:
+            raise WriteRefused(block, 409)
+        if not confirm:
+            return face_settings.preview(spec, client, change.value)
+        assert change.fingerprint is not None
+        return face_settings.apply(spec, client, change.value, change.fingerprint, env.config_dir)
+    except ImmichError as error:
+        raise WriteRefused(f"Reading Immich failed: {error}", 502) from error
+    finally:
+        client.close()
+
+
+def update_tool_settings(deps: Dependencies, changes: dict[str, Any]) -> dict[str, Any]:
+    """Apply a partial change to the tool's own settings and audit it."""
+    try:
+        before, after = deps.settings.update(changes)
+    except ValidationError as error:
+        problems = "; ".join(f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in error.errors())
+        raise HTTPException(status_code=422, detail=problems) from error
+    if before != after:
+        record_settings_change(deps.env.config_dir, before.model_dump(), after.model_dump())
+    return after.model_dump()
 
 
 def create_app(deps: Dependencies) -> FastAPI:
@@ -124,6 +216,32 @@ def create_app(deps: Dependencies) -> FastAPI:
     @app.get("/api/status")
     def status() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         return build_status(deps)
+
+    @app.get("/api/face-settings")
+    def get_face_settings() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        return build_face_settings(deps)
+
+    @app.post("/api/face-settings/preview")
+    def preview_face_setting(change: SettingChange) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return change_setting(deps, change, confirm=False)
+        except WriteRefused as error:
+            raise HTTPException(status_code=error.status, detail=str(error)) from error
+
+    @app.post("/api/face-settings/apply")
+    def apply_face_setting(change: SettingChange) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return change_setting(deps, change, confirm=True)
+        except WriteRefused as error:
+            raise HTTPException(status_code=error.status, detail=str(error)) from error
+
+    @app.get("/api/face-settings/changes")
+    def face_setting_changes() -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
+        return config_changes(deps.env.config_dir)
+
+    @app.put("/api/settings")
+    def put_settings(changes: dict[str, Any] = Body(...)) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]  # noqa: B008
+        return update_tool_settings(deps, changes)
 
     static_dir = deps.env.static_dir
     if static_dir.is_dir():

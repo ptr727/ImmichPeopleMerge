@@ -3,30 +3,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from stub_immich import KeyRecord, StubImmich
 
 from immich_people_merge.api import Dependencies, create_app
 from immich_people_merge.config import Environment, Settings, SettingsStore, write_settings
-from immich_people_merge.immich_client import ImmichError, KeyInfo
+from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.immich_schema import DatabaseStatus
-
-
-class FakeClient:
-    def __init__(self, permissions: list[str] | None, fail: bool = False) -> None:
-        self.permissions = permissions
-        self.fail = fail
-
-    def server_version(self) -> str:
-        if self.fail:
-            raise ImmichError("Immich is unreachable: ConnectError")
-        return "3.4.2"
-
-    def api_key_info(self) -> KeyInfo:
-        if self.fail:
-            raise ImmichError("Immich is unreachable: ConnectError")
-        return KeyInfo(self.permissions)
-
-    def close(self) -> None:
-        pass
 
 
 def make_env(tmp_path: Path, **overrides: Any) -> Environment:
@@ -51,15 +33,21 @@ def make_client(
     admin_perms: list[str] | None = None,
     settings: Settings | None = None,
     fail: bool = False,
+    stub: StubImmich | None = None,
     **env: Any,
 ) -> TestClient:
     environment = make_env(tmp_path, **env)
     store = SettingsStore(environment.config_dir)
     if settings is not None:
         write_settings(store.path, settings)
+    if stub is None:
+        stub = StubImmich(unreachable=fail, report_permissions=user_perms is not None or admin_perms is not None)
+        stub.keys["user-key"] = KeyRecord(user_perms or [], admin=False)
+        stub.keys["admin-key"] = KeyRecord(admin_perms or [])
+    transport = stub.transport()
 
-    def factory(_url: str, key: str | None) -> FakeClient:
-        return FakeClient(admin_perms if key == "admin-key" else user_perms, fail)
+    def factory(url: str, key: str | None) -> ImmichClient:
+        return ImmichClient(url, key, transport=transport)
 
     ok = DatabaseStatus(reachable=True, schema_ok=True, counts={"faces": 1200})
     deps = Dependencies(env=environment, settings=store, client_factory=factory, database_check=lambda _url: ok)
