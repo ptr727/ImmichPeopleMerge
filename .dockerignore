@@ -16,6 +16,7 @@ htmlcov/
 
 # Frontend dependencies and build output are produced inside the image build
 frontend/node_modules/
+frontend/dist/
 
 # Tests are not published and not needed in the image
 tests/
