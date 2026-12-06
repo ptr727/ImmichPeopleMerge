@@ -1,0 +1,37 @@
+# Python build and cache output
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+dist/
+coverage/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Frontend dependencies and build output are produced inside the image build
+frontend/node_modules/
+
+# Tests are not published and not needed in the image
+tests/
+
+# IDE and editor state
+.vs/
+.idea/
+.vscode/
+*.user
+*.code-workspace
+
+# Git and CI metadata
+.git/
+.github/
+
+# Local runtime credentials and state
+.secrets/
+
+.DS_Store
