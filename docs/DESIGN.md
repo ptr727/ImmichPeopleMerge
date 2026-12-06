@@ -113,7 +113,7 @@ Large counts of small clusters are its normal case, not an edge case.
   - Recognition requires `visibility = Timeline` for core faces.
 - **Job control.**
   `PUT /jobs/{name}` is the only endpoint that queues these runs, and it is deprecated in both versions.
-  `GET /queues` (permission `queue.read`) is the non-deprecated status read.
+  `GET /queues` (permission `queue.read`, on an admin's key) is the non-deprecated status read.
 
 ### Immich 4.0 (read at tag `v4.0.0-rc.0` and the draft release and migration posts)
 
@@ -250,8 +250,9 @@ One container, one process.
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
 | `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. |
-| `immich_client` | exists | REST client: server version, current user, key permissions. It grows to the full REST surface below. |
-| `api` | exists | FastAPI routes: `/healthz` and `/api/status` today, then the routes the frontend calls |
+| `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues. It grows to the rest of the REST surface below. |
+| `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, and the `/api/face-settings` routes today, then the routes the frontend calls |
+| `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has a `FixtureSource` implementation today and a `PostgresSource` planned for phase 6, so most tests need no database. |
 | `candidates` | exists | The candidate engine (below) |
 | `merge` | planned | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, chunking, verification, and the journal |
@@ -320,7 +321,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
 3. **All SQL lives in `immich_schema`, all REST calls in `immich_client`.**
    Nothing else knows a table, column, or route name.
 4. **The REST surface is:**
-   - server version, current user, and key permissions (`GET /api-keys/me`),
+   - server version and features, current user, and key permissions (`GET /api-keys/me`),
    - `POST /people/merge`,
    - `PUT /faces/{personId}` to put a loose face on a person,
    - asset images (`thumbnail` with `size=preview` or `fullsize`, and `original`),
@@ -445,13 +446,15 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A key without `person.merge` forces dry-run mode, and the UI says so.
   The `dry_run` setting forces it regardless.
 - **Main key permissions needed:**
-  `user.read`, `person.read`, `person.merge`, `face.read`, `face.update` (to put a loose face on a person), `asset.read`, `asset.view`, and `queue.read` for queue status.
+  `user.read`, `person.read`, `person.merge`, `face.read`, `face.update` (to put a loose face on a person), `asset.read`, and `asset.view`.
+  `userPreference.read` shows the key owner's People preferences, and `userPreference.update` changes them.
   `asset.download` is needed only for original-resolution zoom.
   A key with `person.merge` but not `face.update` can merge people while loose faces stay view-only, and the UI says so.
 - **Admin key permissions:**
+  The key must belong to an admin, since every admin config route and `GET /queues` require one.
   `adminConfig.read` shows live settings.
   `adminConfig.update` plus the in-app toggle enables settings writes.
-  `PUT /users/me/preferences` needs `userPreference.update`.
+  `queue.read` shows queue status.
 - **The container runs non-root with a read-only root filesystem** and writable volumes only for `/config` and `/cache`.
 - **Version 1 has no login of its own.**
   It must sit on a trusted network behind a reverse proxy, the same exposure power tools has today.
@@ -494,15 +497,16 @@ The statements below derive only from the job semantics in section 2.
 | --- | --- | --- | --- |
 | `facialRecognition.maxDistance` | Largest embedding distance at which two faces join one person | Faces processed from now on | Face Recognition "Missing" applies it to faces on no person. "Reset" re-clusters everything and deletes people left empty, named ones included. |
 | `facialRecognition.minFaces` | Neighbors a face needs before it becomes a person | Faces processed from now on | Face Recognition "Missing" applies it to faces on no person. "Reset" re-clusters everything and deletes people left empty, named ones included. |
-| `facialRecognition.minScore` | Detection confidence threshold | Detection of faces from now on | Face Detection "Missing" applies it to assets not yet processed. Detection with force deletes every ML face and their people. Detection "Refresh" semantics (verify). |
+| `facialRecognition.minScore` | Detection confidence threshold | Detection of faces from now on | Face Detection "Missing" applies it to assets not yet processed. "Refresh" re-detects every asset and keeps existing faces. "Reset" deletes every ML face and their people first. |
 | `facialRecognition.modelName` | Model that produces embeddings | Every embedding, since embeddings differ per model | Re-detect everything, which is detection with force and deletes every ML face and their people, then run recognition |
-| `facialRecognition.enabled` | Turns face recognition on or off | Whether recognition runs | Face Recognition "Missing" after turning it back on handles faces on no person |
-| `machineLearning.enabled` | Turns all machine learning on or off | Whether detection and recognition can run | Run the pending detection and recognition jobs after turning it back on |
-| `people.minimumFaces` | Smallest unnamed person Immich's People page shows | Which unnamed people appear on that page | None, since no job is needed |
-| `people.enabled` | Shows or hides the People feature for the user | The user's view of people | None, since no job is needed |
+| `facialRecognition.enabled` | Turns face detection and face recognition on or off together | Whether either job runs | Face Detection "Missing", then Face Recognition "Missing", after turning it back on |
+| `machineLearning.enabled` | Turns all machine learning on or off | Whether detection and recognition can run | Face Detection "Missing", then Face Recognition "Missing", after turning it back on |
+| `people.minimumFaces` | Fewest faces an unnamed person needs to appear on the user's People page, applied by the server's People query | Which unnamed people appear on that page | None, since no job is needed |
+| `people.enabled` | Shows or hides People in the user's web sidebar and command palette; the server stores it and never reads it | The user's web view only | None, since no job is needed |
 
-Rows for `facialRecognition.enabled`, `machineLearning.enabled`, and `people.enabled` state only what the setting's name and the job semantics support.
-Their exact behavior is confirmed against Immich source before the text ships (verify).
+`facialRecognition.minFaces` does not decide which people the People page shows.
+A migration copied it once into each user's `people.minimumFaces`, which decides that from then on.
+The code beside each statement in `face_settings` cites the Immich source it rests on.
 
 The tool never needs a Reset to do its work.
 Merging does not depend on recognition settings, so the explorer presents Reset as destructive and rarely wanted.
@@ -513,24 +517,27 @@ A write is possible only when all three gates hold.
 
 1. The admin key has `adminConfig.update`.
 2. The `allow_immich_config_writes` setting is on.
-3. The config is not file-managed, according to the field source.
-   Behavior of `PUT /admin/config` when a config file is in use is to be confirmed (verify).
+3. The field is not locked.
+   On 4.0 a field whose `GET /admin/config/fields` entry has `isEditable` false is locked, since the config file or an environment variable sets it.
+   On 3.x, where that route is absent, `GET /server/features` reporting `configFile` locks every field, because Immich then refuses every `PUT /admin/config`.
 
+Every gate is checked again on the server at preview and at apply, not only by the page.
 The flow for one change is:
 
 1. GET the full config.
-2. Change exactly one field and show the diff.
-3. On confirmation, GET again and abort if anything changed meanwhile.
-4. PUT the config.
-5. GET again and verify that exactly one field changed, and that it has the new value.
-6. Journal the change in `immich_config_changes` with before and after values.
-7. Show the required follow-up from the table above.
+2. Change exactly one field and show the diff, with a fingerprint of the config read.
+3. On confirmation, GET again and abort if its fingerprint differs from the preview's.
+4. Journal the change in `immich_config_changes` with before and after values and outcome `sent`.
+5. PUT the full config, which `PUT /admin/config` requires.
+6. GET again and verify that exactly one field changed, and that it has the new value.
+7. Record the outcome, `verified`, `refused` with Immich's reason, or `mismatch` with what the re-read showed.
+8. Show the required follow-up from the table above.
 
-User preferences are written through `PUT /users/me/preferences` with the same re-read and verify steps.
+User preferences go through `PUT /users/me/preferences` with the same steps, sending only the changed field, since every field of that body is optional.
 
 ### Queue Status
 
-The page shows queue status read-only from `GET /queues`.
+The page shows queue status read-only from `GET /queues`, read with the admin key.
 A warning appears while detection or recognition is running, because merging during a recognition run can race.
 The page deep-links to Immich's settings and Job Queues pages using `IMMICH_EXTERNAL_URL`.
 The tool starts no job.
@@ -747,7 +754,7 @@ No other operating system is required.
 | --- | --- | --- |
 | P0 | Skeleton: Status page, live settings, container image, and a disposable test Immich instance | Done. The status page shows version, key permissions, derived modes, schema check, and counts against the test instance. |
 | P1 | Engine: synthetic generator, `face_store` with `FixtureSource`, candidate engine, unit tests | Done. The engine matches brute force in tests, and the large-corpus timings are in section 5. |
-| P2 | Face Settings explorer, read-only first, then gated writes | Read-only page passes against the stub, and the gated write flow passes against the disposable test instance |
+| P2 | Face Settings explorer, read-only first, then gated writes. The stub Immich starts here as an `httpx` transport covering the settings routes. | Read-only page passes against the stub, and the gated write flow passes against the disposable test instance |
 | P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | API tests pass against the stub |
 | P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Section 9 screenshots reviewed and assertions pass |
 | P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | 120-person stub merge and injected-failure runs pass |
@@ -777,10 +784,19 @@ No `v4.0.0` tag existed yet.
 - **Face boxes are stored in original image coordinates.**
   Detection on an edited preview maps its box back through the edits before storing it (section 5, Images).
 - **Detection and recognition `force`.**
-  Detection with `force` undefined queues every asset and keeps existing faces, which is likely the UI's Refresh (the UI mapping is inferred).
+  Detection with `force` undefined queues every asset and keeps existing faces, which is the UI's Refresh, and "Reset" sends `true` and "Missing" `false`.
   `false` queues only assets never processed, and `true` deletes machine learning faces first.
   Recognition with `force` undefined or `false` queues only faces on no person, and `true` takes every machine learning face off its person.
-- **`PUT /users/me/preferences` needs `userPreference.update`** at both tags.
+- **`PUT /users/me/preferences` needs `userPreference.update`** at both tags, and `GET` needs `userPreference.read`.
+  Every field of the body is optional.
+- **The admin config routes and `GET /queues` need an admin's key** with `adminConfig.read`, `adminConfig.update`, or `queue.read`, at both tags.
+  `PUT /admin/config` takes only the full object.
+  `GET /queues` returns an array of `{name, isPaused, statistics}`, the face queues named `faceDetection` and `facialRecognition`.
+- **`facialRecognition.enabled` gates detection as well as recognition.**
+  `isFacialRecognitionEnabled` is `machineLearning.enabled && facialRecognition.enabled`, and all four detection and recognition handlers skip on it.
+- **`people.minimumFaces` is applied by the server's People query**, which keeps a person with a name or with at least that many faces, defaulting to 3.
+  `people.enabled` is read only by the web app.
+- **Saving `modelName` starts nothing.** The model is passed at detect time only.
 - **Settings with a config file in use differ between versions.**
   At 3.4.2 `PUT /admin/config` refuses with 400 while `IMMICH_CONFIG_FILE` is set, and `GET /server/features` reports `configFile`.
   At 4.0 the config is layered default, database, file, then environment, each later layer winning per field.
