@@ -38,3 +38,70 @@ export interface Status {
     error: string | null;
   };
 }
+
+export interface FaceSetting {
+  key: string;
+  scope: "admin" | "user";
+  kind: "bool" | "int" | "float" | "str";
+  minimum: number | null;
+  maximum: number | null;
+  title: string;
+  meaning: string;
+  effect: string;
+  follow_up: string;
+  destructive_follow_up: boolean;
+  readable: boolean;
+  value: unknown;
+  default: unknown;
+  source: string;
+  writable: boolean;
+  write_block: string | null;
+}
+
+export interface QueueStatus {
+  name: string;
+  active: number;
+  waiting: number;
+  paused: boolean;
+  running: boolean;
+}
+
+export interface FaceSettingsDocument {
+  settings: FaceSetting[];
+  sources_known: boolean;
+  config_file: boolean | null;
+  queues: QueueStatus[] | null;
+  recognition_running: boolean;
+  links: { settings: string; queues: string } | null;
+  errors: string[];
+}
+
+export interface Change {
+  path: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface Preview {
+  key: string;
+  value: unknown;
+  changes: Change[];
+  fingerprint: string;
+}
+
+export interface ApplyResult {
+  key: string;
+  before: unknown;
+  after: unknown;
+  change_id: number | string;
+  follow_up: string;
+}
+
+export interface ChangeRecord {
+  id: number | string;
+  created_at: string;
+  path: string;
+  before: unknown;
+  after: unknown;
+  outcome: string;
+}
