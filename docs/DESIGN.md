@@ -251,11 +251,11 @@ One container, one process.
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
 | `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. |
 | `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Every id put in a path is checked as a UUID first. |
-| `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, and the `/img` routes (HTTP API below), then the built frontend |
+| `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has a `FixtureSource` implementation today and a `PostgresSource` planned for phase 6, so most tests need no database. |
 | `candidates` | exists | The candidate engine (below) |
-| `merge` | planned | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, chunking, verification, and the journal |
+| `merge` | exists | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, `MergeManager` (validation, classification, one run at a time), and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
 | `synthetic_images` | exists | Procedurally drawn photos for the synthetic corpus, used by the stub Immich |
@@ -299,11 +299,11 @@ An unreadable file keeps the last good settings.
 
 `state.db` is SQLite with a `schema_version` table and numbered migrations.
 Each migration runs in one transaction with its version row.
-Migration 1 creates three tables.
+Migration 1 creates three tables, and migration 2 adds `mode`, `finished_at`, and `results_json` to `merge_journal`.
 
 | Table | Columns |
 | --- | --- |
-| `merge_journal` | `id`, `created_at`, `anchor_person_id`, `payload_json`, `outcome` |
+| `merge_journal` | `id`, `created_at`, `anchor_person_id`, `payload_json`, `outcome`, `mode`, `finished_at`, `results_json` |
 | `immich_config_changes` | `id`, `created_at`, `path`, `before_json`, `after_json`, `outcome` |
 | `settings_audit` | `id`, `created_at`, `before_json`, `after_json` |
 
@@ -455,8 +455,16 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
 | `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`, each as in the candidate engine's output with ISO 8601 dates. |
 | `GET /api/assets/{id}/faces` | Every face on the asset with its box, image size, person id, name, and hidden flag |
+| `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request, 404 when the anchor is gone, 403 when a live request with faces meets a key lacking `face.update`, 409 while a run is active, 502 when the key's permissions cannot be read, and 503 until the store is ready. |
+| `GET /api/merge/current` | The running run's state document, else 404 |
+| `GET /api/merge/{run_id}` | A run's state document, from memory for a run started since the process began and else from the journal. 404 for an unknown id. |
+| `POST /api/merge/{run_id}/stop` | Body `{}`. Asks the run to stop after its current chunk or face group and answers the state document, which a finished run answers unchanged. 404 for an unknown id. |
+| `GET /api/merges?limit=` | Journal rows newest first as state documents, `limit` 1 to 500 with a default of 50, with no payload |
 | `GET /img/face/{faceId}?s=` | The face crop. `s` is 160 or 320 and any other value answers 422. |
 | `GET /img/asset/{assetId}?size=` | The asset proxy. `size` is `preview` or `fullsize`. |
+
+The merge and stop bodies are pydantic models, so a request whose content type is not JSON is refused with 422 before anything runs.
+That is the cross-site form guard, since version 1 has no login.
 
 A search re-reads assignments first, which is the re-read whenever an anchor is selected (Database Reads).
 The `/img` routes are registered before the frontend's catch-all route.
@@ -726,22 +734,58 @@ The tool starts no job.
 
 1. **Confirmation** shows the anchor, the count of people and faces, any warnings, and a contact sheet of every selected face for a last scan.
    In dry-run mode the button reads "Simulate merge".
-2. **The journal entry is written first** to `merge_journal`.
-   It holds the time, the anchor id, and for each candidate its id, name, hidden flag, feature face, and every face id.
+2. **The mode is decided when the run starts.**
+   With `dry_run` set the run is a dry run and Immich is not asked anything.
+   Otherwise the key's permissions are read from Immich at that moment.
+   A key lacking `person.merge` makes the run a dry run, and a request with loose faces against a key lacking `face.update` is refused with 403 before anything is journaled.
+   A dry run uses `DryRunExecutor`, which answers success for every id and calls nothing, and a live run uses `ApiExecutor`.
+   The run records its mode, `live` or `dry_run`, in the journal and in its state.
+3. **The request is classified before any write.**
+   Assignments are re-read, and each requested id is checked against them.
+   A person that no longer exists is not attempted with reason `gone`.
+   A face that no longer exists is `gone`, and a face that now belongs to a person is `assigned_since`.
+   Only the rest go into the journal and are sent.
+4. **The journal entry is written first** to `merge_journal`, before the first merge request.
+   `payload_json` is the immutable record of the state before any write.
+   It holds the time, the anchor id and name, the assignment generation, and the mode.
+   For each person it holds the id, name, hidden flag, feature face, and every face id, and for each loose face its id and asset id.
+   It also holds the ids that were not attempted with their reasons.
    This is the recovery record and the basis for future undo.
-3. **Chunks of at most `merge_chunk_size` ids (default 50) go out one at a time** as `POST /people/merge` with `[anchor, ...chunk]`.
-   Chunks never run concurrently.
+   `results_json` holds what the run has done so far.
+   It is rewritten before and after every chunk and every face group, listing the ids about to be sent as in flight, so a crash leaves a true record of what may have reached Immich.
+   At the end the run sets `outcome` and `finished_at`.
+   At startup every row still without an outcome is set to `interrupted`.
+5. **People go first, in chunks of at most `merge_chunk_size` ids (default 50) one at a time** as `POST /people/merge` with `[anchor, ...chunk]`.
+   Chunks never run concurrently, and only one run exists at a time.
    Immich makes the first id that passes its access check the target (section 12).
    A vanished anchor therefore turns a chunk into a merge of the candidates into each other.
    The anchor's existence is therefore confirmed in the assignment re-read immediately before each chunk, and the run stops when it is gone.
-4. **Loose faces go out one call per face**, `PUT /faces/{anchorId}` with body `{"id": faceId}`, sequentially and verified in groups of 50.
+6. **Loose faces go out after the people, one call per face**, `PUT /faces/{anchorId}` with body `{"id": faceId}`, sequentially and verified in groups of 50.
+   The same anchor check runs before each group, and the group's faces are re-read after it.
    The journal records them alongside merged people.
    To the user it is one action: the button reads "Merge 37 people and 12 faces".
-5. **Each chunk is verified before the next.**
-   Every id must report success, the anchor's own result first among them, and a re-read of assignments must show the candidate faces on the anchor.
-   A mismatch stops the run.
-6. **A final report** lists merged, failed, and not-attempted people and faces.
-   The journal records the outcome.
+7. **Each chunk is verified before the next.**
+   The anchor's own result must be present and successful before anything else is trusted, or the run stops and the chunk's ids are recorded as failed and unverified.
+   Every other id must report success.
+   A re-read of assignments must then show every face the journal recorded for the chunk's people on the anchor and those people gone.
+   A mismatch stops the run after the per-id detail is recorded.
+   A dry run skips the re-read verification, since nothing moved, and keeps the anchor check, which only reads.
+   When Immich cannot be reached during a chunk, the re-read decides which of its ids merged, so the record never guesses.
+8. **Stop** is a request that sets a flag checked before each chunk and each face group.
+   The run finishes the chunk in progress and ends with outcome `stopped`, the rest not attempted with reason `stopped`.
+   A stop that arrives during the last chunk or group has nothing left to stop, so that run ends as it would have.
+9. **A final report** lists merged, failed, and not-attempted people and faces.
+   The not-attempted reasons are `gone`, `assigned_since`, `stopped`, `anchor_gone`, and `earlier_failure`.
+   The journal records the outcome, which is the first rule that applies:
+
+   | Outcome | When |
+   | --- | --- |
+   | `interrupted` | The process ended before the run did, set at the next startup |
+   | `failed` | The run halted on something other than Immich reporting an id as failed: the anchor vanished, the anchor's own result was missing or failed, a verification mismatch, an Immich error, or an unexpected error |
+   | `stopped` | A stop request ended the run before everything was sent |
+   | `partial` | Immich reported an id as failed and the re-read agrees with the rest, which stops the run, or some requested ids were not attempted because they were gone or assigned |
+   | `simulated` | A dry run with nothing failed or not attempted |
+   | `completed` | A live run with nothing failed or not attempted |
 
 ### Quality Bar
 
@@ -777,6 +821,7 @@ Its output is generated at test time rather than committed.
 - **Stub Immich:** an in-process server implementing the endpoints used, including people, faces, merge semantics, image rendering, admin config read and write, and injectable failures.
   `tests/stub_server.py` serves it over real HTTP beside the app, for browser tests and manual review.
   Its `--host` option binds both servers, so a browser container on a Docker network can reach them.
+  Its `--live` option starts the app with `dry_run` false, `--merge-delay` slows each merge call, and `--merge-fail-positions` fails the people at the given 1-based positions of the candidate list of the first anchor in `/api/people`, so progress and partial-failure states can be captured.
 - **Covers:** engine exactness against brute force, exemplar-path recall, and chunking and verification.
   It also covers partial failure, stale-response races, the settings write flow, and every browser test in section 9.
 
