@@ -616,7 +616,8 @@ The tool starts no job.
 ```
 
 - **Pages.**
-  The workbench above is the main page.
+  The workbench above is the main page at `#/`, and the anchor is the `anchor` query of that hash.
+  Status lives at `#/status` and Settings at `#/settings`.
   A Settings page holds the Face Settings explorer (section 6) and the tool's own settings.
   A Status page shows the Immich URL and version, key permissions and the derived modes, the schema check result, counts, and the tool version.
 - **Top bar:** anchor picker (searchable, with thumbnail and face count, named people first), filter chips, and sort.
@@ -666,6 +667,45 @@ The tool starts no job.
 | M | Open the merge confirmation |
 | Esc | Close or clear |
 | ? | Shortcut help |
+
+### Workbench Behavior Decisions
+
+- **One fetch per anchor.**
+  The browser asks for `/api/candidates?anchor=` once, with no `cap`, so the server's `default_distance_cap` applies.
+  An `AbortController` per fetch cancels a superseded anchor, and a response is applied only when its `anchor_id` is the current anchor.
+  The previous grid stays visible until the replacement is ready.
+- **The slider track** runs from the smallest candidate distance, floored to 0.05, up to the response `cap`.
+  Its default is the smaller of the cap and 0.40.
+  A histogram of best distances in 0.01 bins sits under the track, with a fixed marker at 0.30 labelled as Immich's default.
+  The marker is omitted when the track starts above 0.30.
+  The slider, the chips, and the sort act on the held result only, in memoized steps: sort once per sort key, filter per control change.
+- **Defaults of the chips:** both kinds shown, "Unnamed only" on, "Hidden" on (hidden people are included and carry the hidden mark), and a minimum of 1 face.
+  Sort is Distance by default.
+  Distance sort groups cards under 0.05 band headers.
+  Face count and Date sort give one list with no headers.
+- **The grid** is virtualized with `@tanstack/react-virtual`.
+  A band header row and card rows are flattened into rows, and the column count comes from the measured width and one of three densities.
+  Cards are fixed squares showing `/img/face/{id}?s=160`, or `s=320` at the largest density.
+  Distance and every mark are text or a shape, never color alone.
+  Only the focused card is in the tab order, and the arrow keys move in two dimensions without crossing a band header.
+- **Selection** survives the slider.
+  A selected card that the slider or a chip hides stays selected and is counted apart as "out of view".
+  The merge button counts only selected cards in view, so a merge never includes a card the reviewer cannot see.
+  Escape clears the whole selection.
+- **Dismissed cards** are dimmed, cannot be selected, and drop out of the selection.
+  X on a dismissed card restores it.
+  Dismissals and selections belong to the anchor and are dropped when another anchor's result arrives.
+- **The inspector** shows the hovered card after a 300 ms dwell, else the focused card.
+  Leaving a card cancels a pending dwell and keeps what is shown, so moving to the inspector changes nothing.
+  Focus changes clear the preview.
+  The source photo's boxes are placed by the rendered size over `image_width` and `image_height`, and EXIF is not applied.
+  Links into Immich are built from `immich.external_url` and are hidden when it is unset.
+- **The lightbox** opens zoomed to the face, steps through the visible candidates in grid order, and clamps the zoom so the photo never leaves an empty margin.
+- **The primary merge button** shows the live count and is disabled with an accessible description until phase 5.
+  The `M` key, confirmation, journal, progress, and report are phase 5.
+- **Store states:** `unconfigured` names the reason the server gives, `loading` shows an indeterminate bar with the face count from the status document and the elapsed time, and `error` shows the message with a retry that posts `/api/refresh`.
+  The server reports no counts while loading, so there is no true progress to show.
+- **Themes:** the `dark` class on the root follows `settings.theme`, and every page paints with semantic color tokens.
 
 ### Merge Flow
 
@@ -785,6 +825,8 @@ No other operating system is required.
   - Keyboard navigation and range selection work without a pointer.
   - Merging 120 selected people produces three sequential chunk calls to the stub.
   - Moving the pointer from a card to the inspector leaves the inspector unchanged.
+- **Repeatability:** `frontend/e2e/run.sh` runs the stub and Playwright in containers on a private network that it creates and removes.
+  The synthetic corpora hold at most about 5,000 candidates for one anchor, so the 10,000 candidate timing repeats a real response under new ids through route interception.
 - **Flicker check:** record a Playwright trace or video of a slider drag and review it.
 - **Maintainer review:** synthetic-corpus screenshots go to the maintainer for review.
   Final acceptance is the maintainer using the Tier 3 dry-run deployment from a desktop browser on a large display.
@@ -812,7 +854,7 @@ No other operating system is required.
 | P1 | Engine: synthetic generator, `face_store` with `FixtureSource`, candidate engine, unit tests | Done. The engine matches brute force in tests, and the large-corpus timings are in section 5. |
 | P2 | Face Settings explorer, read-only first, then gated writes. The stub Immich starts here as an `httpx` transport covering the settings routes. | Read-only page passes against the stub, and the gated write flow passes against the disposable test instance |
 | P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | Done. The API tests pass against the stub, which serves people, faces, merge, and images and runs over HTTP through `tests/stub_server.py`. |
-| P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Section 9 screenshots reviewed and assertions pass |
+| P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Done. The section 9 screenshots are reviewed in both themes, and the Playwright assertions pass against the stub. The confirmation, progress, and partial-failure screenshots and the 120-person chunk assertion move to P5. |
 | P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | 120-person stub merge and injected-failure runs pass |
 | P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Tier 2 passes against Immich 3.4.2 and 4.0 (the release candidate until 4.0.0 is out) |
 | P7 | Beta and first public release, with develop prereleases and develop-tagged images | A beta build is published and its image runs |
