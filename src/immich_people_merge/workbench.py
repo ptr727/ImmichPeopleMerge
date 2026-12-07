@@ -245,7 +245,13 @@ class Workbench:
             self._publish(store)
 
     def refresh(self) -> StoreStatus:
-        """Re-read the person assignments, which change whenever Immich merges people."""
+        """Re-read the person assignments, which change whenever Immich merges people.
+
+        After a failed load there is nothing to re-read, so this restarts the background load instead.
+        """
+        if self._state == "error":
+            self.start()
+            return self._status
         with self._lock:
             store, _ = self._ready()
             self._reread(store)

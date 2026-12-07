@@ -12,7 +12,7 @@ from stub_immich import StubImmich
 from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.candidates import CandidateEngine
-from immich_people_merge.face_store import FaceStore, FixtureSource
+from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import identity_look
@@ -62,6 +62,31 @@ def test_not_ready_answers_503_with_state(tmp_path: Path, corpus: Corpus, route:
     assert response.json() == {"detail": {"state": "unconfigured", "error": "reading faces is not built"}}
     assert client.get("/api/store").json()["error"] == "reading faces is not built"
     assert client.post("/api/refresh").status_code == 503
+
+
+def test_refresh_after_a_failed_load_restarts_it(tmp_path: Path, corpus: Corpus) -> None:
+    source = FixtureSource(corpus.faces, corpus.assignments)
+    state = {"fail": True}
+
+    class Flaky:
+        def load_faces(self) -> FaceSnapshot:
+            if state["fail"]:
+                state["fail"] = False
+                raise RuntimeError("database is gone")
+            return source.load_faces()
+
+        def load_assignments(self) -> AssignmentSnapshot:
+            return source.load_assignments()
+
+    bench = Workbench(Flaky())
+    client, _ = make_app(tmp_path, library_stub(corpus), bench)
+    assert bench.load().state == "error"
+    assert client.get("/api/store").json()["state"] == "error"
+    assert client.get("/api/people").status_code == 503
+    assert client.post("/api/refresh").json()["state"] in ("loading", "ready")
+    assert bench.wait(10)
+    assert client.get("/api/store").json()["state"] == "ready"
+    assert client.get("/api/people").status_code == 200
 
 
 def test_people_listing_search_and_paging(tmp_path: Path, corpus: Corpus) -> None:

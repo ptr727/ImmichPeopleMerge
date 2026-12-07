@@ -108,6 +108,37 @@ def test_a_failing_load_becomes_the_error_state() -> None:
     assert "database is gone" in str(caught.value)
 
 
+class FlakySource:
+    """Fails its first face load, then answers from the wrapped source."""
+
+    def __init__(self, inner: FaceSource) -> None:
+        self.inner, self.failures = inner, 1
+
+    def load_faces(self) -> FaceSnapshot:
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("database is gone")
+        return self.inner.load_faces()
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        return self.inner.load_assignments()
+
+
+def test_refresh_after_a_failed_load_restarts_the_load(corpus: Corpus) -> None:
+    bench = Workbench(FlakySource(FixtureSource(corpus.faces, corpus.assignments)))
+    assert bench.load().state == "error"
+    release = bench.refresh()
+    assert release.state in ("loading", "ready")
+    assert bench.wait(10)
+    assert bench.status().state == "ready"
+    assert bench.status().faces == len(corpus.faces.face_ids)
+
+
+def test_refresh_while_unconfigured_still_refuses() -> None:
+    with pytest.raises(NotReady):
+        Workbench(None, "no source").refresh()
+
+
 def test_a_failed_load_can_start_again(corpus: Corpus) -> None:
     source = FixtureSource(corpus.faces, corpus.assignments)
     bench = Workbench(source)
