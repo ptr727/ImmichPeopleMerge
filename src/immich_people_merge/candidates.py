@@ -55,6 +55,10 @@ class Candidate:
     in_cap_count: int
     photo_date: datetime
     co_occurrence: int
+    # Best distance of each in-cap face, ascending, rounded to 4 decimals. Its length is `in_cap_count`.
+    in_cap_distances: tuple[float, ...]
+    # Distinct named people, other than the anchor and the candidate, on any photo holding one of its faces.
+    known_companions: int
 
     @property
     def id(self) -> str:
@@ -127,7 +131,7 @@ class CandidateEngine:
             survivors = self._prune(anchor_rows, candidate_rows, float(np.sqrt(2 * cap)))
         candidates: tuple[Candidate, ...] = ()
         if anchor_rows.size and survivors.size:
-            candidates = self._rank(anchor_rows, candidate_rows, survivors, cap)
+            candidates = self._rank(anchor_row, anchor_rows, candidate_rows, survivors, cap)
         return SearchResult(
             anchor_id=anchor_id,
             cap=cap,
@@ -206,7 +210,7 @@ class CandidateEngine:
         return np.maximum(0.0, 1.0 - best_dot).astype(np.float32), best_anchor
 
     def _rank(
-        self, anchor_rows: IndexArray, candidate_rows: IndexArray, survivors: IndexArray, cap: float
+        self, anchor_row: int, anchor_rows: IndexArray, candidate_rows: IndexArray, survivors: IndexArray, cap: float
     ) -> tuple[Candidate, ...]:
         store = self._store
         distance, matched = self._nearest(survivors, anchor_rows)
@@ -224,6 +228,9 @@ class CandidateEngine:
         present, first = np.unique(groups, return_index=True)
         in_cap = np.bincount(groups, minlength=group_count)[present]
         co_occurrence = self._co_occurrence(anchor_rows, candidate_rows, group_of_face, present, group_count)[present]
+        companions = self._known_companions(anchor_row, group_of_face, present, group_count)[present]
+        rounded = cast(list[float], np.round(distance.astype(np.float64), 4).tolist())
+        ends = [*cast(list[int], first.tolist()[1:]), len(rounded)]
         people_count = len(store.people)
         found: list[Candidate] = []
         for slot, group in enumerate(cast(list[int], present.tolist())):
@@ -248,6 +255,8 @@ class CandidateEngine:
                     in_cap_count=int(in_cap[slot]),
                     photo_date=face_asset.local_datetime,
                     co_occurrence=int(co_occurrence[slot]),
+                    in_cap_distances=tuple(rounded[int(first[slot]) : ends[slot]]),
+                    known_companions=int(companions[slot]),
                 )
             )
         found.sort(key=lambda candidate: (candidate.best_distance, candidate.id))
@@ -277,3 +286,36 @@ class CandidateEngine:
         shared = np.isin(assets, anchor_assets) & np.isin(groups, wanted)
         pairs = groups[shared].astype(np.int64) * len(store.assets) + assets[shared]
         return np.bincount(np.unique(pairs) // len(store.assets), minlength=group_count)
+
+    def _known_companions(
+        self, anchor_row: int, group_of_face: IndexArray, wanted: IndexArray, group_count: int
+    ) -> NDArray[np.intp]:
+        """Per wanted group, the distinct named people other than the anchor and the group itself on its photos.
+
+        Every face of the group counts, not only those inside the cap, and hidden named people count.
+        """
+        store = self._store
+        people_count = len(store.people)
+        named = np.array([person.name is not None for person in store.people], dtype=np.bool_)
+        face_person = store.face_person
+        assigned = face_person != LOOSE
+        is_named = np.zeros(face_person.size, dtype=np.bool_)
+        is_named[assigned] = named[face_person[assigned]]
+        named_rows = np.flatnonzero(is_named & (face_person != anchor_row))
+        # One (asset, person) key per named person on an asset, sorted by asset so each asset's people are a slice.
+        keys = np.unique(store.face_asset[named_rows].astype(np.int64) * people_count + face_person[named_rows])
+        key_assets = keys // people_count
+        key_people = keys % people_count
+        starts = np.searchsorted(key_assets, np.arange(len(store.assets) + 1))
+        rows = np.flatnonzero(np.isin(group_of_face, wanted))
+        groups = group_of_face[rows]
+        assets = store.face_asset[rows]
+        counts = starts[assets + 1] - starts[assets]
+        total = int(counts.sum())
+        # Expand each wanted face to the named people on its asset: a repeated base offset plus a running index.
+        base = np.repeat(starts[assets] - (np.cumsum(counts) - counts), counts)
+        companions = key_people[base + np.arange(total)]
+        owners = np.repeat(groups, counts)
+        other = companions != owners
+        pairs = np.unique(owners[other].astype(np.int64) * people_count + companions[other])
+        return np.bincount(pairs // people_count, minlength=group_count)

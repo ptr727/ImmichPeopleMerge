@@ -546,6 +546,8 @@ def create_app(deps: Dependencies) -> FastAPI:
                     "in_cap_count": candidate.in_cap_count,
                     "photo_date": candidate.photo_date.isoformat(),
                     "co_occurrence": candidate.co_occurrence,
+                    "in_cap_distances": list(candidate.in_cap_distances),
+                    "known_companions": candidate.known_companions,
                 }
                 for candidate in result.candidates
             ],

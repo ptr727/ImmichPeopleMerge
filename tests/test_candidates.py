@@ -36,6 +36,10 @@ def brute_force(store: FaceStore, anchor_id: str, cap: float) -> list[dict[str, 
     for position, face in enumerate(other_faces):
         key: object = owner[face] if owner[face] >= 0 else ("loose", face)
         groups.setdefault(key, []).append(position)
+    named_on_asset: dict[int, set[int]] = {}
+    for face, person in enumerate(owner):
+        if person >= 0 and person != anchor_person and store.people[person].name is not None:
+            named_on_asset.setdefault(int(store.face_asset[face]), set()).add(person)
     found = []
     for key, positions in groups.items():
         per_face = distance[positions].min(axis=1)
@@ -49,6 +53,11 @@ def brute_force(store: FaceStore, anchor_id: str, cap: float) -> list[dict[str, 
                 "face": store.face_ids[other_faces[best]],
                 "anchor": store.face_ids[anchor_faces[int(distance[best].argmin())]],
                 "in_cap": int((per_face <= cap).sum()),
+                "dists": sorted(round(float(d), 4) for d in per_face if d <= cap),
+                "companions": len(
+                    set().union(*(named_on_asset.get(int(store.face_asset[other_faces[p]]), set()) for p in positions))
+                    - {key}
+                ),
                 "co": len({int(store.face_asset[other_faces[p]]) for p in positions} & anchor_assets),
                 "tie_faces": {
                     store.face_ids[other_faces[p]]
@@ -75,6 +84,9 @@ def assert_matches(store: FaceStore, result: SearchResult, anchor_id: str, cap: 
         assert candidate.anchor_face_id in item["tie_anchors"]  # type: ignore[operator]
         assert candidate.in_cap_count == item["in_cap"]
         assert candidate.co_occurrence == item["co"]
+        assert candidate.in_cap_distances == pytest.approx(item["dists"], abs=1.1e-4)  # type: ignore[arg-type]
+        assert len(candidate.in_cap_distances) == candidate.in_cap_count
+        assert candidate.known_companions == item["companions"]
 
 
 def assert_same_candidates(actual: tuple[Candidate, ...], expected: tuple[Candidate, ...]) -> None:
@@ -324,3 +336,43 @@ def test_co_occurrence_counts_photos_not_faces() -> None:
     candidate = CandidateEngine(store).search("anchor", 2.0).candidates[0]
     assert candidate.face_count == 3
     assert candidate.co_occurrence == 1
+
+
+def test_known_companions_and_distances_are_not_trivial() -> None:
+    corpus, store = build()
+    result = CandidateEngine(store).search(corpus.largest_person[0], 0.8)
+    assert any(c.known_companions > 0 for c in result.candidates)
+    assert any(len(c.in_cap_distances) > 1 for c in result.candidates)
+    for candidate in result.candidates:
+        assert list(candidate.in_cap_distances) == sorted(candidate.in_cap_distances)
+        assert candidate.in_cap_distances[0] == pytest.approx(candidate.best_distance, abs=1e-4)
+
+
+def test_known_companions_count_named_people_once_and_skip_the_anchor() -> None:
+    # Photos 0 and 1 hold candidate C, and photo 0 also holds anchor A and named people N and H (hidden), while
+    # photo 1 holds N again and an unnamed person U. Only N and H are companions of C, each once.
+    faces = [(0, "A"), (0, "N"), (0, "H"), (0, "C"), (1, "N"), (1, "U"), (1, "C")]
+    ids = [f"f{i}" for i in range(len(faces))]
+    vectors = np.zeros((len(faces), 4), dtype=np.float32)
+    vectors[:, 0] = 1.0
+    vectors[:, 1] = np.arange(len(faces)) * 0.01
+    people = [
+        PersonRecord("A", "Anchor", False),
+        PersonRecord("N", "Named", False),
+        PersonRecord("H", "Hidden", True),
+        PersonRecord("C", None, False),
+        PersonRecord("U", None, False),
+    ]
+    snapshot = FaceSnapshot(
+        face_ids=ids,
+        embeddings=vectors,
+        face_asset=np.array([asset for asset, _ in faces], dtype=np.int32),
+        boxes=np.zeros((len(faces), 4), dtype=np.int32),
+        image_sizes=np.ones((len(faces), 2), dtype=np.int32),
+        assets=[AssetRecord(f"a{i}", datetime(2020, 1, 1 + i)) for i in range(2)],
+    )
+    store = FaceStore(snapshot, AssignmentSnapshot(people, {ids[i]: person for i, (_, person) in enumerate(faces)}))
+    by_id = {c.id: c for c in CandidateEngine(store).search("A", 2.0).candidates}
+    assert by_id["C"].known_companions == 2
+    assert by_id["N"].known_companions == 1
+    assert by_id["U"].known_companions == 1
