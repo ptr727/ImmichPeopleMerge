@@ -24,7 +24,7 @@ from stub_immich import KeyRecord, Library, StubImmich
 
 from immich_people_merge import synthetic
 from immich_people_merge.api import Dependencies, create_app
-from immich_people_merge.config import Environment, SettingsStore
+from immich_people_merge.config import Environment, Settings, SettingsStore
 from immich_people_merge.immich_schema import DatabaseStatus
 from immich_people_merge.workbench import Workbench
 
@@ -47,6 +47,8 @@ HOP_BY_HOP = {"transfer-encoding", "connection", "content-length", "keep-alive"}
 HOST = "127.0.0.1"
 # Seconds the app gets to bind its port before the run is abandoned.
 START_TIMEOUT = 10.0
+# The distance cap of the app out of the box, which the seeded candidate list is computed at.
+DEFAULT_CAP = Settings().default_distance_cap
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,8 +60,66 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--app-port", type=int, default=8080, help="port of the app (default 8080)")
     parser.add_argument("--corpus", choices=("small", "large"), default="small", help="synthetic corpus size")
     parser.add_argument("--seed", type=int, default=0, help="corpus seed (default 0)")
+    parser.add_argument(
+        "--merge-delay",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="seconds each stub merge call takes, so a run shows progress for a while (default 0)",
+    )
+    parser.add_argument(
+        "--merge-fail-positions",
+        type=_positions,
+        default=[],
+        metavar="N,N",
+        help=(
+            "comma-separated 1-based positions in the candidate list whose people the stub fails to merge. "
+            "The list is the one /api/candidates answers at the default cap for the anchor that is first in "
+            "/api/people, people only (faces skipped), in the order the engine returns them. "
+            "The ids are printed at startup."
+        ),
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="start with dry_run false in the app's settings, so a merge reaches the stub (default: dry run)",
+    )
     parser.add_argument("--static-dir", type=Path, default=Path("frontend/dist"), help="built frontend to serve")
     return parser
+
+
+def _positions(text: str) -> list[int]:
+    """Parse a comma-separated list of positive integers."""
+    try:
+        positions = [int(part) for part in text.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a comma-separated list of integers") from error
+    if not positions or any(position < 1 for position in positions):
+        raise argparse.ArgumentTypeError("positions start at 1")
+    return positions
+
+
+def seed_merge_failures(
+    stub: StubImmich, workbench: Workbench, positions: Sequence[int], cap: float
+) -> tuple[str, list[str]]:
+    """Fail the merge of the people at 1-based positions of the first listed person's candidates.
+
+    The workbench must be loaded. Returns the anchor id and the ids that were seeded.
+    """
+    first = workbench.people(limit=1).people
+    if not first:
+        raise ValueError("the library has no people")
+    anchor = first[0].id
+    people = [
+        candidate.id for candidate in workbench.search(anchor, cap).result.candidates if candidate.kind == "person"
+    ]
+    if max(positions) > len(people):
+        raise ValueError(
+            f"the first anchor has {len(people)} candidate people, so position {max(positions)} is out of range"
+        )
+    seeded = [people[position - 1] for position in positions]
+    stub.merge_fail_ids.update(seeded)
+    return anchor, seeded
 
 
 def make_handler(stub: StubImmich) -> type[BaseHTTPRequestHandler]:
@@ -112,7 +172,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     stub = build_stub(args.corpus, args.seed)
     assert stub.library is not None
+    stub.merge_delay = args.merge_delay
     faces = stub.library.corpus.faces
+    workbench = Workbench(stub.face_source())
+    if args.merge_fail_positions:
+        workbench.load()
+        try:
+            anchor, seeded = seed_merge_failures(stub, workbench, args.merge_fail_positions, DEFAULT_CAP)
+        except ValueError as error:
+            print(f"stub_server: --merge-fail-positions: {error}", file=sys.stderr)
+            return 1
+        print(f"merge failures seeded for anchor {anchor}: {', '.join(seeded)}", flush=True)
     stop = threading.Event()
     received: list[int] = []
 
@@ -143,11 +213,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.app_port,
             static_dir=args.static_dir,
         )
-        workbench = Workbench(stub.face_source())
         counts = {"faces": len(faces.face_ids), "people": len(stub.library.people)}
+        settings = SettingsStore(env.config_dir)
+        if args.live:
+            settings.update({"dry_run": False})
         deps = Dependencies(
             env=env,
-            settings=SettingsStore(env.config_dir),
+            settings=settings,
             database_check=lambda _url: DatabaseStatus(reachable=True, schema_ok=True, counts=counts),
             workbench=workbench,
         )

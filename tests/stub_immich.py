@@ -11,6 +11,7 @@ import json
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -151,6 +152,18 @@ class StubImmich:
     merge_fail_ids: set[str] = field(default_factory=set[str])
     # Seconds each merge takes, so two calls can overlap.
     merge_delay: float = 0.0
+    # Answer every merge with success and move nothing, as a server that lost the write would.
+    merge_noop: bool = False
+    # "missing" drops the target's entry from a merge answer and "failed" reports it as failed, with the merge applied.
+    merge_anchor_result: str | None = None
+    # Answer every face reassignment with success and move nothing.
+    reassign_noop: bool = False
+    # Face ids whose reassignment answers HTTP 400 and stays unassigned.
+    reassign_fail_ids: set[str] = field(default_factory=set[str])
+    # Called as hook(call_number, phase) around each merge request, with phase "before" or "after" and no lock held.
+    merge_hook: Callable[[int, str], None] | None = None
+    # One (start, end, ids) per merge request, with times from time.monotonic.
+    merge_calls: list[tuple[float, float, list[str]]] = field(default_factory=list[tuple[float, float, list[str]]])
     # Asset ids whose image routes answer HTTP 500.
     image_fail_ids: set[str] = field(default_factory=set[str])
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -241,12 +254,24 @@ class StubImmich:
 
     def _merge(self, request: httpx.Request) -> httpx.Response:
         assert self.library is not None
+        started = time.monotonic()
+        call = len(self.merge_calls) + 1
+        if self.merge_hook is not None:
+            self.merge_hook(call, "before")
         time.sleep(self.merge_delay)
         body = json.loads(request.content)
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(isinstance(item, str) for item in cast("list[object]", ids)):
             return _error(400, "Validation failed")
         wanted = cast("list[str]", ids)
+        response = self._merge_ids(wanted)
+        self.merge_calls.append((started, time.monotonic(), wanted))
+        if self.merge_hook is not None:
+            self.merge_hook(call, "after")
+        return response
+
+    def _merge_ids(self, wanted: list[str]) -> httpx.Response:
+        assert self.library is not None
         if len(wanted) < 2:
             return _error(400, "At least two people are required for merging")
         if len(set(wanted)) != len(wanted):
@@ -272,6 +297,9 @@ class StubImmich:
                 target = library.people[target_id]
                 results[target_id] = {"id": target_id, "success": True}
                 for source_id in ordered[1:]:
+                    if self.merge_noop:
+                        results[source_id] = {"id": source_id, "success": True}
+                        continue
                     if source_id in self.merge_fail_ids:
                         results[source_id] = {"id": source_id, "success": False, "error": "unknown"}
                         continue
@@ -284,6 +312,10 @@ class StubImmich:
                         target.name = source.name
                     del library.people[source_id]
                     results[source_id] = {"id": source_id, "success": True}
+            if self.merge_anchor_result == "missing":
+                results.pop(wanted[0], None)
+            elif self.merge_anchor_result == "failed":
+                results[wanted[0]] = {"id": wanted[0], "success": False, "error": "unknown"}
             return _ok(list(results.values()))
 
     def _reassign(self, person_id: str, request: httpx.Request) -> httpx.Response:
@@ -292,6 +324,10 @@ class StubImmich:
         face_id = body.get("id") if isinstance(body, dict) else None
         if not isinstance(face_id, str):
             return _error(400, "Validation failed")
+        if face_id in self.reassign_fail_ids:
+            return _error(400, "Not found or no face.update access")
+        if self.reassign_noop:
+            return _ok({"id": person_id, "name": "", "isHidden": False, "thumbnailPath": ""})
         with self.lock:
             library = self.library
             person = library.people.get(person_id)
