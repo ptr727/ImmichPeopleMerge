@@ -667,9 +667,10 @@ The tool starts no job.
    Hovering previews it in the inspector after a short dwell.
    Moving the pointer from a card to the inspector must not change what the inspector shows.
 5. **Dismiss ("not this person") lasts for the session only** in version 1 and dims the card.
-6. **After a merge the grid removes the merged cards in place.**
-   The anchor now has more faces, so new candidates may exist.
-   A banner offers "Refresh candidates" rather than refreshing on its own.
+6. **After a merge the grid removes the merged cards.**
+   Closing the report refreshes the store and searches again for the anchor, since the anchor now has more faces and new candidates may exist.
+   The merged ids leave the selection, and failed and not-attempted ones stay selected.
+   A banner above the grid states the outcome (see "Merge Flow").
 7. **Named candidates are hidden by default.**
    Selecting one, or one with a co-occurrence warning, is called out in the confirmation.
 
@@ -685,11 +686,12 @@ The tool starts no job.
 | Enter | Open the lightbox |
 | Z | Toggle zoom between face and whole photo |
 | M | Open the merge confirmation |
-| Esc | Close or clear |
+| Esc | Close, else clear the selection, else return to the people browser |
 | ? | Shortcut help |
 
 In the people browser the arrows move focus over the cards, Enter or a click adds faces, `U` tags unknown faces, `/` focuses the search, and `?` shows help.
-`Esc` in the workbench keeps its meaning (close the viewer or help, else clear the selection), so it does not return to the browser, and the "Change person" button does.
+`Esc` in the workbench closes the viewer, help, or a dialog first, then clears the selection, and with nothing open and nothing selected it returns to the people browser, the same as the "Change person" button.
+Out of view selected cards count as selected, so they are cleared before Esc leaves.
 
 ### Workbench Behavior Decisions
 
@@ -726,7 +728,7 @@ In the people browser the arrows move focus over the cards, Enter or a click add
 - **Selection** survives the slider.
   A selected card that the slider or a chip hides stays selected and is counted apart as "out of view".
   The merge button counts only selected cards in view, so a merge never includes a card the reviewer cannot see.
-  Escape clears the whole selection.
+  Escape clears the whole selection, and a further Escape returns to the people browser.
 - **Everything tied to the anchor follows the result on screen.**
   The merge target, the inspector's anchor, and the anchor faces come from the anchor of the held result, and only the header's name follows the URL.
   While another anchor loads or fails, a notice names both anchors.
@@ -747,8 +749,9 @@ In the people browser the arrows move focus over the cards, Enter or a click add
   The lightbox draws the same overlay.
   Links into Immich are built from `immich.external_url` and are hidden when it is unset.
 - **The lightbox** opens zoomed to the face, steps through the visible candidates in grid order, and clamps the zoom so the photo never leaves an empty margin.
-- **The primary merge button** shows the live count and is disabled with an accessible description until phase 5.
-  The `M` key, confirmation, journal, progress, and report are phase 5.
+- **The primary merge button** shows the count of selected cards in view and is disabled with nothing in view selected.
+  The `M` key does the same and does nothing with nothing selected.
+  Both open the confirmation (see "Merge Flow").
 - **Store states:** `unconfigured` names the reason the server gives, `loading` shows `Busy` ("Indexing faces") with the face count from the status document and the elapsed time, and `error` shows the message with a retry that posts `/api/refresh`, which restarts the load and re-reads every face.
   Cancel on the loading panel posts `/api/store/cancel` and waits, as "Cancelling...", until the store reports `cancelled`.
   `cancelled` shows "Loading was cancelled" with a "Load" button that posts `/api/refresh` and so restarts the load.
@@ -777,8 +780,21 @@ In the people browser the arrows move focus over the cards, Enter or a click add
 
 ### Merge Flow
 
-1. **Confirmation** shows the anchor, the count of people and faces, any warnings, and a contact sheet of every selected face for a last scan.
-   In dry-run mode the button reads "Simulate merge".
+1. **Confirmation** is a modal dialog with the lightbox's focus trap.
+   Esc and Cancel close it and send nothing.
+   It shows:
+   - the anchor's thumbnail, name, and face count;
+   - what will be sent, as "N people (F faces) and L loose faces", counting only the selected cards in view;
+   - the mode, announced from `/api/status` before the run exists, since the server decides it at the start.
+     In dry run it says why ("Dry run is on in Settings" or "The API key lacks person.merge") and the button reads "Simulate merge".
+     Live, the button reads "Merge N people and L faces";
+   - warnings, each counted and listed: selected candidates that share a photo with the anchor, named people among the sources (Immich keeps the anchor's name and copies a source's name only where the anchor has none), hidden people, and selected candidates the slider or a filter hides, which are not sent;
+   - loose faces that a live key without `face.update` cannot assign.
+     The warning says confirming merges the people only, and the request carries `face_ids: []`;
+   - a contact sheet with one tile per selected candidate, not per face: its best face crop, its face count, and the marks the grid cards carry.
+     It is virtualized, so thousands of selected candidates stay smooth.
+   Confirming posts `/api/merge` with person candidates in `person_ids` and loose faces in `face_ids`.
+   A refusal shows its detail in the dialog and leaves the selection intact, and a 409 offers "Show the running merge".
 2. **The mode is decided when the run starts.**
    With `dry_run` set the run is a dry run and Immich is not asked anything.
    Otherwise the key's permissions are read from Immich at that moment.
@@ -809,6 +825,10 @@ In the people browser the arrows move focus over the cards, Enter or a click add
    The same anchor check runs before each group, and the group's faces are re-read after it.
    The journal records them alongside merged people.
    To the user it is one action: the button reads "Merge 37 people and 12 faces".
+   After the 202 the dialog becomes the progress view.
+   The total is known, so it shows a determinate bar and text such as "Merging chunk 2 of 3: 50 of 120 people, 0 of 12 faces" ("Simulating" in a dry run), polled from `GET /api/merge/{run_id}` every 500 ms until the dialog unmounts.
+   "Stop after this chunk" posts the stop and then reads "Stopping..." and stays disabled.
+   The dialog cannot be dismissed while the run is going, and a page load that finds a run from `GET /api/merge/current` reopens the progress view whatever anchor is open.
 7. **Each chunk is verified before the next.**
    The anchor's own result must be present and successful before anything else is trusted, or the run stops and the chunk's ids are recorded as failed and unverified.
    Every other id must report success.
@@ -821,6 +841,14 @@ In the people browser the arrows move focus over the cards, Enter or a click add
    A stop that arrives during the last chunk or group has nothing left to stop, so that run ends as it would have.
 9. **A final report** lists merged, failed, and not-attempted people and faces.
    The not-attempted reasons are `gone`, `assigned_since`, `stopped`, `anchor_gone`, and `earlier_failure`.
+   The report dialog opens with one headline per outcome in plain words, the same text for success in both modes with "Simulated" in front in a dry run, in the muted good or attention color with an icon.
+   Below it are the three lists, each row with a thumbnail, the name or "Loose face", and a plain-word reason or the error, then the journal id and a Close button.
+   A person that has merged away has no record to read a thumbnail from, so a report opened without the grid that held it shows a blank thumbnail and the id.
+   Closing the report of a run started here refreshes the store, searches again for the anchor, and removes merged ids from the selection after a live run, which keeps failed and not-attempted ids selected.
+   A dry run moved nothing, so it keeps the whole selection.
+   A banner above the grid then states the result ("Merged 37 people and 12 faces into the anchor", "Simulated: ...", or "Merge stopped: 50 of 120 people merged"), with "View report" and a dismiss button.
+   A partial, failed, stopped, or interrupted outcome uses the attention style, and the banner stays until it is dismissed or the anchor changes.
+   The Status page lists the ten newest runs from `GET /api/merges?limit=10` with time, anchor, mode, outcome, and counts, and a click opens that report read-only.
    The journal records the outcome, which is the first rule that applies:
 
    | Outcome | When |
@@ -839,7 +867,7 @@ In the people browser the arrows move focus over the cards, Enter or a click add
 - **Unknown duration:** an operation of unknown duration shows the `Busy` spinner with a label and a Cancel button.
   It never shows an indeterminate progress bar or any infinite animation without a Cancel.
   Under `prefers-reduced-motion` the spinner is a still icon and the label carries the state.
-  A progress bar appears only where the progress is real, such as the merge in phase 5.
+  A progress bar appears only where the progress is real, such as the merge.
 - **No layout shift:** every image sits in a fixed-ratio box.
 - **Accessibility:** visible focus rings, a roving tab index on the grid, and WCAG AA contrast.
   Distance and warnings are never conveyed by color alone, and reduced motion is respected.
@@ -934,7 +962,12 @@ No other operating system is required.
   - Keyboard navigation and range selection work without a pointer.
   - Merging 120 selected people produces three sequential chunk calls to the stub.
   - Moving the pointer from a card to the inspector leaves the inspector unchanged.
-- **Repeatability:** `frontend/e2e/run.sh` runs the stub and Playwright in containers on a private network that it creates and removes.
+- **Merge specs:** each spec that starts a live run gets a stub of its own, because a live merge changes the library it runs against.
+  `run.sh` starts two besides the default pair, both on the small corpus: `merge` with `--live --merge-delay 1`, and `mergefail` with `--live --merge-fail-positions 2,4`.
+  The specs cover the confirmation, a live merge with a loose face, a dry run, Stop, a reload during a run, a partial failure that keeps the failed person selected, and Esc returning to the browser.
+  Cancel and Esc on the confirmation are checked by a route spy that counts the posts to `/api/merge`.
+  The progress, partial-report, and live-confirmation screenshots serve state documents built from real candidate ids, since a live run per screenshot would use up the library.
+- **Repeatability:** `frontend/e2e/run.sh` runs the stubs and Playwright in containers on a private network that it creates and removes.
   The synthetic corpora hold at most about 5,000 candidates for one anchor, so the 10,000 candidate timing repeats a real response under new ids through route interception.
 - **Flicker check:** record a Playwright trace or video of a slider drag and review it.
 - **Maintainer review:** synthetic-corpus screenshots go to the maintainer for review.
@@ -964,7 +997,7 @@ No other operating system is required.
 | P2 | Face Settings explorer, read-only first, then gated writes. The stub Immich starts here as an `httpx` transport covering the settings routes. | Read-only page passes against the stub, and the gated write flow passes against the disposable test instance |
 | P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | Done. The API tests pass against the stub, which serves people, faces, merge, and images and runs over HTTP through `tests/stub_server.py`. |
 | P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Done. The section 9 screenshots are reviewed in both themes, and the Playwright assertions pass against the stub. The confirmation, progress, and partial-failure screenshots and the 120-person chunk assertion move to P5. |
-| P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | 120-person stub merge and injected-failure runs pass |
+| P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | Done. The 120-person stub merge in three chunks (`tests/test_merge.py`), the injected-failure tests, and the browser specs for the confirmation, a live merge, a dry run, Stop, a reload during a run, and a partial failure pass. The confirmation, progress, partial-report, and banner screenshots are reviewed. |
 | P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Tier 2 passes against Immich 3.4.2 and 4.0 (the release candidate until 4.0.0 is out) |
 | P7 | Beta and first public release, with develop prereleases and develop-tagged images | A beta build is published and its image runs |
 | P8 | Trial on a real library in dry-run, using a disposable copy | The maintainer accepts the workflow on the real library |
