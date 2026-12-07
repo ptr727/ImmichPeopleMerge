@@ -66,6 +66,11 @@ export function buildRequest(anchorId: string, chosen: readonly Candidate[], mod
   return { anchor_id: anchorId, person_ids: people.map((candidate) => candidate.id), face_ids: mode.canAssignFaces ? faces.map((candidate) => candidate.id) : [] };
 }
 
+// The tail of an id, which tells ids apart where the head is a shared prefix.
+export function shortId(id: string): string {
+  return id.slice(-6);
+}
+
 export function candidateLabel(candidate: Candidate): string {
   if (candidate.kind === "face") return "Loose face";
   return isNamed(candidate) ? (candidate.name ?? "") : "Unnamed person";
@@ -82,7 +87,7 @@ export interface MergeWarning {
 
 function warning(key: MergeWarning["key"], text: (count: number) => string, found: readonly Candidate[]): MergeWarning | null {
   if (found.length === 0) return null;
-  const labels = found.map((candidate) => `${candidateLabel(candidate)} (${candidate.id.slice(0, 8)})`);
+  const labels = found.map((candidate) => `${candidateLabel(candidate)} (${shortId(candidate.id)})`);
   return { key, text: text(found.length), count: found.length, items: labels.slice(0, SHOWN_ITEMS), more: Math.max(0, labels.length - SHOWN_ITEMS) };
 }
 

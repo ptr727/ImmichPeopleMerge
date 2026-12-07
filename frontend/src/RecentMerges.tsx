@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { getJson, isAbort, messageOf } from "./api";
 import { useJson } from "./hooks";
 import MergeDialog from "./MergeDialog";
-import { outcomeLabel, toneOf } from "./merge";
+import { outcomeLabel, shortId, toneOf } from "./merge";
 import { Card } from "./ui";
 import type { Candidate, MergeRun, Person } from "./types";
 
@@ -11,7 +11,7 @@ const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 function Anchor({ id }: { id: string }) {
   const person = useJson<Person>(`/api/people/${encodeURIComponent(id)}`).data;
-  return <span title={id}>{person ? person.name || "Unnamed" : id.slice(0, 8)}</span>;
+  return <span title={id}>{person ? person.name || "Unnamed" : shortId(id)}</span>;
 }
 
 export function counts(run: MergeRun): string {

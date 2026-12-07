@@ -15,6 +15,7 @@ import {
   progressText,
   reasonText,
   requestSummary,
+  shortId,
   toneOf,
   type MergeModeInfo,
 } from "./merge";
@@ -93,7 +94,7 @@ function Confirm({ info, onStarted, onCancel }: { info: ConfirmInfo; onStarted: 
         <p role="note" data-testid="merge-mode" className="flex items-start gap-2 rounded bg-warn-bg px-3 py-2 text-warn-fg">
           <WarnIcon className="mt-0.5 h-4 w-4 shrink-0" />
           <span>
-            <strong>Dry run.</strong> {mode.reason} Nothing is sent to Immich, and the run is only recorded.
+            <strong>Simulation only.</strong> {mode.reason} Nothing is sent to Immich, and the run is only recorded.
           </span>
         </p>
       ) : (
@@ -195,7 +196,7 @@ function ItemRow({ item, lookup }: { item: Item; lookup: ReadonlyMap<string, Can
         <span className="h-8 w-8 shrink-0 rounded bg-raised ring-1 ring-line" aria-hidden="true" />
       )}
       <span className="min-w-0 flex-1 truncate">
-        <span className="font-medium">{label}</span> <span className="text-xs text-muted">{item.id.slice(0, 8)}</span>
+        <span className="font-medium">{label}</span> <span className="text-xs text-muted">{shortId(item.id)}</span>
       </span>
       {item.detail !== null && <span className="max-w-[55%] truncate text-xs text-muted" title={item.detail}>{item.detail}</span>}
     </div>
@@ -251,7 +252,7 @@ function Report({ run, lookup, onClose }: { run: MergeRun; lookup: ReadonlyMap<s
         {headline(run)}
       </p>
       <p className="text-xs text-muted">
-        Into {anchor ? anchor.name || "Unnamed" : run.anchor_id.slice(0, 8)}, started {new Date(run.started_at).toLocaleString()}
+        Into {anchor ? anchor.name || "Unnamed" : shortId(run.anchor_id)}, started {new Date(run.started_at).toLocaleString()}
         {run.mode === "dry_run" && ", dry run, nothing was sent to Immich"}
       </p>
       {run.error !== null && (
