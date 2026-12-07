@@ -381,7 +381,10 @@ class MergeRun:
                 raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
             for face in sent:
                 now = view.faces.get(face.id)
-                if now is not None and now.person_id != self._anchor_id:
+                if now is None:
+                    # A face deleted in Immich meanwhile was not assigned, but it says nothing wrong about the run.
+                    self._failed_with(face.id, "face", "verification failed: the face no longer exists")
+                elif now.person_id != self._anchor_id:
                     send_error = send_error or "a face is not on the anchor after the call"
                     self._failed_with(face.id, "face", "verification failed: the face is not on the anchor")
                 else:

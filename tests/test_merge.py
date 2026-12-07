@@ -1,5 +1,6 @@
 """The merge flow end to end against the stub: validation, modes, chunking, verification, failures, and the journal."""
 
+import dataclasses
 import json
 import sqlite3
 import threading
@@ -245,6 +246,24 @@ def test_a_face_mismatch_after_a_group_stops_the_run(live: Live) -> None:
     assert document["outcome"] == "failed"
     assert ids_of(document["failed"]) == faces
     assert all("verification failed" in item["error"] for item in document["failed"])
+
+
+def test_a_face_gone_after_its_call_is_failed_and_the_run_continues(live: Live) -> None:
+    faces = live.loose[:3]
+    real = live.workbench.merge_view
+
+    def without_second(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
+        view = real(people, wanted)
+        if live.writes():
+            view = dataclasses.replace(view, faces={k: v for k, v in view.faces.items() if k != faces[1]})
+        return view
+
+    live.workbench.merge_view = without_second  # type: ignore[method-assign]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "partial"
+    assert ids_of(document["merged"]) == [faces[0], faces[2]]
+    assert ids_of(document["failed"]) == [faces[1]]
+    assert document["failed"][0]["error"] == "verification failed: the face no longer exists"
 
 
 def test_immich_becoming_unreachable_mid_run(tmp_path: Path, corpus: Corpus) -> None:
