@@ -68,3 +68,16 @@ export const PanelIcon = ({ className }: IconProps) => (
     <path d="M10 3v10" />
   </Svg>
 );
+
+// A ring with a gap. Turning it makes the busy spinner, and the same ring at rest is the reduced-motion icon.
+export const SpinnerIcon = ({ className }: IconProps) => (
+  <Svg className={className}>
+    <path d="M8 1.8a6.2 6.2 0 1 0 6.2 6.2" />
+  </Svg>
+);
+
+export const HourglassIcon = ({ className }: IconProps) => (
+  <Svg className={className}>
+    <path d="M4 2h8M4 14h8M5 2c0 3 3 4 3 6s-3 3-3 6M11 2c0 3-3 4-3 6s3 3 3 6" />
+  </Svg>
+);

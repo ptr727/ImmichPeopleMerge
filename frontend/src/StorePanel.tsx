@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import Busy from "./Busy";
 import type { StoreStatus } from "./types";
 
 const number = new Intl.NumberFormat("en-US");
@@ -33,10 +34,25 @@ interface Props {
   store: StoreStatus | null;
   fetchError: string | null;
   expectedFaces: number | null;
+  refreshing?: boolean;
+  cancelling?: boolean;
   onRetry: () => void;
+  onCancelRefresh?: () => void;
+  onCancelLoad?: () => void;
 }
 
-export default function StorePanel({ store, fetchError, expectedFaces, onRetry }: Props) {
+const nothing = () => undefined;
+
+export default function StorePanel({
+  store,
+  fetchError,
+  expectedFaces,
+  refreshing = false,
+  cancelling = false,
+  onRetry,
+  onCancelRefresh = nothing,
+  onCancelLoad = nothing,
+}: Props) {
   const retry = (
     <button
       type="button"
@@ -60,7 +76,15 @@ export default function StorePanel({ store, fetchError, expectedFaces, onRetry }
     }
     return (
       <Panel title="Connecting" busy>
-        <div className="skeleton h-2 rounded" />
+        <p>Asking the server for the face store's state.</p>
+      </Panel>
+    );
+  }
+
+  if (refreshing) {
+    return (
+      <Panel title="Restarting the load" busy>
+        <Busy label="Asking the server to start loading" onCancel={onCancelRefresh} />
       </Panel>
     );
   }
@@ -77,6 +101,26 @@ export default function StorePanel({ store, fetchError, expectedFaces, onRetry }
           </a>{" "}
           shows what is configured.
         </p>
+      </Panel>
+    );
+  }
+
+  if (store.state === "cancelled") {
+    return (
+      <Panel title="Loading was cancelled">
+        <p>No faces were loaded, so the workbench has nothing to show. Loading starts over from the source and reads every face again.</p>
+        {fetchError !== null && (
+          <p role="alert" className="text-bad-fg" data-testid="refresh-error">
+            The load could not start: {fetchError}
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={onRetry}
+          className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel focus-visible:outline-none"
+        >
+          Load
+        </button>
       </Panel>
     );
   }
@@ -104,14 +148,7 @@ export default function StorePanel({ store, fetchError, expectedFaces, onRetry }
         Reading {expectedFaces === null ? "every face" : `about ${number.format(expectedFaces)} faces`} into memory. The server reports no count until the
         index is complete.
       </p>
-      <div
-        role="progressbar"
-        aria-label="Indexing faces"
-        aria-valuetext="In progress"
-        className="relative h-2 overflow-hidden rounded bg-raised"
-      >
-        <div className="indeterminate absolute inset-y-0 left-0 w-1/3 rounded bg-accent" />
-      </div>
+      <Busy label="Indexing faces" onCancel={onCancelLoad} cancelling={cancelling} />
       <p>
         Elapsed <Elapsed />
       </p>

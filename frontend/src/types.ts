@@ -106,7 +106,7 @@ export interface ChangeRecord {
   outcome: string;
 }
 
-export type StoreState = "unconfigured" | "loading" | "ready" | "error";
+export type StoreState = "unconfigured" | "loading" | "ready" | "error" | "cancelled";
 
 export interface StoreStatus {
   state: StoreState;

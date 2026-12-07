@@ -77,15 +77,8 @@ body {
   }
 }
 
-@keyframes pulse-soft {
-  50% {
-    opacity: 0.55;
-  }
-}
-
 .skeleton {
   background: var(--c-raised);
-  animation: pulse-soft 1.6s ease-in-out infinite;
 }
 
 .distance-range {
@@ -132,15 +125,27 @@ body {
   border-radius: 4px;
 }
 
-@keyframes slide {
-  from {
-    transform: translateX(-100%);
-  }
+@keyframes spin {
   to {
-    transform: translateX(300%);
+    transform: rotate(360deg);
   }
 }
 
-.indeterminate {
-  animation: slide 1.4s ease-in-out infinite;
+/* The spinner only ever appears inside Busy, beside a Cancel button. Reduced motion swaps it for a still icon. */
+.busy-spinner {
+  animation: spin 0.8s linear infinite;
+}
+
+.busy-still {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .busy-spinner {
+    display: none;
+  }
+
+  .busy-still {
+    display: inline-block;
+  }
 }
