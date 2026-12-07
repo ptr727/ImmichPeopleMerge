@@ -5,6 +5,7 @@ FastAPI runs its sync endpoints on a thread pool, so every access to either goes
 """
 
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, cast
@@ -89,6 +90,35 @@ class Searched:
 
     result: SearchResult
     assignment_generation: int
+
+
+@dataclass(frozen=True)
+class MergePerson:
+    """A person as a merge sees it: the identity fields and every face, recorded before the person is merged."""
+
+    id: str
+    name: str | None
+    is_hidden: bool
+    feature_face_id: str | None
+    face_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MergeFace:
+    """A face as a merge sees it; person_id is None while the face is loose."""
+
+    id: str
+    asset_id: str
+    person_id: str | None
+
+
+@dataclass(frozen=True)
+class MergeView:
+    """The requested people and faces that exist, as of one re-read of assignments."""
+
+    assignment_generation: int
+    people: dict[str, MergePerson]
+    faces: dict[str, MergeFace]
 
 
 @dataclass(frozen=True)
@@ -256,6 +286,33 @@ class Workbench:
             store, _ = self._ready()
             self._reread(store)
             return self._status
+
+    def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str]) -> MergeView:
+        """Re-read assignments, then report the requested people and faces that still exist, as one step."""
+        with self._lock:
+            store, _ = self._ready()
+            self._reread(store)
+            rows = {pid: store.person_index[pid] for pid in person_ids if pid in store.person_index}
+            faces_of: dict[int, list[str]] = {row: [] for row in rows.values()}
+            if rows:
+                owned = np.flatnonzero(np.isin(store.face_person, np.fromiter(rows.values(), dtype=np.int32)))
+                for face_row, person_row in zip(owned.tolist(), store.face_person[owned].tolist(), strict=True):
+                    faces_of[person_row].append(store.face_ids[face_row])
+            people: dict[str, MergePerson] = {}
+            for pid, row in rows.items():
+                record = store.people[row]
+                people[pid] = MergePerson(
+                    pid, record.name, record.is_hidden, record.feature_face_id, tuple(faces_of[row])
+                )
+            faces: dict[str, MergeFace] = {}
+            for face_id in face_ids:
+                found = store.face_index.get(face_id)
+                if found is None:
+                    continue
+                owner_row = int(store.face_person[found])
+                owner = None if owner_row == LOOSE else store.people[owner_row].id
+                faces[face_id] = MergeFace(face_id, store.assets[int(store.face_asset[found])].id, owner)
+            return MergeView(store.assignment_generation, people, faces)
 
     def search(self, anchor_id: str, cap: float) -> Searched:
         """Re-read assignments and search, as one step, so the answer matches Immich as of this call."""
