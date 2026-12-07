@@ -18,7 +18,8 @@ const keys: [string, string][] = [
   ["Enter", "Open the photo viewer"],
   ["Z", "In the viewer, toggle between face and whole photo"],
   ["Left, Right", "In the viewer, step through candidates"],
-  ["Esc", "Close the viewer or this help, else clear the selection"],
+  ["M", "Merge the selected candidates, after a confirmation"],
+  ["Esc", "Close the viewer, this help, or a dialog, else clear the selection, else return to the people browser"],
   ["?", "Show this help"],
 ];
 
@@ -66,7 +67,6 @@ export default function ShortcutHelp({ onClose, browser = false }: { onClose: ()
           </button>
         </div>
         <KeyTable title={browser ? "People browser" : "Workbench"} rows={browser ? browserKeys : keys} />
-        {!browser && <p className="mt-3 text-xs text-muted">Merging, and its M shortcut, arrives in a later phase.</p>}
         {browser && <p className="mt-3 text-xs text-muted">Change person in the workbench header comes back here, to the same place.</p>}
       </div>
     </div>

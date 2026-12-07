@@ -3,10 +3,13 @@ import Busy from "./Busy";
 import CandidateGrid, { DENSITIES, GAP, PAD, type Density, type Reveal } from "./CandidateGrid";
 import DistanceSlider from "./DistanceSlider";
 import { Chip, Segmented, chip } from "./controls";
-import { faceUrl } from "./api";
+import { faceUrl, getJson } from "./api";
 import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
+import MergeBanner from "./MergeBanner";
+import MergeDialog from "./MergeDialog";
+import { mergeMode, pruneMerged } from "./merge";
 import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
@@ -36,7 +39,7 @@ import {
   type Row,
   type SortKey,
 } from "./logic";
-import type { Candidate, CandidatesResponse, Person, Status } from "./types";
+import type { Candidate, CandidatesResponse, MergeRun, Person, Status } from "./types";
 
 export const HOVER_DWELL_MS = 300;
 const EMPTY_BOUNDS = { min: 0, max: 0.6, initial: 0.4 };
@@ -63,6 +66,26 @@ const emptySelection = (owner: CandidatesResponse | null): Selection => ({
   rangeId: null,
   rangeBase: null,
 });
+
+// What a finished run leaves of the selection, applied to the first result that follows it.
+interface Carry {
+  anchorId: string;
+  ids: Set<string>;
+  // The result on screen when the run ended, which the carry must not bind to.
+  base: CandidatesResponse | null;
+  owner: CandidatesResponse | null;
+}
+
+type Dialog = { kind: "confirm" } | { kind: "run"; run: MergeRun; readOnly: boolean };
+const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
+
+// A refresh failure is reported rather than hidden, and the search runs again either way.
+function postRefresh(): Promise<string | null> {
+  return fetch("/api/refresh", { method: "POST" }).then(
+    (response) => (response.ok ? null : `Refresh failed with HTTP ${response.status}`),
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+}
 
 const nameOf = (person: Person | null): string => (person ? person.name || "Unnamed" : "...");
 
@@ -115,9 +138,11 @@ interface AnchorViewProps {
   mode: OpenMode;
   // Back to the people browser, abandoning a search that is still running.
   onChangePerson: () => void;
+  // A live run moved people, so the browser's listing is out of date.
+  onMerged: () => void;
 }
 
-function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps) {
+function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: AnchorViewProps) {
   const fetched = useCandidates(anchorId);
   const { error, loading, retry } = fetched;
   const data = fetched.data;
@@ -147,6 +172,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
   const [lightbox, setLightbox] = useState<{ zoomed: boolean } | null>(null);
   const [help, setHelp] = useState(false);
   const [reveal, setReveal] = useState<Reveal | null>(null);
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [banner, setBanner] = useState<{ anchorId: string; run: MergeRun; note: string | null } | null>(null);
+  const [carry, setCarry] = useState<Carry | null>(null);
 
   const [gridEl, setGridEl] = useState<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -156,7 +184,16 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
 
   const bounds = useMemo(() => (data ? sliderBounds(data.candidates, data.cap) : EMPTY_BOUNDS), [data]);
   const sliderValue = data && override?.owner === data ? override.value : bounds.initial;
-  const scoped = sel.owner === data ? sel : emptySelection(data);
+  // A new result starts clean, except right after a run, when the failed and unattempted ids stay selected.
+  const seeded = useMemo<Selection>(() => {
+    if (data === null || carry === null || carry.owner !== data) return emptySelection(data);
+    const present = new Set(data.candidates.map((candidate) => candidate.id));
+    return { ...emptySelection(data), selected: new Set([...carry.ids].filter((id) => present.has(id))) };
+  }, [data, carry]);
+  const scoped = sel.owner === data ? sel : seeded;
+  if (carry !== null && carry.anchorId !== anchorId) setCarry(null);
+  else if (carry !== null && carry.owner === null && data !== null && data !== carry.base && data.anchor_id === carry.anchorId) setCarry({ ...carry, owner: data });
+  if (banner !== null && banner.anchorId !== anchorId) setBanner(null);
   const hover = hoverState !== null && hoverState.owner === data ? hoverState.candidate : null;
 
   const chipFilters = useMemo<Filters>(
@@ -192,9 +229,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
 
   const update = useCallback(
     (change: (base: Selection) => Selection) => {
-      setSel((previous) => change(previous.owner === data ? previous : emptySelection(data)));
+      setSel((previous) => change(previous.owner === data ? previous : seeded));
     },
-    [data],
+    [data, seeded],
   );
 
   const bandAllSelected = useCallback(
@@ -332,8 +369,58 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
   const onCardLeave = cancelDwell;
   useEffect(() => cancelDwell, [cancelDwell]);
 
+  const mergeInfo = status ? mergeMode(status) : null;
+  const canMerge = counts.visible.length > 0 && mergeInfo !== null;
+  const openConfirm = useCallback(() => {
+    if (canMerge) setDialog({ kind: "confirm" });
+  }, [canMerge]);
+
+  // A run that is still going when the page loads gets its progress view back, whatever anchor is open.
+  useEffect(() => {
+    const controller = new AbortController();
+    // A 404 means no run is going, and any other failure leaves the workbench as it is.
+    getJson<MergeRun>("/api/merge/current", controller.signal).then(
+      (run) => setDialog((previous) => previous ?? { kind: "run", run, readOnly: false }),
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, []);
+
+  const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
+  const confirmInfo = useMemo(() => {
+    if (dialog?.kind !== "confirm" || mergeInfo === null) return null;
+    const shown = new Set(visible.map((candidate) => candidate.id));
+    return {
+      anchorId: resultAnchor ?? anchorId,
+      anchorName,
+      anchorFaces: anchor?.face_count ?? null,
+      anchorFace: anchor?.thumbnail_face_id ?? null,
+      chosen: counts.visible,
+      hiddenSelected: (data?.candidates ?? []).filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id)),
+      mode: mergeInfo,
+    };
+  }, [dialog, mergeInfo, visible, resultAnchor, anchorId, anchorName, anchor, counts.visible, data, scoped.selected]);
+
+  // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
+  const afterRun = (run: MergeRun) => {
+    const kept = pruneMerged(scoped.selected, run);
+    update((base) => ({ ...base, selected: pruneMerged(base.selected, run), rangeBase: null }));
+    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null });
+    setBanner({ anchorId, run, note: null });
+    if (run.mode === "live") onMerged();
+    postRefresh().then((problem) => {
+      if (problem !== null) setBanner((previous) => (previous === null ? previous : { ...previous, note: `Candidates were not refreshed: ${problem}` }));
+      retry();
+    });
+  };
+  const closeDialog = (finished: MergeRun | null) => {
+    setDialog(null);
+    if (finished !== null) afterRun(finished);
+  };
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (dialog !== null) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target instanceof HTMLElement ? event.target : document.body;
       if (help) {
@@ -361,8 +448,15 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
         setHelp(true);
         return;
       }
+      if (event.key === "m" || event.key === "M") {
+        event.preventDefault();
+        openConfirm();
+        return;
+      }
       if (event.key === "Escape") {
-        update((base) => ({ ...base, selected: new Set(), rangeBase: null }));
+        // Esc clears the selection first, and with nothing selected it goes back to the people browser.
+        if (scoped.selected.size > 0) update((base) => ({ ...base, selected: new Set(), rangeBase: null }));
+        else onChangePerson();
         return;
       }
       const onCard = target === document.body || target === gridEl || target.hasAttribute("data-index");
@@ -405,7 +499,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [help, lightbox, gridEl, visible, sorted, rows, focusIndex, focusHidden, scoped, update, focusCard, dismiss, stepLightbox, closeLightbox]);
+  }, [dialog, help, lightbox, gridEl, visible, sorted, rows, focusIndex, focusHidden, scoped, update, focusCard, dismiss, stepLightbox, closeLightbox, openConfirm, onChangePerson]);
 
   const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -515,18 +609,25 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
           </p>
           <button
             type="button"
-            disabled
-            aria-describedby="merge-note"
-            title="Merging arrives in a later phase"
-            className="h-9 rounded-md bg-accent px-4 text-sm font-semibold text-on-accent disabled:cursor-not-allowed disabled:opacity-45"
+            onClick={openConfirm}
+            disabled={!canMerge}
+            title={canMerge ? "Merge the selected candidates (M)" : "Select candidates to merge"}
+            className="h-9 rounded-md bg-accent px-4 text-sm font-semibold text-on-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45"
           >
             {merge}
           </button>
-          <span id="merge-note" className="sr-only">
-            Merging arrives in a later phase, so this button stays disabled.
-          </span>
         </div>
       </div>
+      {banner !== null && (
+        <>
+          <MergeBanner run={banner.run} anchorName={anchorName} onReport={() => setDialog({ kind: "run", run: banner.run, readOnly: true })} onDismiss={() => setBanner(null)} />
+          {banner.note !== null && (
+            <p role="alert" className="border-b border-line bg-bad-bg px-3 py-1.5 text-sm text-bad-fg">
+              {banner.note}
+            </p>
+          )}
+        </>
+      )}
 
       <div ref={bodyRef} className="flex min-h-0 flex-1">
         <div className="relative min-w-0 flex-1" data-anchor={data?.anchor_id ?? ""}>
@@ -676,7 +777,40 @@ function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps)
         />
       )}
       {help && <ShortcutHelp onClose={() => setHelp(false)} />}
+      {dialog !== null && (
+        <MergeDialog
+          confirm={dialog.kind === "confirm" ? confirmInfo : null}
+          initialRun={dialog.kind === "run" ? dialog.run : null}
+          readOnly={dialog.kind === "run" && dialog.readOnly}
+          lookup={lookup}
+          onClose={closeDialog}
+        />
+      )}
     </div>
+  );
+}
+
+// With no anchor open a run that is still going reopens its progress view over the people browser.
+function AttachedRun({ onMerged }: { onMerged: () => void }) {
+  const [run, setRun] = useState<MergeRun | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    getJson<MergeRun>("/api/merge/current", controller.signal).then(setRun, () => undefined);
+    return () => controller.abort();
+  }, []);
+  if (run === null) return null;
+  return (
+    <MergeDialog
+      confirm={null}
+      initialRun={run}
+      lookup={NO_LOOKUP}
+      onClose={(finished) => {
+        setRun(null);
+        if (finished === null) return;
+        onMerged();
+        void postRefresh();
+      }}
+    />
   );
 }
 
@@ -688,8 +822,15 @@ function Ready({ status }: ReadyProps) {
   const route = useRoute();
   const browser = usePeopleBrowser();
   const { anchor, mode, open, close } = route;
-  if (anchor === null) return <PeopleBrowser session={browser} onOpen={(person, preset) => open(person.id, preset)} />;
-  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} />;
+  if (anchor === null) {
+    return (
+      <>
+        <PeopleBrowser session={browser} onOpen={(person, preset) => open(person.id, preset)} />
+        <AttachedRun onMerged={browser.invalidate} />
+      </>
+    );
+  }
+  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} />;
 }
 
 export default function Workbench({ status }: { status: Status | null }) {

@@ -1,3 +1,4 @@
+import RecentMerges from "./RecentMerges";
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
 import type { StatusState } from "./useStatus";
@@ -105,6 +106,7 @@ export default function StatusPage({ data, error }: StatusState) {
           <KeyCard status={data} />
           <DatabaseCard status={data} />
           <ToolCard status={data} />
+          <RecentMerges />
         </div>
       )}
     </>

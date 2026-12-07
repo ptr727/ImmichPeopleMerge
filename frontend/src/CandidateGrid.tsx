@@ -1,7 +1,8 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useEffect, useLayoutEffect, useRef } from "react";
 import { faceUrl } from "./api";
-import { CheckIcon, DismissIcon, HiddenIcon, LooseIcon, WarnIcon } from "./icons";
+import CandidateMarks from "./CandidateMarks";
+import { CheckIcon, DismissIcon } from "./icons";
 import { bandLabel, isNamed, rowIndexOf, sortLabel, type Row, type SortKey } from "./logic";
 import type { Candidate } from "./types";
 
@@ -88,26 +89,8 @@ const Card = memo(function Card(props: CardProps) {
       <span className="absolute top-1 left-1 rounded bg-black/75 px-1.5 py-px text-[11px] leading-4 font-semibold text-white tabular-nums">
         {candidate.best_distance.toFixed(2)}
       </span>
-      <span className="absolute top-1 right-1 flex gap-1">
-        {candidate.kind === "face" && (
-          <span title="Loose face" className="rounded bg-black/75 p-0.5 text-white">
-            <LooseIcon />
-          </span>
-        )}
-        {candidate.is_hidden && (
-          <span title="Hidden in Immich" className="rounded bg-black/75 p-0.5 text-white">
-            <HiddenIcon />
-          </span>
-        )}
-        {candidate.co_occurrence > 0 && (
-          <span
-            title="Shares a photo with the anchor"
-            className="flex items-center gap-0.5 rounded bg-black/75 px-1 py-0.5 text-[11px] leading-none font-bold text-amber-300"
-          >
-            <WarnIcon />
-            {candidate.co_occurrence}
-          </span>
-        )}
+      <span className="absolute top-1 right-1">
+        <CandidateMarks candidate={candidate} />
       </span>
       {showBar && (
         <span className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1 bg-black/75 px-1.5 py-0.5 text-[11px] leading-4 text-white">

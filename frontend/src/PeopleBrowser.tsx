@@ -31,6 +31,8 @@ export interface BrowserSession {
   listing: PeopleListing;
   // The grid's scroll offset, kept here so leaving and coming back finds the same place.
   scroll: MutableRefObject<number>;
+  // Starts the listing over, for when a merge has changed which people exist.
+  invalidate: () => void;
 }
 
 // Everything the browser remembers lives in the caller, so it survives the browser being unmounted for the workbench.
@@ -50,13 +52,15 @@ export function usePeopleBrowser(): BrowserSession {
     () => ({ q: debounced, named: controls.named, hidden: controls.hidden, minFaces: controls.minFaces, sort: controls.sort }),
     [debounced, controls.named, controls.hidden, controls.minFaces, controls.sort],
   );
-  const listing = usePeople(query);
+  const [epoch, setEpoch] = useState(0);
+  const listing = usePeople(query, epoch);
+  const invalidate = useCallback(() => setEpoch((previous) => previous + 1), []);
   const change = useCallback((patch: Partial<Controls>) => {
     // A different listing starts at its top, except when only the focus or the card size moved.
     if (Object.keys(patch).some((name) => name !== "focusIndex" && name !== "density")) scroll.current = 0;
     setControls((previous) => ({ ...previous, ...patch }));
   }, []);
-  return { controls, change, query, listing, scroll };
+  return { controls, change, query, listing, scroll, invalidate };
 }
 
 export function describePerson(person: Person): string {
