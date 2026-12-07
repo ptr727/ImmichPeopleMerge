@@ -449,7 +449,7 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | Route | Answer |
 | --- | --- |
 | `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, or `error`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation |
-| `POST /api/refresh` | Re-reads assignments and returns the same document |
+| `POST /api/refresh` | Re-reads assignments and returns the same document. In the `error` state it restarts the background load instead and returns the document, which then reads `loading`. In `loading` and `unconfigured` it answers 503. |
 | `GET /api/people?q=&limit=` | `{total, people}` for people with at least one face, named first by name and then unnamed by face count. `q` matches a name substring or an id prefix, and `limit` is 1 to 500 with a default of 50. Each person has `id`, `name`, `is_hidden`, `face_count`, and `thumbnail_face_id`, which is the feature face when Immich has one, else the first face. |
 | `GET /api/people/{id}` | One person of the same shape |
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
@@ -687,14 +687,22 @@ The tool starts no job.
   A band header row and card rows are flattened into rows, and the column count comes from the measured width and one of three densities.
   Cards are fixed squares showing `/img/face/{id}?s=160`, or `s=320` at the largest density.
   Distance and every mark are text or a shape, never color alone.
-  Only the focused card is in the tab order, and the arrow keys move in two dimensions without crossing a band header.
+  Only the focused card is in the tab order, and the arrow keys move in two dimensions and cross band headers into the neighbouring band.
 - **Selection** survives the slider.
   A selected card that the slider or a chip hides stays selected and is counted apart as "out of view".
   The merge button counts only selected cards in view, so a merge never includes a card the reviewer cannot see.
   Escape clears the whole selection.
+- **Everything tied to the anchor follows the result on screen.**
+  The merge target, the inspector's anchor, and the anchor faces come from the anchor of the held result, and only the picker follows the URL.
+  While another anchor loads or fails, a notice names both anchors.
+  A URL with no anchor shows the no-anchor state, not the previous grid.
+- **A Shift range** is the selection before the range plus the cards from its start to the focus, so it shrinks when the focus moves back.
+- **A focused card that the slider hides** keeps the inspector on its last card and makes Space, X, A, and Enter do nothing.
+  The next arrow key moves focus to the nearest visible card.
+- **The hover dwell** starts only on a pointer that moved, so scrolling under a resting pointer does not swap the inspector.
 - **Dismissed cards** are dimmed, cannot be selected, and drop out of the selection.
   X on a dismissed card restores it.
-  Dismissals and selections belong to the anchor and are dropped when another anchor's result arrives.
+  Dismissals and selections belong to one result and are dropped when a new result arrives, including a return to an earlier anchor.
 - **The inspector** shows the hovered card after a 300 ms dwell, else the focused card.
   Leaving a card cancels a pending dwell and keeps what is shown, so moving to the inspector changes nothing.
   Focus changes clear the preview.
@@ -703,7 +711,8 @@ The tool starts no job.
 - **The lightbox** opens zoomed to the face, steps through the visible candidates in grid order, and clamps the zoom so the photo never leaves an empty margin.
 - **The primary merge button** shows the live count and is disabled with an accessible description until phase 5.
   The `M` key, confirmation, journal, progress, and report are phase 5.
-- **Store states:** `unconfigured` names the reason the server gives, `loading` shows an indeterminate bar with the face count from the status document and the elapsed time, and `error` shows the message with a retry that posts `/api/refresh`.
+- **Store states:** `unconfigured` names the reason the server gives, `loading` shows an indeterminate bar with the face count from the status document and the elapsed time, and `error` shows the message with a retry that posts `/api/refresh`, which restarts the load and re-reads every face.
+  A failed retry shows its own error inside the panel.
   The server reports no counts while loading, so there is no true progress to show.
 - **Themes:** the `dark` class on the root follows `settings.theme`, and every page paints with semantic color tokens.
 
