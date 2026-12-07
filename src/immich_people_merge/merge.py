@@ -1,0 +1,580 @@
+"""The merge flow: executors, the journal-first run, chunked merges, verification, and stop.
+
+A run is one anchor, some people to merge into it, and some loose faces to assign to it.
+It executes on one background thread, and only one run exists at a time.
+Every write is preceded by a journal row and followed by a re-read of Immich's assignments from the database.
+"""
+
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from immich_people_merge import state
+from immich_people_merge.immich_client import BulkIdResult, ImmichError, check_uuid, has_permission
+from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
+
+Mode = Literal["live", "dry_run"]
+FACE_GROUP = 50
+# Reasons a requested id was not sent.
+GONE = "gone"
+ASSIGNED_SINCE = "assigned_since"
+STOPPED = "stopped"
+ANCHOR_GONE = "anchor_gone"
+EARLIER_FAILURE = "earlier_failure"
+
+
+class MergeRefused(Exception):  # noqa: N818 - the name is the API's vocabulary for a refused request
+    """A merge request that cannot start; status is the HTTP status the API answers with."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+class MergeExecutor(Protocol):
+    """The two writes a merge makes."""
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        """Merge every id after the first into the first and answer each id."""
+        ...
+
+    def reassign_face(self, person_id: str, face_id: str) -> None:
+        """Put one face on a person."""
+        ...
+
+    def close(self) -> None:
+        """Release resources."""
+        ...
+
+
+class MergeClient(Protocol):
+    """The Immich client surface `ApiExecutor` needs."""
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        """Merge every id after the first into the first."""
+        ...
+
+    def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
+        """Put one face on a person."""
+        ...
+
+    def close(self) -> None:
+        """Release resources."""
+        ...
+
+
+class ApiExecutor:
+    """Sends the writes to Immich."""
+
+    def __init__(self, client: MergeClient) -> None:
+        self._client = client
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        return self._client.merge_people(ids)
+
+    def reassign_face(self, person_id: str, face_id: str) -> None:
+        self._client.reassign_face(person_id, face_id)
+
+    def close(self) -> None:
+        self._client.close()
+
+
+class DryRunExecutor:
+    """Answers success for every id and face and calls nothing."""
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        return [BulkIdResult(item, True) for item in ids]
+
+    def reassign_face(self, person_id: str, face_id: str) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+class _Halt(Exception):  # noqa: N818 - control flow inside a run, never leaves this module
+    """Ends a run early with an outcome and the reason the remaining ids were not attempted."""
+
+    def __init__(self, outcome: str, reason: str, error: str | None = None) -> None:
+        super().__init__(error or reason)
+        self.outcome = outcome
+        self.reason = reason
+        self.error = error
+
+
+def _chunk_count(people: int, chunk_size: int) -> int:
+    return -(-people // chunk_size)
+
+
+def _initial_results(people: int, faces: int, chunk_size: int, not_attempted: list[dict[str, str]]) -> dict[str, Any]:
+    """The results of a run that has sent nothing yet."""
+    return {
+        "totals": {"people": people, "faces": faces},
+        "done": {"people_merged": 0, "faces_assigned": 0},
+        "chunk": {"index": 0, "count": _chunk_count(people, chunk_size)},
+        "merged": [],
+        "failed": [],
+        "not_attempted": not_attempted,
+        "error": None,
+        "in_flight": [],
+    }
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class MergeRun:
+    """One merge request executing on a background thread."""
+
+    def __init__(
+        self,
+        *,
+        journal_id: int,
+        started_at: str,
+        mode: Mode,
+        anchor_id: str,
+        people: Sequence[MergePerson],
+        faces: Sequence[MergeFace],
+        not_attempted: list[dict[str, str]],
+        chunk_size: int,
+        executor: MergeExecutor,
+        workbench: Workbench,
+        config_dir: Path,
+    ) -> None:
+        self.journal_id = journal_id
+        self._started_at = started_at
+        self._finished_at: str | None = None
+        self._mode: Mode = mode
+        self._anchor_id = anchor_id
+        self._people = list(people)
+        self._faces = list(faces)
+        self._chunk_size = chunk_size
+        self._executor = executor
+        self._workbench = workbench
+        self._config_dir = config_dir
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._finished = threading.Event()
+        self._outcome: str | None = None
+        self._done = {"people_merged": 0, "faces_assigned": 0}
+        self._chunk = {"index": 0, "count": _chunk_count(len(self._people), chunk_size)}
+        self._merged: list[dict[str, str]] = []
+        self._failed: list[dict[str, str]] = []
+        self._not_attempted: list[dict[str, str]] = list(not_attempted)
+        self._error: str | None = None
+        # The ids of the write being sent, saved so a crash leaves a record of what may have reached Immich.
+        self._in_flight: list[dict[str, str]] = []
+        self._settled: set[str] = {item["id"] for item in not_attempted}
+
+    @property
+    def running(self) -> bool:
+        return not self._finished.is_set()
+
+    def start(self) -> None:
+        """Begin executing on a background thread."""
+        self._thread = threading.Thread(target=self._run, name=f"merge-{self.journal_id}", daemon=True)
+        self._thread.start()
+
+    def request_stop(self) -> None:
+        """Ask the run to end after the chunk or face group in progress."""
+        self._stop.set()
+
+    def results(self) -> dict[str, Any]:
+        """The part of the state document that the journal also stores."""
+        with self._lock:
+            return {
+                "totals": {"people": len(self._people), "faces": len(self._faces)},
+                "done": dict(self._done),
+                "chunk": dict(self._chunk),
+                "merged": list(self._merged),
+                "failed": list(self._failed),
+                "not_attempted": list(self._not_attempted),
+                "error": self._error,
+            }
+
+    def snapshot(self) -> dict[str, Any]:
+        """The state document."""
+        with self._lock:
+            outcome, finished = self._outcome, self._finished_at
+        return {
+            "run_id": str(self.journal_id),
+            "journal_id": self.journal_id,
+            "state": "done" if self._finished.is_set() else "running",
+            "mode": self._mode,
+            "outcome": outcome,
+            "anchor_id": self._anchor_id,
+            **self.results(),
+            "started_at": self._started_at,
+            "finished_at": finished,
+        }
+
+    def _save(self) -> None:
+        with self._lock:
+            flight = list(self._in_flight)
+        state.save_merge_results(self._config_dir, self.journal_id, {**self.results(), "in_flight": flight})
+
+    def _record(self, bucket: list[dict[str, str]], item_id: str, kind: str, key: str, value: str | None) -> None:
+        entry = {"id": item_id, "kind": kind}
+        if key:
+            entry[key] = value or ""
+        with self._lock:
+            bucket.append(entry)
+            self._settled.add(item_id)
+
+    def _merged_ok(self, item_id: str, kind: str) -> None:
+        self._record(self._merged, item_id, kind, "", None)
+        with self._lock:
+            self._done["people_merged" if kind == "person" else "faces_assigned"] += 1
+
+    def _failed_with(self, item_id: str, kind: str, error: str) -> None:
+        self._record(self._failed, item_id, kind, "error", error)
+
+    def _run(self) -> None:
+        outcome = "failed"
+        try:
+            self._execute()
+            with self._lock:
+                partial = bool(self._failed or self._not_attempted)
+            outcome = "partial" if partial else ("simulated" if self._mode == "dry_run" else "completed")
+        except _Halt as halt:
+            outcome = halt.outcome
+            with self._lock:
+                self._error = halt.error
+            self._skip_rest(halt.reason)
+        except Exception as error:  # any other failure ends the run with the cause recorded
+            with self._lock:
+                self._error = f"{type(error).__name__}: {error}"[:500]
+                flight, self._in_flight = self._in_flight, []
+            for item in flight:
+                self._failed_with(item["id"], item["kind"], f"unverified: {error}")
+            self._skip_rest(EARLIER_FAILURE)
+        with self._lock:
+            self._in_flight = []
+        try:
+            finished = state.finish_merge(self._config_dir, self.journal_id, outcome, self.results())
+        except Exception as error:  # the journal is the record, so a failure to write it is reported in the document
+            finished = _now()
+            with self._lock:
+                self._error = f"The journal could not be written: {error}"[:500]
+        with self._lock:
+            self._outcome, self._finished_at = outcome, finished
+        self._executor.close()
+        self._finished.set()
+
+    def _skip_rest(self, reason: str) -> None:
+        for person in self._people:
+            if person.id not in self._settled:
+                self._record(self._not_attempted, person.id, "person", "reason", reason)
+        for face in self._faces:
+            if face.id not in self._settled:
+                self._record(self._not_attempted, face.id, "face", "reason", reason)
+
+    def _check_stop(self) -> None:
+        if self._stop.is_set():
+            raise _Halt("stopped", STOPPED)
+
+    def _require_anchor(self) -> None:
+        """Immich makes the first id that passes its access check the target, so a missing anchor is never sent."""
+        if self._anchor_id not in self._workbench.merge_view([self._anchor_id], []).people:
+            raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
+
+    def _execute(self) -> None:
+        size = self._chunk_size
+        chunks = [self._people[start : start + size] for start in range(0, len(self._people), size)]
+        for index, chunk in enumerate(chunks, start=1):
+            self._check_stop()
+            self._require_anchor()
+            with self._lock:
+                self._chunk["index"] = index
+            self._merge_chunk(chunk)
+        groups = [self._faces[start : start + FACE_GROUP] for start in range(0, len(self._faces), FACE_GROUP)]
+        for group in groups:
+            self._check_stop()
+            self._require_anchor()
+            self._assign_group(group)
+
+    def _merge_chunk(self, chunk: list[MergePerson]) -> None:
+        ids = [person.id for person in chunk]
+        with self._lock:
+            self._in_flight = [{"id": item, "kind": "person"} for item in ids]
+        self._save()
+        answers: list[BulkIdResult] | None = None
+        send_error: str | None = None
+        try:
+            answers = self._executor.merge_people([self._anchor_id, *ids])
+        except ImmichError as error:
+            send_error = str(error)
+        by_id = {answer.id: answer for answer in answers or []}
+        if answers is not None:
+            anchor_answer = by_id.get(self._anchor_id)
+            problem = (
+                "the anchor's own result is missing"
+                if anchor_answer is None
+                else None
+                if anchor_answer.success
+                else f"the anchor's own result failed: {anchor_answer.error or 'unknown'}"
+            )
+            if problem is not None:
+                for item in ids:
+                    self._failed_with(item, "person", f"unverified: {problem}")
+                raise _Halt("failed", EARLIER_FAILURE, f"Stopped, {problem}")
+        hard = send_error is not None
+        view = (
+            None
+            if self._mode == "dry_run"
+            else self._workbench.merge_view(
+                [self._anchor_id, *ids], [face for person in chunk for face in person.face_ids]
+            )
+        )
+        if view is not None and self._anchor_id not in view.people:
+            for item in ids:
+                self._failed_with(item, "person", "unverified: the anchor no longer exists")
+            raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
+        for person in chunk:
+            answer = by_id.get(person.id)
+            if answers is not None and answer is None:
+                self._failed_with(person.id, "person", "missing from Immich's answer")
+                continue
+            if answer is not None and not answer.success:
+                self._failed_with(person.id, "person", answer.error or "unknown")
+                continue
+            problem = None if view is None else _unmerged(person, view.people, view.faces, self._anchor_id)
+            if problem is None:
+                self._merged_ok(person.id, "person")
+            else:
+                hard = True
+                self._failed_with(person.id, "person", send_error or f"verification failed: {problem}")
+        with self._lock:
+            self._in_flight = []
+        self._save()
+        with self._lock:
+            failures = any(item["kind"] == "person" for item in self._failed)
+        if failures:
+            raise _Halt("failed" if hard else "partial", EARLIER_FAILURE, send_error)
+
+    def _assign_group(self, group: list[MergeFace]) -> None:
+        with self._lock:
+            self._in_flight = [{"id": face.id, "kind": "face"} for face in group]
+        self._save()
+        sent: list[MergeFace] = []
+        send_error: str | None = None
+        for face in group:
+            try:
+                self._executor.reassign_face(self._anchor_id, face.id)
+            except ImmichError as error:
+                send_error = str(error)
+                self._failed_with(face.id, "face", send_error)
+                break
+            sent.append(face)
+        if self._mode == "dry_run":
+            for face in sent:
+                self._merged_ok(face.id, "face")
+        else:
+            view = self._workbench.merge_view([self._anchor_id], [face.id for face in sent])
+            if self._anchor_id not in view.people:
+                raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
+            for face in sent:
+                now = view.faces.get(face.id)
+                if now is not None and now.person_id != self._anchor_id:
+                    send_error = send_error or "a face is not on the anchor after the call"
+                    self._failed_with(face.id, "face", "verification failed: the face is not on the anchor")
+                else:
+                    self._merged_ok(face.id, "face")
+        with self._lock:
+            self._in_flight = []
+        self._save()
+        if send_error is not None:
+            raise _Halt("failed", EARLIER_FAILURE, send_error)
+
+
+def _unmerged(
+    person: MergePerson, people: dict[str, MergePerson], faces: dict[str, MergeFace], anchor_id: str
+) -> str | None:
+    """Why a person that Immich reported merged is not, or None when it is gone and its faces are on the anchor."""
+    if person.id in people:
+        return "the person still exists"
+    off = [face for face in person.face_ids if face in faces and faces[face].person_id != anchor_id]
+    if off:
+        return f"{len(off)} of its {len(person.face_ids)} faces are not on the anchor"
+    return None
+
+
+@dataclass(frozen=True)
+class MergeEnvironment:
+    """What the manager needs from the app: live settings, the key's permissions, and an executor factory."""
+
+    config_dir: Path
+    settings: Callable[[], tuple[bool, int]]
+    permissions: Callable[[], list[str] | None]
+    live_executor: Callable[[], MergeExecutor]
+
+
+class MergeManager:
+    """Starts runs, keeps the ones started since the process began, and answers for older ones from the journal."""
+
+    def __init__(self, workbench: Workbench, environment: MergeEnvironment) -> None:
+        self._workbench = workbench
+        self._env = environment
+        self._lock = threading.Lock()
+        self._runs: dict[int, MergeRun] = {}
+        self._current: MergeRun | None = None
+        state.interrupt_open_merges(environment.config_dir)
+
+    def start(self, anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]) -> dict[str, Any]:
+        """Validate, classify, journal, and start a run; answer its state document or raise MergeRefused."""
+        anchor, people, faces = _validate(anchor_id, person_ids, face_ids)
+        with self._lock:
+            if self._current is not None and self._current.running:
+                raise MergeRefused(409, "A merge is already running")
+            dry_run, chunk_size = self._env.settings()
+            mode: Mode = "dry_run" if dry_run else "live"
+            if mode == "live":
+                permissions = self._env.permissions()
+                if not has_permission(permissions, "person.merge"):
+                    mode = "dry_run"
+                elif faces and not has_permission(permissions, "face.update"):
+                    raise MergeRefused(403, "The API key lacks face.update, which assigning faces needs")
+            view = self._workbench.merge_view([anchor, *people], faces)
+            if anchor not in view.people:
+                raise MergeRefused(404, f"{anchor} is not in the face store")
+            eligible_people = [view.people[item] for item in people if item in view.people]
+            eligible_faces = [
+                view.faces[item] for item in faces if item in view.faces and view.faces[item].person_id is None
+            ]
+            skipped: list[dict[str, str]] = [
+                {"id": item, "kind": "person", "reason": GONE} for item in people if item not in view.people
+            ]
+            for item in faces:
+                known = view.faces.get(item)
+                if known is None:
+                    skipped.append({"id": item, "kind": "face", "reason": GONE})
+                elif known.person_id is not None:
+                    skipped.append({"id": item, "kind": "face", "reason": ASSIGNED_SINCE})
+            anchor_person = view.people[anchor]
+            started = _now()
+            payload: dict[str, Any] = {
+                "time": started,
+                "anchor_id": anchor,
+                "anchor_name": anchor_person.name,
+                "assignment_generation": view.assignment_generation,
+                "mode": mode,
+                "people": [
+                    {
+                        "id": person.id,
+                        "name": person.name,
+                        "is_hidden": person.is_hidden,
+                        "feature_face_id": person.feature_face_id,
+                        "face_ids": list(person.face_ids),
+                    }
+                    for person in eligible_people
+                ],
+                "faces": [{"id": face.id, "asset_id": face.asset_id} for face in eligible_faces],
+                "not_attempted": skipped,
+            }
+            executor: MergeExecutor = self._env.live_executor() if mode == "live" else DryRunExecutor()
+            try:
+                journal_id, created = state.start_merge(
+                    self._env.config_dir,
+                    anchor,
+                    payload,
+                    mode,
+                    _initial_results(len(eligible_people), len(eligible_faces), chunk_size, skipped),
+                )
+            except BaseException:
+                executor.close()
+                raise
+            run = MergeRun(
+                journal_id=journal_id,
+                started_at=created,
+                mode=mode,
+                anchor_id=anchor,
+                people=eligible_people,
+                faces=eligible_faces,
+                not_attempted=skipped,
+                chunk_size=chunk_size,
+                executor=executor,
+                workbench=self._workbench,
+                config_dir=self._env.config_dir,
+            )
+            self._runs[journal_id] = run
+            self._current = run
+            run.start()
+            return run.snapshot()
+
+    def current(self) -> dict[str, Any] | None:
+        """The running run's state document, or None."""
+        with self._lock:
+            run = self._current
+        return run.snapshot() if run is not None and run.running else None
+
+    def get(self, run_id: str) -> dict[str, Any] | None:
+        """A run's state document from memory or the journal, or None for an unknown id."""
+        if not run_id.isdecimal():
+            return None
+        journal_id = int(run_id)
+        with self._lock:
+            run = self._runs.get(journal_id)
+        if run is not None:
+            return run.snapshot()
+        row = state.get_merge(self._env.config_dir, journal_id)
+        return None if row is None else _journal_document(row)
+
+    def stop(self, run_id: str) -> dict[str, Any] | None:
+        """Ask a running run to stop after its current chunk; answer its document, or None for an unknown id."""
+        document = self.get(run_id)
+        if document is None:
+            return None
+        with self._lock:
+            run = self._runs.get(int(run_id))
+        if run is not None:
+            run.request_stop()
+            return run.snapshot()
+        return document
+
+    def history(self, limit: int) -> list[dict[str, Any]]:
+        """Journal rows newest first, each as a state document."""
+        return [_journal_document(row) for row in state.list_merges(self._env.config_dir, limit)]
+
+
+def _journal_document(row: dict[str, Any]) -> dict[str, Any]:
+    results: dict[str, Any] = row["results"]
+    return {
+        "run_id": str(row["journal_id"]),
+        "journal_id": row["journal_id"],
+        "state": "done" if row["outcome"] else "running",
+        "mode": row["mode"],
+        "outcome": row["outcome"],
+        "anchor_id": row["anchor_id"],
+        "totals": results.get("totals", {"people": 0, "faces": 0}),
+        "done": results.get("done", {"people_merged": 0, "faces_assigned": 0}),
+        "chunk": results.get("chunk", {"index": 0, "count": 0}),
+        "merged": results.get("merged", []),
+        "failed": results.get("failed", []),
+        "not_attempted": results.get("not_attempted", []),
+        "error": results.get("error"),
+        "started_at": row["created_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def _validate(anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]) -> tuple[str, list[str], list[str]]:
+    """Check every id is a UUID and the request is non-empty and free of duplicates; return the canonical ids."""
+    try:
+        anchor = check_uuid(anchor_id, "anchor_id")
+        people = [check_uuid(item, "person id") for item in person_ids]
+        faces = [check_uuid(item, "face id") for item in face_ids]
+    except ValueError as error:
+        raise MergeRefused(422, str(error)) from error
+    if not people and not faces:
+        raise MergeRefused(422, "Nothing to merge: give at least one person or face id")
+    if len(set(people)) != len(people) or len(set(faces)) != len(faces):
+        raise MergeRefused(422, "An id appears more than once")
+    if anchor in people:
+        raise MergeRefused(422, "The anchor cannot be one of the people to merge")
+    return anchor, people, faces

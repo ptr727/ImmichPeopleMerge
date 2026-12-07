@@ -1,4 +1,4 @@
-"""FastAPI application: health, status, the workbench routes, images, and the built frontend."""
+"""FastAPI application: health, status, the workbench and merge routes, images, and the built frontend."""
 
 import threading
 from collections.abc import Callable, Iterator, MutableMapping
@@ -10,15 +10,23 @@ from typing import Any, Literal, Protocol
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from immich_people_merge import face_settings, get_version
 from immich_people_merge.config import MAX_DISTANCE_CAP, Environment, SettingsFileError, SettingsStore
 from immich_people_merge.face_settings import Gates, SettingsClient, WriteRefused
-from immich_people_merge.immich_client import ImageBytes, ImmichClient, ImmichError, KeyInfo, has_permission
+from immich_people_merge.immich_client import (
+    BulkIdResult,
+    ImageBytes,
+    ImmichClient,
+    ImmichError,
+    KeyInfo,
+    has_permission,
+)
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
 from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face
+from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.workbench import NotReady, PersonRow, StoreStatus, UnknownIdError, Workbench
 
@@ -39,6 +47,14 @@ class ImmichApi(SettingsClient, Protocol):
 
     def api_key_info(self) -> KeyInfo:
         """Return the key's permissions."""
+        ...
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        """Merge every id after the first into the first."""
+        ...
+
+    def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
+        """Put one face on a person."""
         ...
 
     def asset_image(self, asset_id: str, size: str) -> ImageBytes:
@@ -233,6 +249,22 @@ def update_tool_settings(deps: Dependencies, changes: dict[str, Any]) -> dict[st
     return after.model_dump()
 
 
+class MergeBody(BaseModel):
+    """A merge request. A model, never a raw body, so a non-JSON content type is refused (version 1 has no login)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    anchor_id: str
+    person_ids: list[str] = []
+    face_ids: list[str] = []
+
+
+class StopBody(BaseModel):
+    """The empty JSON object a stop request carries, for the same content type guard as the merge request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class _AssetProxy:
     """One proxied asset: the client and its open stream, closed exactly once whether or not the body is read."""
 
@@ -342,6 +374,25 @@ def create_app(deps: Dependencies) -> FastAPI:
             raise HTTPException(status_code=502, detail="IMMICH_URL or the API key is not set")
         return deps.client_factory(deps.env.immich_url, deps.env.api_key)
 
+    def key_permissions() -> list[str] | None:
+        """The main key's permissions as Immich reports them now."""
+        client = immich_client()
+        try:
+            return client.api_key_info().permissions
+        except ImmichError as error:
+            raise MergeRefused(502, f"Reading the API key's permissions: {error}") from error
+        finally:
+            client.close()
+
+    def tool_settings() -> tuple[bool, int]:
+        current = deps.settings.get()
+        return current.dry_run, current.merge_chunk_size
+
+    merges = MergeManager(
+        workbench,
+        MergeEnvironment(deps.env.config_dir, tool_settings, key_permissions, lambda: ApiExecutor(immich_client())),
+    )
+
     @app.exception_handler(NotReady)
     def not_ready(_request: Request, error: NotReady) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         return JSONResponse(status_code=503, content={"detail": {"state": error.state, "error": error.error}})
@@ -387,6 +438,38 @@ def create_app(deps: Dependencies) -> FastAPI:
     @app.post("/api/refresh")
     def refresh() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         return _status_json(workbench.refresh())
+
+    @app.post("/api/merge", status_code=202)
+    def start_merge(body: MergeBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return merges.start(body.anchor_id, body.person_ids, body.face_ids)
+        except MergeRefused as error:
+            raise HTTPException(status_code=error.status, detail=error.detail) from error
+
+    @app.get("/api/merge/current")
+    def current_merge() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        document = merges.current()
+        if document is None:
+            raise HTTPException(status_code=404, detail="No merge is running")
+        return document
+
+    @app.get("/api/merge/{run_id}")
+    def get_merge_run(run_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        document = merges.get(run_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+        return document
+
+    @app.post("/api/merge/{run_id}/stop")
+    def stop_merge_run(run_id: str, _body: StopBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        document = merges.stop(run_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+        return document
+
+    @app.get("/api/merges")
+    def list_merges(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
+        return merges.history(limit)
 
     @app.get("/api/people")
     def list_people(  # pyright: ignore[reportUnusedFunction]
