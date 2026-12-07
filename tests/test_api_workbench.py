@@ -1,5 +1,6 @@
 import asyncio
 import io
+import threading
 from collections.abc import Generator
 from dataclasses import replace
 from datetime import datetime
@@ -14,7 +15,7 @@ from stub_immich import StubImmich
 from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.candidates import CandidateEngine
-from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceStore, FixtureSource
+from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import identity_look
@@ -647,3 +648,67 @@ def test_people_filters_combine_with_the_query_and_the_total(tmp_path: Path, cor
     assert len(body["people"]) <= 2
     assert body["total"] == len(everyone(client, q="person", named="named", min_faces=2))
     assert body["total"] >= len(body["people"])
+
+
+class GatedSource:
+    """Holds the face load until released."""
+
+    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
+        self.inner, self.release = inner, release
+
+    def load_faces(self) -> FaceSnapshot:
+        self.release.wait(5)
+        return self.inner.load_faces()
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        return self.inner.load_assignments()
+
+
+def test_store_cancel_reports_cancelled_and_refresh_restarts(tmp_path: Path, corpus: Corpus) -> None:
+    release = threading.Event()
+    bench = Workbench(GatedSource(FixtureSource(corpus.faces, corpus.assignments), release))
+    client, _ = make_app(tmp_path, library_stub(corpus), bench)
+    bench.start()
+    assert client.get("/api/store").json()["state"] == "loading"
+    assert client.post("/api/store/cancel", json={}).json()["state"] == "loading"
+    release.set()
+    assert bench.wait(10)
+    body = client.get("/api/store").json()
+    assert (body["state"], body["error"]) == ("cancelled", None)
+    assert client.get("/api/people").json() == {"detail": {"state": "cancelled", "error": None}}
+    assert client.post("/api/refresh").json()["state"] == "loading"
+    assert bench.wait(10)
+    assert client.get("/api/store").json()["state"] == "ready"
+    assert client.get("/api/people").status_code == 200
+
+
+def test_store_cancel_when_not_loading_answers_409(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    response = client.post("/api/store/cancel", json={})
+    assert response.status_code == 409
+    assert "ready" in response.json()["detail"]
+    unconfigured, _ = make_app(tmp_path, library_stub(corpus), Workbench(None, "no source"))
+    assert unconfigured.post("/api/store/cancel", json={}).status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status"),
+    [
+        ({"content": "{}", "headers": {"content-type": "text/plain"}}, 422),
+        ({"content": "{}", "headers": {"content-type": "application/x-www-form-urlencoded"}}, 422),
+        ({"content": ""}, 422),
+        ({"json": {"force": True}}, 422),
+    ],
+)
+def test_store_cancel_refuses_a_body_a_cross_site_form_could_send(
+    tmp_path: Path, corpus: Corpus, kwargs: dict[str, Any], status: int
+) -> None:
+    release = threading.Event()
+    bench = Workbench(GatedSource(FixtureSource(corpus.faces, corpus.assignments), release))
+    client, _ = make_app(tmp_path, library_stub(corpus), bench)
+    bench.start()
+    assert client.post("/api/store/cancel", **kwargs).status_code == status
+    release.set()
+    assert bench.wait(10)
+    # The refused request never set the flag.
+    assert client.get("/api/store").json()["state"] == "ready"

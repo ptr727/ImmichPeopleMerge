@@ -30,6 +30,7 @@ from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManage
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.workbench import (
     NamedFilter,
+    NotLoading,
     NotReady,
     PeopleSort,
     PersonRow,
@@ -162,6 +163,12 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
             "error": database.error,
         },
     }
+
+
+class EmptyBody(BaseModel):
+    """A JSON body that must be an empty object, so a cross-site form post, which cannot send JSON, is refused."""
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class SettingChange(BaseModel):
@@ -442,6 +449,13 @@ def create_app(deps: Dependencies) -> FastAPI:
     @app.get("/api/store")
     def store_status() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         return _status_json(workbench.status())
+
+    @app.post("/api/store/cancel")
+    def cancel_store_load(_body: EmptyBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return _status_json(workbench.cancel())
+        except NotLoading as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
 
     @app.post("/api/refresh")
     def refresh() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]

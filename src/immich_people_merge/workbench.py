@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 from immich_people_merge.candidates import CandidateEngine, SearchResult
 from immich_people_merge.face_store import LOOSE, AssetRecord, FaceSource, FaceStore, PersonRecord
 
-State = Literal["unconfigured", "loading", "ready", "error"]
+State = Literal["unconfigured", "loading", "ready", "error", "cancelled"]
 NamedFilter = Literal["named", "unnamed", "all"]
 PeopleSort = Literal["name", "faces"]
 MICROSECOND = np.timedelta64(1, "us")
@@ -29,6 +29,18 @@ class NotReady(Exception):  # noqa: N818 - the name is the API's vocabulary for 
         super().__init__(f"The face store is {state}" + (f": {error}" if error else ""))
         self.state: State = state
         self.error = error
+
+
+class NotLoading(Exception):  # noqa: N818 - the name is the API's vocabulary for a cancel that has nothing to cancel
+    """A cancel came while no load was running."""
+
+    def __init__(self, state: State) -> None:
+        super().__init__(f"The face store is {state}, so there is no load to cancel")
+        self.state: State = state
+
+
+class _Cancelled(Exception):  # noqa: N818 - internal signal that unwinds the load thread
+    """The load saw its cancel flag between two steps."""
 
 
 class UnknownIdError(KeyError):
@@ -172,6 +184,7 @@ class Workbench:
         self._lock = threading.Lock()
         self._settled = threading.Event()
         self._thread: threading.Thread | None = None
+        self._cancel = threading.Event()
         self._store: FaceStore | None = None
         self._engine: CandidateEngine | None = None
         self._state: State = "unconfigured"
@@ -201,7 +214,8 @@ class Workbench:
             return
         self._set_state("loading", None)
         self._settled.clear()
-        self._thread = threading.Thread(target=self._load, name="face-store-load", daemon=True)
+        self._cancel = threading.Event()
+        self._thread = threading.Thread(target=self._load, args=(self._cancel,), name="face-store-load", daemon=True)
         self._thread.start()
 
     def load(self) -> StoreStatus:
@@ -210,7 +224,18 @@ class Workbench:
             return self._status
         self._set_state("loading", None)
         self._settled.clear()
-        self._load()
+        self._cancel = threading.Event()
+        self._load(self._cancel)
+        return self._status
+
+    def cancel(self) -> StoreStatus:
+        """Ask the running load to stop at its next step boundary. The state turns `cancelled` once it has.
+
+        The status returned is the current one, which still reads `loading` until the load thread notices.
+        """
+        if self._state != "loading":
+            raise NotLoading(self._state)
+        self._cancel.set()
         return self._status
 
     def wait(self, timeout: float | None = None) -> bool:
@@ -222,12 +247,24 @@ class Workbench:
         self._error = error
         self._status = StoreStatus(state, error)
 
-    def _load(self) -> None:
+    def _load(self, cancel: threading.Event) -> None:
+        """Load in steps, checking `cancel` between them. A cancelled load publishes nothing."""
         assert self._source is not None
+
+        def checkpoint() -> None:
+            if cancel.is_set():
+                raise _Cancelled
+
         try:
-            store = FaceStore.from_source(self._source)
+            faces = self._source.load_faces()
+            checkpoint()
+            assignments = self._source.load_assignments()
+            checkpoint()
+            store = FaceStore(faces, assignments)
+            checkpoint()
             engine = CandidateEngine(store)
             with self._lock:
+                checkpoint()
                 self._store, self._engine = store, engine
                 self._asset_index = {asset.id: row for row, asset in enumerate(store.assets)}
                 self._asset_us = np.array(
@@ -248,6 +285,8 @@ class Workbench:
                     store.assets,
                     self._asset_index,
                 )
+        except _Cancelled:
+            self._set_state("cancelled", None)
         except Exception as error:  # any load failure is shown to the user as the error state
             self._set_state("error", f"{type(error).__name__}: {error}"[:500])
         finally:
@@ -282,9 +321,9 @@ class Workbench:
     def refresh(self) -> StoreStatus:
         """Re-read the person assignments, which change whenever Immich merges people.
 
-        After a failed load there is nothing to re-read, so this restarts the background load instead.
+        After a failed or cancelled load there is nothing to re-read, so this restarts the background load instead.
         """
-        if self._state == "error":
+        if self._state in ("error", "cancelled"):
             self.start()
             return self._status
         with self._lock:

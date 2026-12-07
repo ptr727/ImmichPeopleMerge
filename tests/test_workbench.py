@@ -16,7 +16,7 @@ from immich_people_merge.face_store import (
 )
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.synthetic import Corpus
-from immich_people_merge.workbench import NotReady, Searched, UnknownIdError, Workbench
+from immich_people_merge.workbench import NotLoading, NotReady, Searched, UnknownIdError, Workbench
 
 
 def loaded(corpus: Corpus) -> Workbench:
@@ -439,3 +439,62 @@ def test_a_moved_feature_face_is_no_thumbnail(corpus: Corpus) -> None:
     bench.load()
     assert bench.person(second.id).thumbnail_face_id == second_faces[0]
     assert bench.person(second.id).thumbnail_face_id != first_faces[0]
+
+
+class StepSource:
+    """Holds the face load until released, and records which loads ran."""
+
+    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
+        self.inner, self.release, self.calls = inner, release, []
+        self.calls: list[str] = []
+
+    def load_faces(self) -> FaceSnapshot:
+        self.calls.append("faces")
+        self.release.wait(5)
+        return self.inner.load_faces()
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        self.calls.append("assignments")
+        return self.inner.load_assignments()
+
+
+def test_cancel_during_a_load_ends_in_the_cancelled_state(corpus: Corpus) -> None:
+    release = threading.Event()
+    source = StepSource(FixtureSource(corpus.faces, corpus.assignments), release)
+    bench = Workbench(source)
+    bench.start()
+    assert bench.cancel().state == "loading"
+    release.set()
+    assert bench.wait(10)
+    status = bench.status()
+    assert (status.state, status.error, status.faces) == ("cancelled", None, 0)
+    # The flag is read between steps, so the step after the cancelled one never ran.
+    assert source.calls == ["faces"]
+    with pytest.raises(NotReady) as caught:
+        bench.people()
+    assert caught.value.state == "cancelled"
+
+
+def test_a_cancelled_load_restarts_through_refresh_and_start(corpus: Corpus) -> None:
+    release = threading.Event()
+    source = StepSource(FixtureSource(corpus.faces, corpus.assignments), release)
+    bench = Workbench(source)
+    bench.start()
+    bench.cancel()
+    release.set()
+    assert bench.wait(10)
+    assert bench.refresh().state == "loading"
+    assert bench.wait(10)
+    assert bench.status().state == "ready"
+    assert bench.status().faces == len(corpus.faces.face_ids)
+    # A restart gets a fresh flag, so the earlier cancel does not stop it.
+    assert source.calls == ["faces", "faces", "assignments"]
+
+
+def test_cancel_when_not_loading_is_refused(corpus: Corpus) -> None:
+    for bench in (Workbench(None, "no source"), loaded(corpus), Workbench(FailingSource())):
+        bench.load()
+        state = bench.status().state
+        with pytest.raises(NotLoading) as caught:
+            bench.cancel()
+        assert caught.value.state == state
