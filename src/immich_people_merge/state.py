@@ -31,6 +31,11 @@ MIGRATIONS: list[str] = [
         after_json TEXT
     );
     """,
+    """
+    ALTER TABLE merge_journal ADD COLUMN mode TEXT;
+    ALTER TABLE merge_journal ADD COLUMN finished_at TEXT;
+    ALTER TABLE merge_journal ADD COLUMN results_json TEXT;
+    """,
 ]
 
 
@@ -96,3 +101,80 @@ def set_config_change_outcome(config_dir: Path, change_id: int, outcome: str) ->
     """Replace the outcome of a recorded Immich settings change."""
     with closing(open_state(config_dir)) as conn, conn:
         conn.execute("UPDATE immich_config_changes SET outcome = ? WHERE id = ?", (outcome, change_id))
+
+
+def start_merge(
+    config_dir: Path, anchor_id: str, payload: dict[str, Any], mode: str, results: dict[str, Any]
+) -> tuple[int, str]:
+    """Insert a merge journal row with no outcome and return its id and creation time."""
+    created = _now()
+    with closing(open_state(config_dir)) as conn, conn:
+        cursor = conn.execute(
+            "INSERT INTO merge_journal (created_at, anchor_person_id, payload_json, outcome, mode, results_json) "
+            "VALUES (?, ?, ?, NULL, ?, ?)",
+            (created, anchor_id, json.dumps(payload), mode, json.dumps(results)),
+        )
+        return int(cursor.lastrowid or 0), created
+
+
+def save_merge_results(config_dir: Path, journal_id: int, results: dict[str, Any]) -> None:
+    """Replace a journal row's results, which record what has been sent so far."""
+    with closing(open_state(config_dir)) as conn, conn:
+        conn.execute("UPDATE merge_journal SET results_json = ? WHERE id = ?", (json.dumps(results), journal_id))
+
+
+def finish_merge(config_dir: Path, journal_id: int, outcome: str, results: dict[str, Any]) -> str:
+    """Set a journal row's outcome and final results and return its finish time."""
+    finished = _now()
+    with closing(open_state(config_dir)) as conn, conn:
+        conn.execute(
+            "UPDATE merge_journal SET outcome = ?, finished_at = ?, results_json = ? WHERE id = ?",
+            (outcome, finished, json.dumps(results), journal_id),
+        )
+    return finished
+
+
+def interrupt_open_merges(config_dir: Path) -> int:
+    """Mark every journal row that never got an outcome as interrupted; return how many there were.
+
+    A missing state.db has nothing to sweep and is left uncreated.
+    """
+    if not (config_dir / "state.db").exists():
+        return 0
+    with closing(open_state(config_dir)) as conn, conn:
+        cursor = conn.execute(
+            "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ? WHERE outcome IS NULL", (_now(),)
+        )
+        return cursor.rowcount
+
+
+_MERGE_COLUMNS = "id, created_at, finished_at, anchor_person_id, mode, outcome, results_json"
+
+
+def _merge_row(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "journal_id": row[0],
+        "created_at": row[1],
+        "finished_at": row[2],
+        "anchor_id": row[3],
+        "mode": row[4],
+        "outcome": row[5],
+        "results": json.loads(row[6]) if row[6] else {},
+    }
+
+
+def list_merges(config_dir: Path, limit: int = 50) -> list[dict[str, Any]]:
+    """Return the newest journal rows without their payload, newest first."""
+    with closing(open_state(config_dir)) as conn:
+        rows = conn.execute(
+            f"SELECT {_MERGE_COLUMNS} FROM merge_journal ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_merge_row(row) for row in rows]
+
+
+def get_merge(config_dir: Path, journal_id: int) -> dict[str, Any] | None:
+    """Return one journal row without its payload, or None."""
+    with closing(open_state(config_dir)) as conn:
+        row = conn.execute(f"SELECT {_MERGE_COLUMNS} FROM merge_journal WHERE id = ?", (journal_id,)).fetchone()
+    return None if row is None else _merge_row(row)
