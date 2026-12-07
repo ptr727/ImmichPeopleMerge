@@ -4,9 +4,11 @@ from collections.abc import Generator
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
 from stub_immich import StubImmich
 from support import KEY, URL, library_stub, make_app
@@ -561,3 +563,87 @@ def test_an_unexpected_error_opening_the_stream_still_closes_the_client(tmp_path
     with pytest.raises(RuntimeError, match="transport bug"):
         client.get(f"/img/asset/{asset}")
     assert created[0]._http.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+def everyone(client: TestClient, **params: object) -> list[dict[str, Any]]:
+    """Every person of a filter, read in pages of 7 so paging is part of what the caller checks."""
+    found: list[dict[str, Any]] = []
+    while True:
+        body = client.get("/api/people", params={**params, "limit": 7, "offset": len(found)}).json()
+        found += body["people"]
+        if not body["people"] or len(found) >= body["total"]:
+            return found
+
+
+def test_people_offset_pages_without_gaps_or_overlap(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    whole = client.get("/api/people?limit=500").json()
+    assert [p["id"] for p in everyone(client)] == [p["id"] for p in whole["people"]]
+    past = client.get("/api/people", params={"offset": whole["total"], "limit": 5}).json()
+    assert past == {"total": whole["total"], "people": []}
+    assert client.get("/api/people", params={"offset": 3, "limit": 2}).json()["people"] == whole["people"][3:5]
+
+
+@pytest.mark.parametrize("offset", [-1, "x"])
+def test_people_offset_bounds(tmp_path: Path, corpus: Corpus, offset: object) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    assert client.get("/api/people", params={"offset": offset}).status_code == 422
+
+
+def test_people_named_filter(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    total = client.get("/api/people").json()["total"]
+    named = everyone(client, named="named")
+    unnamed = everyone(client, named="unnamed")
+    assert named and unnamed
+    assert all(p["name"] for p in named)
+    assert all(p["name"] is None for p in unnamed)
+    assert len(named) + len(unnamed) == total
+    assert client.get("/api/people", params={"named": "named"}).json()["total"] == len(named)
+    assert client.get("/api/people", params={"named": "all"}).json()["total"] == total
+    assert client.get("/api/people", params={"named": "both"}).status_code == 422
+
+
+def test_people_hidden_filter(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    included = everyone(client)
+    hidden = [p for p in included if p["is_hidden"]]
+    assert hidden
+    assert client.get("/api/people", params={"hidden": "true"}).json()["total"] == len(included)
+    shown = everyone(client, hidden="false")
+    assert not any(p["is_hidden"] for p in shown)
+    assert len(shown) == len(included) - len(hidden)
+    assert client.get("/api/people", params={"hidden": "maybe"}).status_code == 422
+
+
+def test_people_min_faces_filter(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    counts = [p["face_count"] for p in everyone(client)]
+    assert max(counts) > 3 > min(counts)
+    kept = everyone(client, min_faces=3)
+    assert all(p["face_count"] >= 3 for p in kept)
+    assert len(kept) == sum(1 for count in counts if count >= 3)
+    assert client.get("/api/people", params={"min_faces": 3}).json()["total"] == len(kept)
+    for bad in (0, -2, "few"):
+        assert client.get("/api/people", params={"min_faces": bad}).status_code == 422
+
+
+def test_people_sort(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    by_faces = everyone(client, sort="faces")
+    counts = [p["face_count"] for p in by_faces]
+    assert counts == sorted(counts, reverse=True)
+    assert {p["id"] for p in by_faces} == {p["id"] for p in everyone(client, sort="name")}
+    # The name sort keeps the original order, which is also the default.
+    by_name = everyone(client, sort="name")
+    assert [p["id"] for p in by_name] == [p["id"] for p in everyone(client)]
+    assert all(p["name"] for p in by_name[: next(i for i, p in enumerate(by_name) if not p["name"])])
+    assert client.get("/api/people", params={"sort": "age"}).status_code == 422
+
+
+def test_people_filters_combine_with_the_query_and_the_total(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    body = client.get("/api/people", params={"q": "person", "named": "named", "min_faces": 2, "limit": 2}).json()
+    assert len(body["people"]) <= 2
+    assert body["total"] == len(everyone(client, q="person", named="named", min_faces=2))
+    assert body["total"] >= len(body["people"])

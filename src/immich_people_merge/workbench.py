@@ -17,6 +17,8 @@ from immich_people_merge.candidates import CandidateEngine, SearchResult
 from immich_people_merge.face_store import LOOSE, AssetRecord, FaceSource, FaceStore, PersonRecord
 
 State = Literal["unconfigured", "loading", "ready", "error"]
+NamedFilter = Literal["named", "unnamed", "all"]
+PeopleSort = Literal["name", "faces"]
 MICROSECOND = np.timedelta64(1, "us")
 
 
@@ -181,7 +183,10 @@ class Workbench:
         self._asset_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
         self._asset_starts: NDArray[np.intp] = np.empty(0, dtype=np.intp)
         self._derived_generation = -1
-        self._people_order: list[int] = []
+        self._name_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._faces_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._is_named: NDArray[np.bool_] = np.empty(0, dtype=np.bool_)
+        self._is_hidden: NDArray[np.bool_] = np.empty(0, dtype=np.bool_)
         self._first_face: NDArray[np.intp] = np.empty(0, dtype=np.intp)
         if source is None:
             self._settled.set()
@@ -335,7 +340,13 @@ class Workbench:
         unnamed = sorted(
             (row for row in present if people[row].name is None), key=lambda r: (-int(counts[r]), people[r].id)
         )
-        self._people_order = named + unnamed
+        self._name_order = np.array(named + unnamed, dtype=np.intp)
+        # Face count descending, ties by the name order's own key so equal counts stay stable.
+        self._faces_order = np.array(
+            sorted(present, key=lambda r: (-int(counts[r]), _name_key(people[r], r))), dtype=np.intp
+        )
+        self._is_named = np.array([person.name is not None for person in people], dtype=np.bool_)
+        self._is_hidden = np.array([person.is_hidden for person in people], dtype=np.bool_)
         first = np.full(len(people), -1, dtype=np.intp)
         assigned = np.flatnonzero(store.face_person != LOOSE)
         if assigned.size:
@@ -353,20 +364,45 @@ class Workbench:
             thumbnail = store.face_ids[int(self._first_face[row])]
         return PersonRow(person.id, person.name, person.is_hidden, int(store.person_face_counts[row]), thumbnail)
 
-    def people(self, query: str = "", limit: int = 50) -> PeoplePage:
-        """People with at least one face, named first by name then unnamed by face count, filtered by query."""
+    def people(
+        self,
+        query: str = "",
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        named: NamedFilter = "all",
+        hidden: bool = True,
+        min_faces: int = 1,
+        sort: PeopleSort = "name",
+    ) -> PeoplePage:
+        """People with at least one face, filtered, in one order, as a page of `limit` from `offset`.
+
+        The `name` order puts named people first by name, then unnamed by face count. The `faces` order is face
+        count descending. `total` counts the whole filtered set, not the page.
+        """
         with self._lock:
             store, _ = self._ready()
             self._derive(store)
+            rows = self._name_order if sort == "name" else self._faces_order
+            keep = store.person_face_counts[rows] >= min_faces
+            if named != "all":
+                keep &= self._is_named[rows] == (named == "named")
+            if not hidden:
+                keep &= ~self._is_hidden[rows]
+            rows = rows[keep]
             needle = query.strip().casefold()
-            rows = self._people_order
             if needle:
-                rows = [
-                    row
-                    for row in rows
-                    if store.people[row].id.startswith(needle) or needle in (store.people[row].name or "").casefold()
-                ]
-            return PeoplePage(len(rows), tuple(self._person_row(store, row) for row in rows[:limit]))
+                rows = np.array(
+                    [
+                        row
+                        for row in cast("list[int]", rows.tolist())
+                        if store.people[row].id.startswith(needle)
+                        or needle in (store.people[row].name or "").casefold()
+                    ],
+                    dtype=np.intp,
+                )
+            page = cast("list[int]", rows[offset : offset + limit].tolist())
+            return PeoplePage(int(rows.size), tuple(self._person_row(store, row) for row in page))
 
     def person(self, person_id: str) -> PersonRow:
         with self._lock:

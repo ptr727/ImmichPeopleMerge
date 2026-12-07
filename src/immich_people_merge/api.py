@@ -28,7 +28,15 @@ from immich_people_merge.immich_schema import DatabaseStatus, check_database
 from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.state import config_changes, record_settings_change
-from immich_people_merge.workbench import NotReady, PersonRow, StoreStatus, UnknownIdError, Workbench
+from immich_people_merge.workbench import (
+    NamedFilter,
+    NotReady,
+    PeopleSort,
+    PersonRow,
+    StoreStatus,
+    UnknownIdError,
+    Workbench,
+)
 
 NO_FACE_SOURCE = "Reading faces from Postgres is not built yet (phase 6)"
 FACE_SIZES = (160, 320)
@@ -473,9 +481,15 @@ def create_app(deps: Dependencies) -> FastAPI:
 
     @app.get("/api/people")
     def list_people(  # pyright: ignore[reportUnusedFunction]
-        q: str = "", limit: int = Query(50, ge=1, le=500)
+        q: str = "",
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        named: NamedFilter = "all",
+        hidden: bool = True,
+        min_faces: int = Query(1, ge=1),
+        sort: PeopleSort = "name",
     ) -> dict[str, Any]:
-        page = workbench.people(q, limit)
+        page = workbench.people(q, limit, offset=offset, named=named, hidden=hidden, min_faces=min_faces, sort=sort)
         return {"total": page.total, "people": [_person_json(person) for person in page.people]}
 
     @app.get("/api/people/{person_id}")
