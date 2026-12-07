@@ -13,6 +13,7 @@ import {
   bandRange,
   buildRows,
   columnsFor,
+  stretchedSize,
   filterCandidates,
   firstMatching,
   histogram,
@@ -144,12 +145,16 @@ function Segmented<T extends string>({
   );
 }
 
-function SkeletonGrid({ density }: { density: Density }) {
-  const { size } = DENSITIES[density];
+function SkeletonGrid({ columns, size }: { columns: number; size: number }) {
   return (
-    <div className="flex h-full flex-wrap content-start overflow-hidden p-3" style={{ gap: GAP }} aria-hidden="true" data-testid="grid-skeleton">
-      {Array.from({ length: 120 }, (_, index) => (
-        <div key={index} className="skeleton shrink-0 rounded-md" style={{ width: size, height: size }} />
+    <div
+      className="grid h-full content-start overflow-hidden p-3"
+      style={{ gap: GAP, gridTemplateColumns: `repeat(${columns}, ${size}px)`, gridAutoRows: size }}
+      aria-hidden="true"
+      data-testid="grid-skeleton"
+    >
+      {Array.from({ length: columns * 15 }, (_, index) => (
+        <div key={index} className="skeleton rounded-md" />
       ))}
     </div>
   );
@@ -213,6 +218,7 @@ function Ready({ status }: ReadyProps) {
   const { width: gridWidth } = useSize(gridEl);
   // Until the grid is measured a typical column count keeps the first paint close to the final one.
   const columns = gridWidth > 0 ? columnsFor(gridWidth - PAD * 2, cardSize, GAP) : 8;
+  const stretched = stretchedSize(gridWidth - PAD * 2, cardSize, GAP, columns);
   const rows = useMemo(() => buildRows(visible, sort, columns), [visible, sort, columns]);
 
   const focusedAt = scoped.focusId === null ? -1 : visible.findIndex((candidate) => candidate.id === scoped.focusId);
@@ -562,7 +568,7 @@ function Ready({ status }: ReadyProps) {
                 </div>
               </div>
             )}
-            {!dataReady && anchorId !== null && !error && <SkeletonGrid density={density} />}
+            {!dataReady && anchorId !== null && !error && <SkeletonGrid columns={columns} size={stretched} />}
             {!dataReady && anchorId !== null && error && (
               <div className="flex h-full items-center justify-center p-6">
                 <div role="alert" className="max-w-md space-y-3 rounded-lg border border-bad-fg bg-bad-bg p-4 text-sm text-bad-fg" data-testid="candidates-error">
@@ -606,6 +612,7 @@ function Ready({ status }: ReadyProps) {
                 visible={visible}
                 density={density}
                 columns={columns}
+                cardSize={stretched}
                 selected={scoped.selected}
                 dismissed={scoped.dismissed}
                 focusIndex={focusIndex}

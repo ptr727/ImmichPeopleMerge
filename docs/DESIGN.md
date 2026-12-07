@@ -675,9 +675,10 @@ The tool starts no job.
   An `AbortController` per fetch cancels a superseded anchor, and a response is applied only when its `anchor_id` is the current anchor.
   The previous grid stays visible until the replacement is ready.
 - **The slider track** runs from the smallest candidate distance, floored to 0.05, up to the response `cap`.
+  When the cap is above 0.30 the track starts no higher than 0.30, so the marker always shows, and the histogram has empty bins below the data.
   Its default is the smaller of the cap and 0.40.
   A histogram of best distances in 0.01 bins sits under the track, with a fixed marker at 0.30 labelled as Immich's default.
-  The marker is omitted when the track starts above 0.30.
+  The marker is omitted only when the cap is at or below 0.30 and the track starts above it.
   The slider, the chips, and the sort act on the held result only, in memoized steps: sort once per sort key, filter per control change.
 - **Defaults of the chips:** both kinds shown, "Unnamed only" on, "Hidden" on (hidden people are included and carry the hidden mark), and a minimum of 1 face.
   Sort is Distance by default.
@@ -685,7 +686,9 @@ The tool starts no job.
   Face count and Date sort give one list with no headers.
 - **The grid** is virtualized with `@tanstack/react-virtual`.
   A band header row and card rows are flattened into rows, and the column count comes from the measured width and one of three densities.
-  Cards are fixed squares showing `/img/face/{id}?s=160`, or `s=320` at the largest density.
+  Cards are squares showing `/img/face/{id}?s=160`, or `s=320` at the largest density.
+  The column count is the most whole cards of the density's size that fit, and the card edge stretches from that size so the columns fill the row width.
+  The loading skeleton uses the same columns and edge.
   Distance and every mark are text or a shape, never color alone.
   Only the focused card is in the tab order, and the arrow keys move in two dimensions and cross band headers into the neighbouring band.
 - **Selection** survives the slider.
@@ -707,6 +710,9 @@ The tool starts no job.
   Leaving a card cancels a pending dwell and keeps what is shown, so moving to the inspector changes nothing.
   Focus changes clear the preview.
   The source photo's boxes are placed by the rendered size over `image_width` and `image_height`, and EXIF is not applied.
+  Each box's name label takes the first free spot of: above the box, below it, above right-aligned, below right-aligned, inside its top-left corner, all kept inside the photo.
+  Labels are placed in the order target face, anchor faces, then left to right, and a label with no free spot is hidden and its text moves to the box's `title` and `aria-label`.
+  The lightbox draws the same overlay.
   Links into Immich are built from `immich.external_url` and are hidden when it is unset.
 - **The lightbox** opens zoomed to the face, steps through the visible candidates in grid order, and clamps the zoom so the photo never leaves an empty margin.
 - **The primary merge button** shows the live count and is disabled with an accessible description until phase 5.

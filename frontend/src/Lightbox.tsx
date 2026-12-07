@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { assetUrl } from "./api";
 import { CheckIcon } from "./icons";
 import { useFocusTrap, useJson, useSize } from "./hooks";
+import FaceOverlay from "./FaceOverlay";
 import { boxRect, fitRect, isNamed, zoomTransform } from "./logic";
 import type { AssetFaces, Candidate } from "./types";
 
@@ -87,27 +88,7 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
               ["--s" as string]: transform.scale,
             }}
           >
-            {faces.faces.map((face) => {
-              const rect = boxRect(face.box, face.image_width, face.image_height, { x: 0, y: 0, w: shown.w, h: shown.h });
-              const isTarget = face.id === candidate.best_face.id;
-              const label = [face.person_id === anchorId ? "Anchor" : null, face.name || (face.person_id === null ? "Loose" : "Unnamed")]
-                .filter((part) => part !== null)
-                .join(": ");
-              return (
-                <div
-                  key={face.id}
-                  className={`absolute border-solid ${isTarget ? "border-yellow-300" : "border-white/80"}`}
-                  style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h, borderWidth: `calc(${isTarget ? 3 : 2}px / var(--s))` }}
-                >
-                  <span
-                    className="absolute bottom-full left-0 origin-bottom-left rounded-sm bg-black/80 px-1 text-[11px] leading-4 font-semibold whitespace-nowrap text-white"
-                    style={{ transform: "scale(calc(1 / var(--s)))" }}
-                  >
-                    {label}
-                  </span>
-                </div>
-              );
-            })}
+            <FaceOverlay faces={faces.faces} targetId={candidate.best_face.id} anchorId={anchorId} shown={{ x: 0, y: 0, w: shown.w, h: shown.h }} frame={{ width: shown.w, height: shown.h }} scaled />
           </div>
         )}
         <button

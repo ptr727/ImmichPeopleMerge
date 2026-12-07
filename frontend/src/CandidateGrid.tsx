@@ -135,6 +135,8 @@ interface GridProps {
   visible: Candidate[];
   density: Density;
   columns: number;
+  // The card edge, stretched from the density size so the columns fill the row.
+  cardSize: number;
   selected: ReadonlySet<string>;
   dismissed: ReadonlySet<string>;
   focusIndex: number;
@@ -148,8 +150,8 @@ interface GridProps {
 }
 
 export default function CandidateGrid(props: GridProps) {
-  const { scrollEl, setScrollEl, rows, visible, density, columns, focusIndex, reveal } = props;
-  const { size, image } = DENSITIES[density];
+  const { scrollEl, setScrollEl, rows, visible, density, columns, cardSize: size, focusIndex, reveal } = props;
+  const { image } = DENSITIES[density];
   const pendingFocus = useRef<number | null>(null);
   const focusRow = rowIndexOf(rows, focusIndex);
 

@@ -12,6 +12,9 @@ import {
   fitRect,
   histogram,
   isCurrentResponse,
+  labelWidth,
+  placeLabels,
+  stretchedSize,
   moveFocus,
   rangeIds,
   selectionCounts,
@@ -240,5 +243,110 @@ describe("hidden focus", () => {
   it("finds the default inspector card without looking at the slider", () => {
     expect(firstMatching(sorted, open)?.id).toBe("a");
     expect(firstMatching(sorted, { ...open, minFaces: 9 })).toBeNull();
+  });
+});
+
+describe("stretchedSize", () => {
+  it("fills the width exactly when it divides evenly", () => {
+    expect(stretchedSize(8 * 108 + 7 * 8, 108, 8, 8)).toBe(108);
+    expect(stretchedSize(3 * 120 + 2 * 8, 108, 8, 3)).toBe(120);
+  });
+
+  it("never lets columns and gaps exceed the width just below the next column", () => {
+    const width = 9 * 108 + 8 * 8 - 1;
+    const columns = columnsFor(width, 108, 8);
+    expect(columns).toBe(8);
+    const size = stretchedSize(width, 108, 8, columns);
+    expect(size).toBeGreaterThan(108);
+    expect(size * columns + 8 * (columns - 1)).toBeLessThanOrEqual(width);
+    expect((size + 1) * columns + 8 * (columns - 1)).toBeGreaterThan(width);
+  });
+
+  it("stretches a single column across the width", () => {
+    expect(stretchedSize(150, 108, 8, 1)).toBe(150);
+    expect(stretchedSize(90, 108, 8, 1)).toBe(108);
+  });
+
+  it("keeps the density size when the width is unmeasured", () => {
+    expect(stretchedSize(0, 108, 8, 8)).toBe(108);
+    expect(stretchedSize(-24, 108, 8, 8)).toBe(108);
+    expect(stretchedSize(Number.NaN, 108, 8, 8)).toBe(108);
+  });
+});
+
+describe("sliderBounds default marker", () => {
+  it("extends the track down to 0.30 when the smallest distance is above it", () => {
+    expect(sliderBounds([candidate("a", 0.42)], 0.6).min).toBe(0.3);
+  });
+
+  it("keeps the band floor when the smallest distance is below 0.30", () => {
+    expect(sliderBounds([candidate("a", 0.12)], 0.6).min).toBe(0.1);
+  });
+
+  it("keeps today's bounds when the cap is at or below 0.30", () => {
+    expect(sliderBounds([candidate("a", 0.22)], 0.3).min).toBe(0.2);
+    expect(sliderBounds([candidate("a", 0.26)], 0.28).min).toBe(0.25);
+  });
+});
+
+describe("placeLabels", () => {
+  const frame = { width: 400, height: 300 };
+  const box = (id: string, x: number, y: number, w: number, h: number, width = 60) => ({ id, rect: { x, y, w, h }, width });
+  const area = (spot: { x: number; y: number }, width: number) => ({ x: spot.x, y: spot.y, w: width, h: 16 });
+  const clash = (a: ReturnType<typeof area>, b: ReturnType<typeof area>) =>
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+  it("gives two overlapping boxes labels that do not overlap", () => {
+    const boxes = [box("a", 100, 100, 80, 80), box("b", 110, 108, 80, 80)];
+    const spots = placeLabels(boxes, ["a", "b"], frame);
+    const a = spots.get("a");
+    const b = spots.get("b");
+    if (a === undefined || a === "hidden" || b === undefined || b === "hidden") throw new Error("both labels should be shown");
+    expect(clash(area(a, 60), area(b, 60))).toBe(false);
+  });
+
+  it("flips a label below a box at the frame's top edge", () => {
+    const spots = placeLabels([box("a", 50, 0, 80, 80)], ["a"], frame);
+    expect(spots.get("a")).toEqual({ x: 50, y: 80 });
+  });
+
+  it("keeps the first spot for the first label in the order", () => {
+    const boxes = [box("a", 100, 100, 80, 80), box("t", 100, 100, 80, 80)];
+    const spots = placeLabels(boxes, ["t", "a"], frame);
+    expect(spots.get("t")).toEqual({ x: 100, y: 84 });
+    expect(spots.get("a")).not.toEqual({ x: 100, y: 84 });
+  });
+
+  it("hides the lowest-priority label when no spot is free", () => {
+    // Four identical boxes in a frame only as tall as the box leave the fifth spot, one label's worth, to the first label.
+    const tight = { width: 80, height: 32 };
+    const boxes = ["a", "b", "c", "d"].map((id) => box(id, 0, 8, 80, 16, 80));
+    const spots = placeLabels(boxes, ["a", "b", "c", "d"], tight);
+    expect(spots.get("a")).not.toBe("hidden");
+    expect(spots.get("d")).toBe("hidden");
+  });
+
+  it("always shows the target label even when every spot is taken", () => {
+    const boxes = [box("a", 0, 8, 80, 16, 80), box("t", 0, 8, 80, 16, 80)];
+    const spots = placeLabels(boxes, ["t", "a"], { width: 80, height: 32 });
+    expect(spots.get("t")).not.toBe("hidden");
+  });
+
+  it("never places a label outside the frame", () => {
+    const boxes = [box("a", -20, -10, 50, 40), box("b", 380, 290, 60, 40), box("c", 350, 5, 60, 30, 160)];
+    const spots = placeLabels(boxes, ["a", "b", "c"], frame);
+    for (const [id, spot] of spots) {
+      if (spot === "hidden") continue;
+      const width = boxes.find((entry) => entry.id === id)?.width ?? 0;
+      expect(spot.x).toBeGreaterThanOrEqual(0);
+      expect(spot.y).toBeGreaterThanOrEqual(0);
+      expect(spot.x + width).toBeLessThanOrEqual(frame.width);
+      expect(spot.y + 16).toBeLessThanOrEqual(frame.height);
+    }
+  });
+
+  it("estimates a label width from its text, capped at 160", () => {
+    expect(labelWidth("Ann")).toBeLessThan(labelWidth("Anchor: Annabelle"));
+    expect(labelWidth("x".repeat(100))).toBe(160);
   });
 });

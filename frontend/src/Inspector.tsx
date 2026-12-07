@@ -2,7 +2,8 @@ import { useState } from "react";
 import { assetUrl, faceUrl, immichLink } from "./api";
 import { WarnIcon } from "./icons";
 import { useJson, useSize } from "./hooks";
-import { boxRect, fitRect, isNamed } from "./logic";
+import FaceOverlay from "./FaceOverlay";
+import { fitRect, isNamed } from "./logic";
 import type { AssetFaces, Candidate, Person, PersonFaces } from "./types";
 
 const number = new Intl.NumberFormat("en-US");
@@ -64,28 +65,7 @@ function SourcePhoto({ candidate, anchorId, faces, onOpen }: PhotoProps) {
         <img src={assetUrl(candidate.best_face.asset_id)} alt="Source photo" className="h-full w-full object-contain" draggable={false} />
         {faces && reference && shown && (
           <div className="absolute inset-0" data-testid="photo-boxes">
-            {faces.faces.map((face) => {
-              const rect = boxRect(face.box, face.image_width, face.image_height, shown);
-              const target = face.id === candidate.best_face.id;
-              const isAnchor = face.person_id === anchorId;
-              const label = [isAnchor ? "Anchor" : null, face.name || (face.person_id === null ? "Loose" : "Unnamed")]
-                .filter((part) => part !== null)
-                .join(": ");
-              return (
-                <div
-                  key={face.id}
-                  data-testid="face-box"
-                  data-face-id={face.id}
-                  data-target={target}
-                  className={`absolute ${target ? "border-[3px] border-solid border-yellow-300" : "border-2 border-dashed border-white/90"}`}
-                  style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
-                >
-                  <span className="absolute bottom-full left-[-2px] max-w-40 truncate rounded-sm bg-black/80 px-1 text-[10px] leading-4 font-semibold whitespace-nowrap text-white">
-                    {label}
-                  </span>
-                </div>
-              );
-            })}
+            <FaceOverlay faces={faces.faces} targetId={candidate.best_face.id} anchorId={anchorId} shown={shown} frame={size} />
           </div>
         )}
         <button

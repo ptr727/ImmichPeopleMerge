@@ -86,6 +86,12 @@ export function columnsFor(width: number, cardSize: number, gap: number): number
   return Math.max(1, Math.floor((width + gap) / (cardSize + gap)));
 }
 
+// The card size that makes `columns` cards and their gaps fill the width exactly, never below the density's size.
+export function stretchedSize(width: number, cardSize: number, gap: number, columns: number): number {
+  if (!(width > 0) || columns < 1) return cardSize;
+  return Math.max(cardSize, Math.floor((width - gap * (columns - 1)) / columns));
+}
+
 export type MoveKey = "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown";
 
 // Up and down keep the column and step over band headers into the neighbouring band, clamping at the ends.
@@ -202,7 +208,9 @@ export function sliderBounds(candidates: readonly Candidate[], cap: number): Bou
   let smallest = Number.POSITIVE_INFINITY;
   for (const candidate of candidates) smallest = Math.min(smallest, candidate.best_distance);
   const floored = Number.isFinite(smallest) ? Math.floor(smallest / BAND_WIDTH + 1e-9) * BAND_WIDTH : 0;
-  const min = floored < cap ? floored : Math.max(0, cap - BAND_WIDTH);
+  let min = floored < cap ? floored : Math.max(0, cap - BAND_WIDTH);
+  // The track reaches down to Immich's default whenever the cap is above it, so its marker always shows.
+  if (cap > IMMICH_DEFAULT_DISTANCE) min = Math.min(min, IMMICH_DEFAULT_DISTANCE);
   return { min: round2(min), max: round2(cap), initial: round2(Math.min(cap, DEFAULT_SLIDER)) };
 }
 
@@ -271,4 +279,68 @@ export function zoomTransform(
     return Math.min(-origin, Math.max(view - scaled - origin, wanted));
   };
   return { scale, x: axis(viewport.width, shown.x, shown.w, cx), y: axis(viewport.height, shown.y, shown.h, cy) };
+}
+
+export const LABEL_HEIGHT = 16;
+const LABEL_CHAR_WIDTH = 7;
+const LABEL_PADDING = 8;
+const LABEL_MAX_WIDTH = 160;
+
+// A per-character estimate for the 10 px semibold label font plus padding, capped at the label's max width.
+export function labelWidth(text: string): number {
+  return Math.min(LABEL_MAX_WIDTH, text.length * LABEL_CHAR_WIDTH + LABEL_PADDING);
+}
+
+export interface LabelBox {
+  id: string;
+  rect: Rect;
+  width: number;
+}
+
+export interface LabelSpot {
+  x: number;
+  y: number;
+}
+
+function overlaps(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+// Places each label at its first spot inside the frame that clears the labels placed before it, else hides it.
+// The first id in `order` is the target, whose label is always shown, at its first in-frame spot.
+export function placeLabels(
+  boxes: readonly LabelBox[],
+  order: readonly string[],
+  frame: { width: number; height: number },
+  height: number = LABEL_HEIGHT,
+): Map<string, LabelSpot | "hidden"> {
+  const byId = new Map(boxes.map((box) => [box.id, box]));
+  const placed: Rect[] = [];
+  const result = new Map<string, LabelSpot | "hidden">();
+  order.forEach((id, position) => {
+    const box = byId.get(id);
+    if (box === undefined) return;
+    const { rect, width } = box;
+    const clampX = (x: number) => Math.max(0, Math.min(x, frame.width - width));
+    const clampY = (y: number) => Math.max(0, Math.min(y, frame.height - height));
+    const raw: LabelSpot[] = [
+      { x: rect.x, y: rect.y - height },
+      { x: rect.x, y: rect.y + rect.h },
+      { x: rect.x + rect.w - width, y: rect.y - height },
+      { x: rect.x + rect.w - width, y: rect.y + rect.h },
+      { x: rect.x, y: rect.y },
+    ];
+    // A spot that would leave the frame vertically is skipped, so a box at the top edge puts its label below.
+    const inside = raw.filter((spot) => spot.y >= 0 && spot.y + height <= frame.height);
+    const spots = (inside.length > 0 ? inside : raw).map((spot) => ({ x: clampX(spot.x), y: clampY(spot.y) }));
+    const free = spots.find((spot) => !placed.some((other) => overlaps({ x: spot.x, y: spot.y, w: width, h: height }, other)));
+    const chosen = free ?? (position === 0 ? spots[0] : undefined);
+    if (chosen === undefined) {
+      result.set(id, "hidden");
+      return;
+    }
+    placed.push({ x: chosen.x, y: chosen.y, w: width, h: height });
+    result.set(id, chosen);
+  });
+  return result;
 }
