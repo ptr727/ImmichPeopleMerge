@@ -3,7 +3,7 @@ import { assetUrl, faceUrl, immichLink } from "./api";
 import { WarnIcon } from "./icons";
 import { useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
-import { fitRect, isNamed } from "./logic";
+import { fitRect, isNamed, matchingCount } from "./logic";
 import type { AssetFaces, Candidate, Person, PersonFaces } from "./types";
 
 const number = new Intl.NumberFormat("en-US");
@@ -85,10 +85,12 @@ interface Props {
   anchor: Person | null;
   anchorId: string;
   externalUrl: string | null;
+  // The slider value, which sets how many of the candidate's faces count as in range.
+  maxDistance: number;
   onOpenLightbox: () => void;
 }
 
-export default function Inspector({ candidate, anchor, anchorId, externalUrl, onOpenLightbox }: Props) {
+export default function Inspector({ candidate, anchor, anchorId, externalUrl, maxDistance, onOpenLightbox }: Props) {
   const assetId = candidate?.best_face.asset_id;
   const near = candidate ? encodeURIComponent(candidate.photo_date) : "";
   const asset = useJson<AssetFaces>(assetId ? `/api/assets/${encodeURIComponent(assetId)}/faces` : null);
@@ -121,7 +123,7 @@ export default function Inspector({ candidate, anchor, anchorId, externalUrl, on
             <span className="text-3xl font-semibold tabular-nums" data-testid="inspector-distance">
               {candidate.best_distance.toFixed(2)}
             </span>
-            <span className="text-xs text-muted">cosine distance, best of {plural(candidate.in_cap_count)} in range</span>
+            <span className="text-xs text-muted">cosine distance, best of {plural(matchingCount(candidate, maxDistance))} in range</span>
           </p>
         </div>
         {candidate.co_occurrence > 0 && (

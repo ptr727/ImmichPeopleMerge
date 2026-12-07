@@ -147,6 +147,10 @@ export interface Candidate {
   in_cap_count: number;
   photo_date: string;
   co_occurrence: number;
+  // Best distance of each in-cap face, ascending. Its length is in_cap_count.
+  in_cap_distances: number[];
+  // Distinct named people other than the anchor and this candidate on any photo holding one of its faces.
+  known_companions: number;
 }
 
 export interface CandidatesResponse {

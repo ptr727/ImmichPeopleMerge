@@ -20,6 +20,9 @@ import {
   selectionCounts,
   sliderBounds,
   sortCandidates,
+  sortLabel,
+  matchingCount,
+  cardRows,
   toggled,
   withIds,
   withoutIds,
@@ -42,6 +45,8 @@ function candidate(id: string, distance: number, extra: Partial<Candidate> = {})
     in_cap_count: 1,
     photo_date: "2020-01-01T00:00:00",
     co_occurrence: 0,
+    in_cap_distances: [distance],
+    known_companions: 0,
     ...extra,
   };
 }
@@ -348,5 +353,84 @@ describe("placeLabels", () => {
   it("estimates a label width from its text, capped at 160", () => {
     expect(labelWidth("Ann")).toBeLessThan(labelWidth("Anchor: Annabelle"));
     expect(labelWidth("x".repeat(100))).toBe(160);
+  });
+});
+
+describe("matching faces", () => {
+  const many = candidate("m", 0.2, { in_cap_distances: [0.2, 0.25, 0.31, 0.4, 0.55], face_count: 9, in_cap_count: 5 });
+
+  it("counts the in-cap distances at or below the slider, edge included", () => {
+    expect(matchingCount(many, 0.1)).toBe(0);
+    expect(matchingCount(many, 0.2)).toBe(1);
+    expect(matchingCount(many, 0.3)).toBe(2);
+    expect(matchingCount(many, 0.31)).toBe(3);
+    expect(matchingCount(many, 0.6)).toBe(5);
+    expect(matchingCount(candidate("e", 0.2, { in_cap_distances: [] }), 1)).toBe(0);
+  });
+
+  it("orders by that count descending, ties by best distance, then id, and follows the slider", () => {
+    const list = [
+      many,
+      candidate("a", 0.22, { in_cap_distances: [0.22, 0.23, 0.24] }),
+      candidate("b", 0.21, { in_cap_distances: [0.21, 0.5, 0.52] }),
+      candidate("c", 0.1),
+      candidate("d", 0.1),
+    ];
+    const ids = (limit: number) => sortCandidates(list, "matching", limit).map((c) => c.id);
+    expect(ids(0.6)).toEqual(["m", "b", "a", "c", "d"]);
+    // At 0.3 the candidate with three tight faces overtakes the one with five spread out.
+    expect(ids(0.3)).toEqual(["a", "m", "c", "d", "b"]);
+  });
+
+  it("re-sorts a large list within the slider budget", () => {
+    const big = Array.from({ length: 20_000 }, (_, i) =>
+      candidate(`p${i}`, 0.2 + (i % 97) / 500, { in_cap_distances: [0.2, 0.3, 0.4, 0.5].slice(0, 1 + (i % 4)) }),
+    );
+    const started = performance.now();
+    for (let step = 0; step < 10; step += 1) sortCandidates(big, "matching", 0.25 + step * 0.03);
+    expect((performance.now() - started) / 10).toBeLessThan(50);
+  });
+});
+
+describe("known people in photo", () => {
+  it("orders by known companions descending with ties by best distance", () => {
+    const list = [
+      candidate("a", 0.3, { known_companions: 1 }),
+      candidate("b", 0.4, { known_companions: 3 }),
+      candidate("c", 0.2, { known_companions: 1 }),
+      candidate("d", 0.5, { known_companions: 0 }),
+    ];
+    expect(sortCandidates(list, "companions").map((c) => c.id)).toEqual(["b", "c", "a", "d"]);
+  });
+});
+
+describe("the footer value", () => {
+  it("shows what the active sort orders by and nothing for distance", () => {
+    const one = candidate("x", 0.2, { in_cap_distances: [0.2, 0.3, 0.5], known_companions: 4, face_count: 6 });
+    expect(sortLabel(one, "distance", 0.4)).toBeNull();
+    expect(sortLabel(one, "matching", 0.4)).toBe("2 matching");
+    expect(sortLabel(one, "matching", 0.6)).toBe("3 matching");
+    expect(sortLabel(one, "companions", 0.4)).toBe("4 known");
+    expect(sortLabel(one, "faces", 0.4)).toBe("6 faces");
+    expect(sortLabel(one, "date", 0.4)).toBe("2020-01-01");
+  });
+});
+
+describe("card rows", () => {
+  it("fills rows of the column count with a short last row", () => {
+    expect(cardRows(5, 2)).toEqual([
+      { type: "cards", first: 0, last: 1 },
+      { type: "cards", first: 2, last: 3 },
+      { type: "cards", first: 4, last: 4 },
+    ]);
+    expect(cardRows(0, 3)).toEqual([]);
+  });
+
+  it("moves focus over them like the candidate grid", () => {
+    const rows = cardRows(5, 2);
+    expect(moveFocus(rows, 5, 1, "ArrowDown")).toBe(3);
+    expect(moveFocus(rows, 5, 3, "ArrowDown")).toBe(4);
+    expect(moveFocus(rows, 5, 4, "ArrowDown")).toBe(4);
+    expect(moveFocus(rows, 5, 2, "ArrowUp")).toBe(0);
   });
 });

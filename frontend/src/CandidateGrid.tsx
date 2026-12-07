@@ -2,7 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useEffect, useLayoutEffect, useRef } from "react";
 import { faceUrl } from "./api";
 import { CheckIcon, DismissIcon, HiddenIcon, LooseIcon, WarnIcon } from "./icons";
-import { bandLabel, isNamed, rowIndexOf, type Row } from "./logic";
+import { bandLabel, isNamed, rowIndexOf, sortLabel, type Row, type SortKey } from "./logic";
 import type { Candidate } from "./types";
 
 export const GAP = 8;
@@ -41,6 +41,8 @@ interface CardProps {
   size: number;
   image: 160 | 320;
   compact: boolean;
+  sort: SortKey;
+  footerBound: number;
   selected: boolean;
   dismissed: boolean;
   focused: boolean;
@@ -51,9 +53,10 @@ interface CardProps {
 }
 
 const Card = memo(function Card(props: CardProps) {
-  const { candidate, index, size, image, compact, selected, dismissed, focused } = props;
+  const { candidate, index, size, image, compact, sort, footerBound, selected, dismissed, focused } = props;
   const named = isNamed(candidate);
-  const showBar = (named && !compact) || candidate.face_count > 1;
+  const sorted = sortLabel(candidate, sort, footerBound);
+  const showBar = (named && !compact) || candidate.face_count > 1 || sorted !== null;
   return (
     <button
       type="button"
@@ -109,7 +112,13 @@ const Card = memo(function Card(props: CardProps) {
       {showBar && (
         <span className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1 bg-black/75 px-1.5 py-0.5 text-[11px] leading-4 text-white">
           <span className="truncate">{named && !compact ? candidate.name : ""}</span>
-          {candidate.face_count > 1 && <span className="shrink-0 font-semibold">{candidate.face_count} faces</span>}
+          {sorted !== null ? (
+            <span className="shrink-0 font-semibold" data-testid="card-sort-value">
+              {sorted}
+            </span>
+          ) : (
+            candidate.face_count > 1 && <span className="shrink-0 font-semibold">{candidate.face_count} faces</span>
+          )}
         </span>
       )}
       {selected && (
@@ -139,6 +148,9 @@ interface GridProps {
   cardSize: number;
   selected: ReadonlySet<string>;
   dismissed: ReadonlySet<string>;
+  sort: SortKey;
+  // The slider value when the matching sort is active, else a constant, so other sorts never redraw cards on a slider step.
+  footerBound: number;
   focusIndex: number;
   reveal: Reveal | null;
   bandAllSelected: (row: Extract<Row, { type: "band" }>) => boolean;
@@ -257,6 +269,8 @@ export default function CandidateGrid(props: GridProps) {
                         size={size}
                         image={image}
                         compact={density === "small"}
+                        sort={props.sort}
+                        footerBound={props.footerBound}
                         selected={props.selected.has(candidate.id)}
                         dismissed={props.dismissed.has(candidate.id)}
                         focused={index === focusIndex}

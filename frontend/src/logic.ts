@@ -5,7 +5,7 @@ export const IMMICH_DEFAULT_DISTANCE = 0.3;
 export const DEFAULT_SLIDER = 0.4;
 
 export type KindFilter = "both" | "person" | "face";
-export type SortKey = "distance" | "faces" | "date";
+export type SortKey = "distance" | "matching" | "companions" | "faces" | "date";
 
 export interface Filters {
   kind: KindFilter;
@@ -45,15 +45,47 @@ export function filterCandidates(candidates: readonly Candidate[], filters: Filt
   );
 }
 
-// Ties break on id so the order is stable across renders.
-export function sortCandidates(candidates: readonly Candidate[], sort: SortKey): Candidate[] {
-  const compare: Record<SortKey, (a: Candidate, b: Candidate) => number> = {
-    distance: (a, b) => a.best_distance - b.best_distance,
-    faces: (a, b) => b.face_count - a.face_count || a.best_distance - b.best_distance,
-    date: (a, b) => b.photo_date.localeCompare(a.photo_date) || a.best_distance - b.best_distance,
+// How many of a candidate's in-cap faces lie at or below the slider value. The distances ascend, so a binary search finds it.
+export function matchingCount(candidate: Candidate, maxDistance: number): number {
+  const distances = candidate.in_cap_distances;
+  const limit = maxDistance + 1e-9;
+  let low = 0;
+  let high = distances.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (distances[middle] <= limit) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+// What a card's footer shows for the active sort: the value it orders by. Distance has its own badge, so it shows nothing.
+export function sortLabel(candidate: Candidate, sort: SortKey, maxDistance: number): string | null {
+  if (sort === "matching") return `${matchingCount(candidate, maxDistance)} matching`;
+  if (sort === "companions") return `${candidate.known_companions} known`;
+  if (sort === "faces") return `${candidate.face_count} ${candidate.face_count === 1 ? "face" : "faces"}`;
+  if (sort === "date") return candidate.photo_date.slice(0, 10);
+  return null;
+}
+
+// Ties break on best distance, then id, so the order is stable across renders.
+// Only the matching sort reads maxDistance. It sorts by counts computed once per call, so a slider step stays cheap.
+export function sortCandidates(candidates: readonly Candidate[], sort: SortKey, maxDistance = Number.POSITIVE_INFINITY): Candidate[] {
+  const byDistance = (a: Candidate, b: Candidate) => a.best_distance - b.best_distance;
+  const finish = (a: Candidate, b: Candidate) => a.id.localeCompare(b.id);
+  if (sort === "matching") {
+    const counts = new Map<Candidate, number>();
+    for (const candidate of candidates) counts.set(candidate, matchingCount(candidate, maxDistance));
+    return [...candidates].sort((a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0) || byDistance(a, b) || finish(a, b));
+  }
+  const compare: Record<Exclude<SortKey, "matching">, (a: Candidate, b: Candidate) => number> = {
+    distance: byDistance,
+    companions: (a, b) => b.known_companions - a.known_companions || byDistance(a, b),
+    faces: (a, b) => b.face_count - a.face_count || byDistance(a, b),
+    date: (a, b) => b.photo_date.localeCompare(a.photo_date) || byDistance(a, b),
   };
   const order = compare[sort];
-  return [...candidates].sort((a, b) => order(a, b) || a.id.localeCompare(b.id));
+  return [...candidates].sort((a, b) => order(a, b) || finish(a, b));
 }
 
 // Rows index into the visible list, which is already in grid order.
