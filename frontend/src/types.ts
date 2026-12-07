@@ -132,6 +132,18 @@ export interface PeoplePage {
   people: Person[];
 }
 
+export type NamedFilter = "all" | "named" | "unnamed";
+export type PeopleSort = "name" | "faces";
+
+// What the people browser asks /api/people for. Every field shapes the answer, so any change starts a new listing.
+export interface PeopleQuery {
+  q: string;
+  named: NamedFilter;
+  hidden: boolean;
+  minFaces: number;
+  sort: PeopleSort;
+}
+
 export type Box = [number, number, number, number];
 
 export interface Candidate {

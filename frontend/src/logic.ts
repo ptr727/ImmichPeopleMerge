@@ -114,6 +114,14 @@ export function buildRows(visible: readonly Candidate[], sort: SortKey, columns:
   return rows;
 }
 
+// Rows of plain cards with no band headers, for a grid whose items are not candidates.
+export function cardRows(count: number, columns: number): Row[] {
+  const perRow = Math.max(1, columns);
+  const rows: Row[] = [];
+  for (let first = 0; first < count; first += perRow) rows.push({ type: "cards", first, last: Math.min(count - 1, first + perRow - 1) });
+  return rows;
+}
+
 export function columnsFor(width: number, cardSize: number, gap: number): number {
   return Math.max(1, Math.floor((width + gap) / (cardSize + gap)));
 }

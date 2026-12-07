@@ -1,14 +1,21 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { getJson, isAbort, messageOf } from "./api";
 import { isCurrentResponse } from "./logic";
-import type { CandidatesResponse, StoreStatus } from "./types";
+import { PEOPLE_PAGE, missingPages, pagesForRange, peopleUrl, queryKey } from "./people";
+import type { CandidatesResponse, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
 
 export const STORE_POLL_MS = 1500;
 
 export interface StoreState {
   data: StoreStatus | null;
   error: string | null;
+  // A refresh request is in flight.
+  refreshing: boolean;
+  // A cancel of the load was sent and the store has not reported cancelled yet.
+  cancelling: boolean;
   refresh: () => void;
+  cancelRefresh: () => void;
+  cancelLoad: () => void;
 }
 
 // Polling stops once the store is ready, because a ready store only changes through an explicit refresh.
@@ -38,8 +45,16 @@ export function useStore(): StoreState {
     };
   }, [settled, round]);
 
+  const [refreshing, setRefreshing] = useState(false);
+  const [cancelSent, setCancelSent] = useState(false);
+  const refreshAbort = useRef<AbortController | null>(null);
+
   const refresh = useCallback(() => {
-    fetch("/api/refresh", { method: "POST" })
+    const controller = new AbortController();
+    refreshAbort.current = controller;
+    setRefreshing(true);
+    setCancelSent(false);
+    fetch("/api/refresh", { method: "POST", signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error(`Refresh failed with HTTP ${response.status}`);
         return response.json() as Promise<StoreStatus>;
@@ -49,11 +64,35 @@ export function useStore(): StoreState {
           setState({ data, error: null });
           setRound((previous) => previous + 1);
         },
-        (error: unknown) => setState((previous) => ({ data: previous.data, error: messageOf(error) })),
-      );
+        (error: unknown) => {
+          if (!isAbort(error)) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        },
+      )
+      .finally(() => {
+        if (refreshAbort.current === controller) setRefreshing(false);
+      });
   }, []);
 
-  return { data: state.data, error: state.error, refresh };
+  // The server may already have the refresh. Cancelling only stops waiting for its answer, and the poll reports the state.
+  const cancelRefresh = useCallback(() => {
+    refreshAbort.current?.abort();
+    refreshAbort.current = null;
+    setRefreshing(false);
+    setRound((previous) => previous + 1);
+  }, []);
+
+  const cancelLoad = useCallback(() => {
+    setCancelSent(true);
+    fetch("/api/store/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+      .then((response) => {
+        // A 409 means the load already ended, which the poll shows.
+        if (!response.ok && response.status !== 409) throw new Error(`Cancel failed with HTTP ${response.status}`);
+      })
+      .catch((error: unknown) => setState((previous) => ({ data: previous.data, error: messageOf(error) })));
+  }, []);
+
+  const cancelling = cancelSent && state.data?.state === "loading";
+  return { data: state.data, error: state.error, refreshing, cancelling, refresh, cancelRefresh, cancelLoad };
 }
 
 export interface CandidatesState {
@@ -219,4 +258,74 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>): void {
       if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
     };
   }, [ref]);
+}
+
+interface Listing {
+  key: string;
+  total: number | null;
+  pages: Map<number, Person[]>;
+  error: string | null;
+}
+
+const emptyListing = (key: string): Listing => ({ key, total: null, pages: new Map(), error: null });
+
+export interface PeopleListing {
+  total: number | null;
+  pages: ReadonlyMap<number, readonly Person[]>;
+  error: string | null;
+  // Fetches the pages holding items first to last, and `ahead` items beyond each end, that are not loaded yet.
+  ensure: (first: number, last: number, ahead?: number) => void;
+}
+
+// A listing for one query, loaded page by page. A new query starts over, and its first page gives the total.
+export function usePeople(query: PeopleQuery): PeopleListing {
+  const key = queryKey(query);
+  const [state, setState] = useState<Listing>(() => emptyListing(""));
+  const inflight = useRef(new Set<number>());
+  const abort = useRef<AbortController | null>(null);
+  const latest = useRef({ key, query });
+  useEffect(() => {
+    latest.current = { key, query };
+  });
+
+  const fetchPage = useCallback((page: number, forKey: string, forQuery: PeopleQuery, signal: AbortSignal) => {
+    inflight.current.add(page);
+    getJson<PeoplePage>(peopleUrl(forQuery, page * PEOPLE_PAGE, PEOPLE_PAGE), signal)
+      .then(
+        (data) =>
+          setState((previous) => {
+            // An answer for a query that is no longer current belongs to nothing.
+            if (forKey !== latest.current.key) return previous;
+            const base = previous.key === forKey ? previous : emptyListing(forKey);
+            return { key: forKey, total: data.total, pages: new Map(base.pages).set(page, data.people), error: null };
+          }),
+        (error: unknown) => {
+          if (isAbort(error) || forKey !== latest.current.key) return;
+          setState((previous) => ({ ...(previous.key === forKey ? previous : emptyListing(forKey)), error: messageOf(error) }));
+        },
+      )
+      .finally(() => inflight.current.delete(page));
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    abort.current = controller;
+    inflight.current = new Set();
+    fetchPage(0, latest.current.key, latest.current.query, controller.signal);
+    return () => controller.abort();
+  }, [key, fetchPage]);
+
+  const current = state.key === key ? state : emptyListing(key);
+  const { total, pages } = current;
+  const ensure = useCallback(
+    (first: number, last: number, ahead = 0) => {
+      const controller = abort.current;
+      if (total === null || controller === null) return;
+      for (const page of missingPages(pagesForRange(first, last, total, ahead), pages, inflight.current)) {
+        fetchPage(page, latest.current.key, latest.current.query, controller.signal);
+      }
+    },
+    [total, pages, fetchPage],
+  );
+  return { total, pages, error: current.error, ensure };
 }

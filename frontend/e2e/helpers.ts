@@ -41,3 +41,25 @@ export async function useTheme(page: Page, theme: "dark" | "light"): Promise<voi
 }
 
 export const cards = (page: Page) => page.locator('[role="gridcell"][data-index]');
+
+// The people browser's cards. Candidate cards have a data-candidate-id, and these have a data-person-id.
+export const personCards = (page: Page) => page.locator('[data-testid="people-grid"] [data-person-id]');
+
+export async function openBrowser(page: Page, base: string): Promise<void> {
+  await page.goto(`${base}/#/`);
+  await personCards(page).first().waitFor();
+}
+
+// Reveals a card's actions by hovering it, then returns the action button by its visible role name.
+export async function personAction(page: Page, personId: string, action: "add" | "unknown") {
+  const card = page.locator(`[data-person-id="${personId}"]`).locator("xpath=..");
+  await card.hover();
+  return card.getByRole("button", { name: action === "add" ? /^Add faces to/ : /^Tag unknown faces as/ });
+}
+
+export async function chipState(page: Page): Promise<{ unnamedOnly: string | null; kind: string | null }> {
+  return {
+    unnamedOnly: await page.getByRole("button", { name: "Unnamed only" }).getAttribute("aria-pressed"),
+    kind: await page.getByRole("radiogroup", { name: "Show" }).getByRole("radio", { checked: true }).textContent(),
+  };
+}

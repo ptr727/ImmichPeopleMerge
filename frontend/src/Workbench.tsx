@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import AnchorPicker from "./AnchorPicker";
+import Busy from "./Busy";
 import CandidateGrid, { DENSITIES, GAP, PAD, type Density, type Reveal } from "./CandidateGrid";
 import DistanceSlider from "./DistanceSlider";
-import { CheckIcon, PanelIcon } from "./icons";
+import { Chip, Segmented, chip } from "./controls";
+import { faceUrl } from "./api";
+import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
+import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
+import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
 import { clearJsonCache, useCandidates, useJson, useSize, useStore } from "./hooks";
@@ -62,23 +66,33 @@ const emptySelection = (owner: CandidatesResponse | null): Selection => ({
 
 const nameOf = (person: Person | null): string => (person ? person.name || "Unnamed" : "...");
 
-export function readAnchor(): string | null {
-  const query = window.location.hash.split("?")[1] ?? "";
-  return new URLSearchParams(query).get("anchor");
+export function readRoute(): { anchor: string | null; mode: OpenMode } {
+  const params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
+  return { anchor: params.get("anchor"), mode: modeFrom(params.get("mode")) };
 }
 
-function useAnchorParam(): [string | null, (id: string) => void] {
-  const [anchor, setAnchor] = useState<string | null>(readAnchor);
+interface Route {
+  anchor: string | null;
+  mode: OpenMode;
+  open: (id: string, mode: OpenMode) => void;
+  close: () => void;
+}
+
+// The anchor and its preset live in the URL hash, so a reload keeps them. Opening and closing add history entries.
+function useRoute(): Route {
+  const [route, setRoute] = useState(readRoute);
   useEffect(() => {
-    const onChange = () => setAnchor(readAnchor());
+    const onChange = () => setRoute(readRoute());
     window.addEventListener("hashchange", onChange);
     return () => window.removeEventListener("hashchange", onChange);
   }, []);
-  const choose = useCallback((id: string) => {
-    window.history.replaceState(null, "", `#/?anchor=${encodeURIComponent(id)}`);
-    setAnchor(id);
+  const go = useCallback((hash: string) => {
+    window.history.pushState(null, "", hash);
+    setRoute(readRoute());
   }, []);
-  return [anchor, choose];
+  const open = useCallback((id: string, mode: OpenMode) => go(workbenchHash(id, mode)), [go]);
+  const close = useCallback(() => go(workbenchHash(null)), [go]);
+  return { ...route, open, close };
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -95,90 +109,32 @@ export function mergeLabel(chosen: readonly Candidate[], anchorName: string): st
   return `Merge ${what} → ${anchorName}`;
 }
 
-const chip =
-  "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-sm font-medium focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none";
-
-function Chip({ pressed, onClick, children }: { pressed: boolean; onClick: () => void; children: string }) {
-  return (
-    <button
-      type="button"
-      aria-pressed={pressed}
-      onClick={onClick}
-      className={`${chip} ${pressed ? "border-accent bg-raised text-fg" : "border-line text-muted hover:bg-raised"}`}
-    >
-      {pressed && <CheckIcon />}
-      {children}
-    </button>
-  );
-}
-
-function Segmented<T extends string>({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: T;
-  options: { value: T; label: string; title?: string }[];
-  onChange: (value: T) => void;
-}) {
-  return (
-    <div role="radiogroup" aria-label={label} className="inline-flex overflow-hidden rounded-full border border-line">
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          role="radio"
-          aria-checked={option.value === value}
-          aria-label={option.title}
-          title={option.title}
-          onClick={() => onChange(option.value)}
-          className={`h-8 px-3 text-sm font-medium focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none focus-visible:ring-inset ${
-            option.value === value ? "bg-raised text-fg underline decoration-2 underline-offset-4" : "text-muted hover:bg-raised"
-          }`}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function SkeletonGrid({ columns, size }: { columns: number; size: number }) {
-  return (
-    <div
-      className="grid h-full content-start overflow-hidden p-3"
-      style={{ gap: GAP, gridTemplateColumns: `repeat(${columns}, ${size}px)`, gridAutoRows: size }}
-      aria-hidden="true"
-      data-testid="grid-skeleton"
-    >
-      {Array.from({ length: columns * 15 }, (_, index) => (
-        <div key={index} className="skeleton rounded-md" />
-      ))}
-    </div>
-  );
-}
-
-interface ReadyProps {
+interface AnchorViewProps {
   status: Status | null;
+  anchorId: string;
+  mode: OpenMode;
+  // Back to the people browser, abandoning a search that is still running.
+  onChangePerson: () => void;
 }
 
-function Ready({ status }: ReadyProps) {
-  const [anchorId, chooseAnchor] = useAnchorParam();
+function AnchorView({ status, anchorId, mode, onChangePerson }: AnchorViewProps) {
   const fetched = useCandidates(anchorId);
   const { error, loading, retry } = fetched;
-  // With no anchor in the URL the old grid is not shown, whatever the hook still holds.
-  const data = anchorId === null ? null : fetched.data;
-  // The picker follows the URL, and everything tied to the grid follows the result that the grid shows.
+  const data = fetched.data;
+  // The header follows the URL, and everything tied to the grid follows the result that the grid shows.
   const resultAnchor = data?.anchor_id ?? null;
-  const pending = useJson<Person>(anchorId ? `/api/people/${encodeURIComponent(anchorId)}` : null).data;
+  const pending = useJson<Person>(`/api/people/${encodeURIComponent(anchorId)}`).data;
   const anchor = useJson<Person>(resultAnchor ? `/api/people/${encodeURIComponent(resultAnchor)}` : null).data;
   const mismatch = data !== null && anchorId !== resultAnchor;
   const externalUrl = status?.immich.external_url ?? null;
 
-  const [kind, setKind] = useState<KindFilter>("both");
-  const [unnamedOnly, setUnnamedOnly] = useState(true);
+  // The chips start at the preset the person card chose, and a new anchor or preset starts them again.
+  const presetKey = `${anchorId}|${mode}`;
+  const [chips, setChips] = useState<{ key: string; kind: KindFilter; unnamedOnly: boolean }>({ key: presetKey, kind: "both", unnamedOnly: mode === "unknown" });
+  const live = chips.key === presetKey ? chips : { key: presetKey, kind: "both" as KindFilter, unnamedOnly: mode === "unknown" };
+  const { kind, unnamedOnly } = live;
+  const setKind = (value: KindFilter) => setChips({ ...live, kind: value });
+  const setUnnamedOnly = (update: (previous: boolean) => boolean) => setChips({ ...live, unnamedOnly: update(live.unnamedOnly) });
   const [includeHidden, setIncludeHidden] = useState(true);
   const [minFaces, setMinFaces] = useState(1);
   const [sort, setSort] = useState<SortKey>("distance");
@@ -207,7 +163,9 @@ function Ready({ status }: ReadyProps) {
     () => ({ kind, unnamedOnly, includeHidden, minFaces, maxDistance: Number.POSITIVE_INFINITY }),
     [kind, unnamedOnly, includeHidden, minFaces],
   );
-  const sorted = useMemo(() => (data ? sortCandidates(data.candidates, sort) : []), [data, sort]);
+  // Only the matching sort follows the slider, so every other sort is computed once per result.
+  const sortBound = sort === "matching" ? sliderValue : Number.POSITIVE_INFINITY;
+  const sorted = useMemo(() => (data ? sortCandidates(data.candidates, sort, sortBound) : []), [data, sort, sortBound]);
   const bins = useMemo(
     () => (data ? histogram(filterCandidates(data.candidates, chipFilters), bounds.min, bounds.max) : EMPTY_BINS),
     [data, chipFilters, bounds],
@@ -468,7 +426,18 @@ function Ready({ status }: ReadyProps) {
     <div className="flex h-full min-h-0 flex-col">
       <div className="space-y-2 border-b border-line bg-panel px-3 py-2">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
-          <AnchorPicker key={anchorId ?? "none"} anchor={pending} loading={loading} onPick={(person) => chooseAnchor(person.id)} openInitially={anchorId === null} />
+          <div className="flex items-center gap-2" data-testid="anchor-identity">
+            {pending !== null && (
+              <img src={faceUrl(pending.thumbnail_face_id, 160)} alt="" width={32} height={32} className="h-8 w-8 shrink-0 rounded object-cover ring-1 ring-line" />
+            )}
+            <span className="max-w-56 truncate text-sm font-medium" title={nameOf(pending)}>
+              {nameOf(pending)}
+            </span>
+            {pending !== null && <span className="text-xs text-muted tabular-nums">{number.format(pending.face_count)} faces</span>}
+            <button type="button" onClick={onChangePerson} className={`${chip} border-line text-fg hover:bg-raised`}>
+              Change person
+            </button>
+          </div>
           <Segmented
             label="Show"
             value={kind}
@@ -503,6 +472,8 @@ function Ready({ status }: ReadyProps) {
               className="h-8 rounded border border-line bg-surface px-2 text-sm focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
             >
               <option value="distance">Distance</option>
+              <option value="matching">Matching faces</option>
+              <option value="companions">Known people in photo</option>
               <option value="faces">Face count</option>
               <option value="date">Date</option>
             </select>
@@ -560,16 +531,12 @@ function Ready({ status }: ReadyProps) {
       <div ref={bodyRef} className="flex min-h-0 flex-1">
         <div className="relative min-w-0 flex-1" data-anchor={data?.anchor_id ?? ""}>
           <div className="absolute inset-0">
-            {!dataReady && anchorId === null && (
-              <div className="flex h-full items-center justify-center p-6 text-center" data-testid="no-anchor">
-                <div className="max-w-sm space-y-1">
-                  <h2 className="text-lg font-semibold">Choose an anchor person</h2>
-                  <p className="text-sm text-muted">Candidates are the people and loose faces that resemble the anchor, closest first.</p>
-                </div>
+            {!dataReady && !error && (
+              <div className="flex h-full items-center justify-center p-6" data-testid="candidates-busy">
+                <Busy label={`Finding candidates for ${nameOf(pending)}`} onCancel={onChangePerson} />
               </div>
             )}
-            {!dataReady && anchorId !== null && !error && <SkeletonGrid columns={columns} size={stretched} />}
-            {!dataReady && anchorId !== null && error && (
+            {!dataReady && error && (
               <div className="flex h-full items-center justify-center p-6">
                 <div role="alert" className="max-w-md space-y-3 rounded-lg border border-bad-fg bg-bad-bg p-4 text-sm text-bad-fg" data-testid="candidates-error">
                   <p className="font-semibold">Candidates could not be loaded</p>
@@ -615,6 +582,8 @@ function Ready({ status }: ReadyProps) {
                 cardSize={stretched}
                 selected={scoped.selected}
                 dismissed={scoped.dismissed}
+                sort={sort}
+                footerBound={sort === "matching" ? sliderValue : 0}
                 focusIndex={focusIndex}
                 reveal={reveal}
                 bandAllSelected={bandAllSelected}
@@ -627,11 +596,11 @@ function Ready({ status }: ReadyProps) {
             )}
             {dataReady && loading && (
               <div className="pointer-events-none absolute inset-x-0 top-0 z-10" data-testid="anchor-notice">
-                <div className="h-1 overflow-hidden bg-raised" role="progressbar" aria-label="Loading candidates">
-                  <div className="indeterminate h-full w-1/3 bg-accent" />
+                <div className="pointer-events-auto m-3 inline-block rounded border border-line bg-panel px-3 py-2 shadow">
+                  <Busy label={`Finding candidates for ${nameOf(pending)}`} onCancel={onChangePerson} />
                 </div>
                 {mismatch && (
-                  <p className="mx-3 mt-2 inline-block rounded border border-line bg-panel px-3 py-1 text-sm shadow">
+                  <p className="mx-3 inline-block rounded border border-line bg-panel px-3 py-1 text-sm shadow">
                     Showing results for <strong>{nameOf(anchor)}</strong>, loading <strong>{nameOf(pending)}</strong>
                   </p>
                 )}
@@ -680,7 +649,7 @@ function Ready({ status }: ReadyProps) {
             />
             <aside aria-label="Inspector" className="shrink-0 overflow-y-auto bg-panel" style={{ width: `${fraction * 100}%` }} data-testid="inspector-panel">
               {resultAnchor !== null && (
-                <Inspector candidate={inspected} anchor={anchor} anchorId={resultAnchor} externalUrl={externalUrl} onOpenLightbox={() => setLightbox({ zoomed: true })} />
+                <Inspector candidate={inspected} anchor={anchor} anchorId={resultAnchor} externalUrl={externalUrl} maxDistance={sliderValue} onOpenLightbox={() => setLightbox({ zoomed: true })} />
               )}
               {resultAnchor === null && (
                 <p className="p-6 text-center text-sm text-muted" data-testid="inspector-empty">
@@ -711,6 +680,18 @@ function Ready({ status }: ReadyProps) {
   );
 }
 
+interface ReadyProps {
+  status: Status | null;
+}
+
+function Ready({ status }: ReadyProps) {
+  const route = useRoute();
+  const browser = usePeopleBrowser();
+  const { anchor, mode, open, close } = route;
+  if (anchor === null) return <PeopleBrowser session={browser} onOpen={(person, preset) => open(person.id, preset)} />;
+  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} />;
+}
+
 export default function Workbench({ status }: { status: Status | null }) {
   const store = useStore();
   const ready = store.data?.state === "ready";
@@ -723,10 +704,13 @@ export default function Workbench({ status }: { status: Status | null }) {
         store={store.data}
         fetchError={store.error}
         expectedFaces={status?.database.counts.faces ?? null}
+        refreshing={store.refreshing}
+        cancelling={store.cancelling}
         onRetry={store.refresh}
+        onCancelRefresh={store.cancelRefresh}
+        onCancelLoad={store.cancelLoad}
       />
     );
   }
   return <Ready status={status} />;
 }
-

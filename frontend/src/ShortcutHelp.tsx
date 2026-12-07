@@ -1,6 +1,14 @@
 import { useRef } from "react";
 import { useFocusTrap } from "./hooks";
 
+const browserKeys: [string, string][] = [
+  ["Arrows", "Move focus between people"],
+  ["Enter", "Add faces: open the workbench with every candidate"],
+  ["U", "Tag unknown faces: open it with Unnamed only on"],
+  ["/", "Focus the search box"],
+  ["?", "Show this help"],
+];
+
 const keys: [string, string][] = [
   ["Arrows", "Move focus"],
   ["Space", "Toggle selection"],
@@ -14,7 +22,24 @@ const keys: [string, string][] = [
   ["?", "Show this help"],
 ];
 
-export default function ShortcutHelp({ onClose }: { onClose: () => void }) {
+function KeyTable({ title, rows }: { title: string; rows: [string, string][] }) {
+  return (
+    <table className="w-full text-sm" aria-label={title}>
+      <tbody>
+        {rows.map(([key, action]) => (
+          <tr key={key} className="border-t border-line">
+            <th scope="row" className="w-56 py-1.5 pr-3 text-left align-top font-medium">
+              <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs">{key}</kbd>
+            </th>
+            <td className="py-1.5 text-muted">{action}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+export default function ShortcutHelp({ onClose, browser = false }: { onClose: () => void; browser?: boolean }) {
   const dialog = useRef<HTMLDivElement>(null);
   useFocusTrap(dialog);
   return (
@@ -40,19 +65,9 @@ export default function ShortcutHelp({ onClose }: { onClose: () => void }) {
             Close
           </button>
         </div>
-        <table className="w-full text-sm">
-          <tbody>
-            {keys.map(([key, action]) => (
-              <tr key={key} className="border-t border-line">
-                <th scope="row" className="w-56 py-1.5 pr-3 text-left align-top font-medium">
-                  <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs">{key}</kbd>
-                </th>
-                <td className="py-1.5 text-muted">{action}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <p className="mt-3 text-xs text-muted">Merging, and its M shortcut, arrives in a later phase.</p>
+        <KeyTable title={browser ? "People browser" : "Workbench"} rows={browser ? browserKeys : keys} />
+        {!browser && <p className="mt-3 text-xs text-muted">Merging, and its M shortcut, arrives in a later phase.</p>}
+        {browser && <p className="mt-3 text-xs text-muted">Change person in the workbench header comes back here, to the same place.</p>}
       </div>
     </div>
   );

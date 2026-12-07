@@ -1,6 +1,6 @@
 import { test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT, SMALL } from "./env";
-import { cards, pickAnchor, useTheme } from "./helpers";
+import { cards, openBrowser, personCards, pickAnchor, useTheme } from "./helpers";
 
 const sizes = [
   { name: "1280x720", width: 1280, height: 720 },
@@ -80,23 +80,41 @@ for (const size of sizes) {
       await page.unroute("**/api/store");
 
       const anchor = await pickAnchor(BASE, 400);
-      await page.goto(`${BASE}/#/`);
-      await page.getByTestId("no-anchor").waitFor();
+      await openBrowser(page, BASE);
+      for (const [label, name] of [
+        ["Small cards", "small"],
+        ["Medium cards", "medium"],
+        ["Large cards", "large"],
+      ] as const) {
+        await page.getByRole("radio", { name: label }).click();
+        await settle(page);
+        await take(`04-people-browser-${name}`);
+      }
+      await page.getByRole("radio", { name: "Medium cards" }).click();
+      await personCards(page).nth(1).focus();
       await settle(page);
-      await take("04-no-anchor");
+      await take("04-people-card-actions");
 
       await page.route("**/api/candidates?anchor=**", async (route) => {
         await new Promise((resolve) => setTimeout(resolve, 2500));
         await route.continue().catch(() => undefined);
       });
-      await page.goto(`${BASE}/#/?anchor=${anchor}`);
-      await page.getByTestId("grid-skeleton").waitFor();
-      await take("05-loading-skeleton");
+      await page.goto(`${BASE}/#/?anchor=${anchor}&mode=add`);
+      await page.getByTestId("candidates-busy").waitFor();
+      await take("05-busy-search");
       await page.unroute("**/api/candidates?anchor=**");
       await cards(page).first().waitFor();
       await settle(page);
 
       await take("06-populated-grid");
+      await page.getByLabel("Sort").selectOption("matching");
+      await settle(page);
+      await take("06-sort-matching");
+      await page.getByLabel("Sort").selectOption("companions");
+      await settle(page);
+      await take("06-sort-companions");
+      await page.getByLabel("Sort").selectOption("distance");
+      await settle(page);
       for (const [index, fraction] of [0.25, 0.5, 1].entries()) {
         await setSlider(page, fraction);
         await take(`07-slider-${index + 1}`);
@@ -127,11 +145,10 @@ for (const size of sizes) {
       await take("12-shortcut-help");
       await page.keyboard.press("Escape");
 
-      await page.getByRole("button", { name: /Anchor/ }).click();
-      await page.getByRole("option").first().waitFor();
+      await page.getByRole("button", { name: "Change person" }).click();
+      await personCards(page).first().waitFor();
       await settle(page);
-      await take("13-anchor-picker");
-      await page.keyboard.press("Escape");
+      await take("13-change-person-browser");
 
       await page.route("**/api/candidates?anchor=**", async (route) => {
         const response = await route.fetch();
@@ -139,7 +156,7 @@ for (const size of sizes) {
         body.candidates = [];
         await route.fulfill({ response, json: body });
       });
-      await page.goto(`${BASE}/#/?anchor=${anchor}`);
+      await page.goto(`${BASE}/#/?anchor=${anchor}&mode=add`);
       await page.reload();
       await page.getByTestId("empty").waitFor();
       await settle(page);
@@ -152,6 +169,13 @@ for (const size of sizes) {
       await settle(page);
       await take("15-candidates-error");
       await page.unroute("**/api/candidates?anchor=**");
+
+      await page.route("**/api/store", (route) => route.fulfill({ json: storeBody("cancelled", null) }));
+      await page.goto(`${SMALL}/#/`);
+      await page.getByText("Loading was cancelled").waitFor();
+      await settle(page);
+      await take("18-store-cancelled");
+      await page.unroute("**/api/store");
 
       await page.goto(`${SMALL}/#/status`);
       await page.getByText("Immich", { exact: true }).first().waitFor();
