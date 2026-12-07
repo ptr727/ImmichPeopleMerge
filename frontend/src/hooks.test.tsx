@@ -66,3 +66,30 @@ describe("useCandidates", () => {
     expect(result.current.error).toBeNull();
   });
 });
+
+describe("useJson after a cache clear", () => {
+  it("fetches again in a child whose parent clears the cache in its effect", async () => {
+    const { clearJsonCache, useJson } = await import("./hooks");
+    const { useEffect } = await import("react");
+    const { render, screen } = await import("@testing-library/react");
+    const fetchMock = vi.fn(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ name: "x" }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    // Warm the cache so the child's first effect finds an answer and skips its fetch.
+    const warm = renderHook(() => useJson<{ name: string }>("/api/warm"));
+    await waitFor(() => expect(warm.result.current.data?.name).toBe("x"));
+    warm.unmount();
+    fetchMock.mockClear();
+
+    function Child() {
+      const state = useJson<{ name: string }>("/api/warm");
+      return <p>{state.loading ? "loading" : (state.data?.name ?? "none")}</p>;
+    }
+    function Parent() {
+      useEffect(() => clearJsonCache(), []);
+      return <Child />;
+    }
+    render(<Parent />);
+    await waitFor(() => expect(screen.getByText("x")).toBeTruthy());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

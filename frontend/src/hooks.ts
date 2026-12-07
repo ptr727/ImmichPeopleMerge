@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { getJson, isAbort, messageOf } from "./api";
 import { isCurrentResponse } from "./logic";
 import type { CandidatesResponse, StoreStatus } from "./types";
@@ -106,11 +106,21 @@ export interface JsonState<T> {
 
 const cache = new Map<string, unknown>();
 const CACHE_LIMIT = 400;
+let epoch = 0;
+const listeners = new Set<() => void>();
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+};
+const currentEpoch = () => epoch;
 
 // Answers for a url are kept, so stepping back to a card shows its inspector at once.
+// A cache clear bumps the epoch, which makes every mounted caller fetch again.
 export function useJson<T>(url: string | null): JsonState<T> {
-  const [state, setState] = useState<{ url: string | null; data: T | null; error: string | null }>({
+  const generation = useSyncExternalStore(subscribe, currentEpoch);
+  const [state, setState] = useState<{ url: string | null; epoch: number; data: T | null; error: string | null }>({
     url: null,
+    epoch: -1,
     data: null,
     error: null,
   });
@@ -122,18 +132,20 @@ export function useJson<T>(url: string | null): JsonState<T> {
       (data) => {
         if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
         cache.set(url, data);
-        setState({ url, data, error: null });
+        setState({ url, epoch: generation, data, error: null });
       },
       (error: unknown) => {
-        if (!isAbort(error)) setState({ url, data: null, error: messageOf(error) });
+        if (!isAbort(error)) setState({ url, epoch: generation, data: null, error: messageOf(error) });
       },
     );
     return () => controller.abort();
-  }, [url]);
+  }, [url, generation]);
 
   if (url === null) return { data: null, error: null, loading: false };
   if (cache.has(url)) return { data: cache.get(url) as T, error: null, loading: false };
-  if (state.url === url) return { data: state.data, error: state.error, loading: state.error === null && state.data === null };
+  if (state.url === url && state.epoch === generation) {
+    return { data: state.data, error: state.error, loading: state.error === null && state.data === null };
+  }
   return { data: null, error: null, loading: true };
 }
 
@@ -167,4 +179,44 @@ export function useSize(element: HTMLElement | null): Size {
 
 export function clearJsonCache(): void {
   cache.clear();
+  epoch += 1;
+  listeners.forEach((listener) => listener());
+}
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])';
+
+// Focuses the overlay on open, keeps Tab inside it, and gives focus back to whatever had it before.
+export function useFocusTrap(ref: RefObject<HTMLElement | null>): void {
+  useEffect(() => {
+    const overlay = ref.current;
+    if (overlay === null) return;
+    const opener = document.activeElement;
+    overlay.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const items = [...overlay.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || active === overlay)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      } else if (!overlay.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+    };
+  }, [ref]);
 }

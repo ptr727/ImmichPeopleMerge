@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
+import { useFocusTrap } from "./hooks";
 
 const keys: [string, string][] = [
   ["Arrows", "Move focus"],
@@ -15,13 +16,7 @@ const keys: [string, string][] = [
 
 export default function ShortcutHelp({ onClose }: { onClose: () => void }) {
   const dialog = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const opener = document.activeElement;
-    dialog.current?.focus();
-    return () => {
-      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
-    };
-  }, []);
+  useFocusTrap(dialog);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6" onClick={onClose}>
       <div

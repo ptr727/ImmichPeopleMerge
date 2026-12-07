@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { assetUrl } from "./api";
 import { CheckIcon } from "./icons";
-import { useJson, useSize } from "./hooks";
+import { useFocusTrap, useJson, useSize } from "./hooks";
 import { boxRect, fitRect, isNamed, zoomTransform } from "./logic";
 import type { AssetFaces, Candidate } from "./types";
 
@@ -29,13 +29,7 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
   const faceRect = target && shown ? boxRect(target.box, target.image_width, target.image_height, shown) : null;
   const transform = zoomed && shown && faceRect ? zoomTransform(size, shown, faceRect) : { scale: 1, x: 0, y: 0 };
 
-  useEffect(() => {
-    const opener = document.activeElement;
-    dialog.current?.focus();
-    return () => {
-      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
-    };
-  }, []);
+  useFocusTrap(dialog);
 
   const name = candidate.kind === "face" ? "Loose face" : isNamed(candidate) ? (candidate.name ?? "") : "Unnamed person";
   const button =
