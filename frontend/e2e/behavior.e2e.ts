@@ -30,20 +30,26 @@ async function currentValue(page: Page): Promise<number> {
 test("dragging the slider issues no candidate request and never empties the grid", async ({ page }) => {
   const anchor = await pickAnchor();
   let candidateRequests = 0;
+  const apiDuringDrag: string[] = [];
+  let dragging = false;
   page.on("request", (request) => {
     if (request.url().includes("/api/candidates")) candidateRequests += 1;
+    if (dragging && request.url().includes("/api/")) apiDuringDrag.push(request.url());
   });
   await openWorkbench(page, BASE, anchor);
+  await page.waitForLoadState("networkidle");
   expect(candidateRequests).toBe(1);
 
   await page.evaluate(() => {
-    const samples = { min: Number.POSITIVE_INFINITY, emptyPanels: 0, count: 0 };
+    const samples = { min: Number.POSITIVE_INFINITY, emptyPanels: 0, count: 0, counts: [] as string[] };
     (window as unknown as { __samples: typeof samples }).__samples = samples;
     const sample = () => {
       const visible = document.querySelectorAll('[role="gridcell"][data-index]').length;
       samples.min = Math.min(samples.min, visible);
       samples.count += 1;
       if (document.querySelector('[data-testid="filtered-away"], [data-testid="empty"]')) samples.emptyPanels += 1;
+      const text = document.querySelector('[data-testid="candidate-count"]')?.textContent ?? "";
+      if (!samples.counts.includes(text)) samples.counts.push(text);
     };
     new MutationObserver(sample).observe(document.body, { childList: true, subtree: true, characterData: true });
     setInterval(sample, 5);
@@ -54,6 +60,7 @@ test("dragging the slider issues no candidate request and never empties the grid
   const start = await currentValue(page);
   await page.mouse.move(thumbX(t, start), t.y);
   await page.mouse.down();
+  dragging = true;
   const upper = Math.min(t.max, start + 0.15);
   const lower = Math.max(start - 0.08, t.min);
   for (const value of [upper, lower, upper, start]) {
@@ -63,8 +70,14 @@ test("dragging the slider issues no candidate request and never empties the grid
     }
   }
   await page.mouse.up();
+  dragging = false;
 
-  const samples = await page.evaluate(() => (window as unknown as { __samples: { min: number; emptyPanels: number; count: number } }).__samples);
+  const samples = await page.evaluate(
+    () => (window as unknown as { __samples: { min: number; emptyPanels: number; count: number; counts: string[] } }).__samples,
+  );
+  // The drag really moved the thumb and changed what is shown, so the checks below are about a live drag.
+  expect(samples.counts.length).toBeGreaterThan(2);
+  expect(apiDuringDrag).toEqual([]);
   expect(samples.count).toBeGreaterThan(5);
   expect(samples.min).toBeGreaterThan(0);
   expect(samples.emptyPanels).toBe(0);
@@ -88,11 +101,14 @@ test("a delayed response for an earlier anchor never overwrites a later anchor",
   }, second);
   await expect(page.locator("[data-anchor]")).toHaveAttribute("data-anchor", second);
   await cards(page).first().waitFor();
-  const before = await cards(page).first().getAttribute("aria-label");
+  const before = await cards(page).first().getAttribute("data-candidate-id");
   release?.();
   await page.waitForTimeout(1200);
+  // The browser aborts the gated request, so the anchor_id guard itself is covered by the hooks unit test.
   await expect(page.locator("[data-anchor]")).toHaveAttribute("data-anchor", second);
-  expect(await cards(page).first().getAttribute("aria-label")).toBe(before);
+  expect(await cards(page).first().getAttribute("data-candidate-id")).toBe(before);
+  const answer = (await (await fetch(`${BASE}/api/candidates?anchor=${second}`)).json()) as { candidates: { id: string }[] };
+  expect(answer.candidates.map((candidate) => candidate.id)).toContain(before);
 });
 
 test("keyboard navigation, range selection, and band selection work without a pointer", async ({ page }) => {
@@ -132,9 +148,9 @@ test("keyboard navigation, range selection, and band selection work without a po
   await expect(selected).toHaveText(`${count} selected`);
 
   await page.keyboard.press("x");
-  await expect(cards(page).first()).toHaveAttribute("aria-pressed", "false");
+  await expect(cards(page).first()).toHaveAttribute("aria-selected", "false");
   await page.keyboard.press("Space");
-  await expect(cards(page).first()).toHaveAttribute("aria-pressed", "false");
+  await expect(cards(page).first()).toHaveAttribute("aria-selected", "false");
   await page.keyboard.press("x");
 
   await page.keyboard.press("Enter");
@@ -162,9 +178,8 @@ test("moving the pointer from a card to the inspector leaves the inspector uncha
   await page.mouse.move(target.x, target.y);
   await page.waitForTimeout(450);
   const shown = await inspector.getAttribute("data-candidate");
-  const first = await page.locator('[data-index="0"]').getAttribute("aria-label");
-  expect(shown).not.toBeNull();
-  expect(first).not.toBeNull();
+  // The dwell showed card 3 itself, not whatever happened to be focused.
+  expect(shown).toBe(await page.locator('[data-index="3"]').getAttribute("data-candidate-id"));
 
   const other = await centre(5);
   await page.mouse.move(other.x, other.y);
@@ -178,7 +193,117 @@ test("moving the pointer from a card to the inspector leaves the inspector uncha
   const again = await centre(5);
   await page.mouse.move(again.x, again.y);
   await page.waitForTimeout(450);
-  expect(await inspector.getAttribute("data-candidate")).not.toBe(shown);
+  expect(await inspector.getAttribute("data-candidate")).toBe(await page.locator('[data-index="5"]').getAttribute("data-candidate-id"));
+});
+
+test("scrolling under a resting pointer never swaps the inspector", async ({ page }) => {
+  await openWorkbench(page, BASE, await pickAnchor());
+  const box = await page.locator('[data-index="3"]').boundingBox();
+  if (box === null) throw new Error("card 3 is not visible");
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.waitForTimeout(450);
+  const inspector = page.getByTestId("inspector");
+  const shown = await inspector.getAttribute("data-candidate");
+  await page.evaluate(() => {
+    const seen = { enter: 0, move: 0 };
+    (window as unknown as { __seen: typeof seen }).__seen = seen;
+    document.addEventListener("pointerenter", () => (seen.enter += 1), true);
+    document.addEventListener("pointermove", () => (seen.move += 1), true);
+  });
+  await page.mouse.wheel(0, 500);
+  await page.waitForTimeout(700);
+  const seen = await page.evaluate(() => (window as unknown as { __seen: { enter: number; move: number } }).__seen);
+  console.log(`SCROLL UNDER POINTER ${JSON.stringify(seen)}`);
+  expect(await inspector.getAttribute("data-candidate")).toBe(shown);
+});
+
+test("switching A to B to A drops the selection made on A", async ({ page }) => {
+  const [first, second] = await people(BASE, 20).then((list) => list.map((person) => person.id));
+  await openWorkbench(page, BASE, first);
+  await page.locator('[data-index="0"]').focus();
+  await page.keyboard.press("a");
+  expect(await page.getByTestId("selected-count").textContent()).not.toBe("0 selected");
+  for (const next of [second, first]) {
+    await page.evaluate((id) => {
+      window.location.hash = `#/?anchor=${id}`;
+    }, next);
+    await expect(page.locator("[data-anchor]")).toHaveAttribute("data-anchor", next);
+    await cards(page).first().waitFor();
+  }
+  await expect(page.getByTestId("selected-count")).toHaveText("0 selected");
+});
+
+test("the inspector and notice follow the shown result while another anchor loads", async ({ page }) => {
+  const [first, second] = await people(BASE, 20);
+  await openWorkbench(page, BASE, first.id);
+  await page.route("**/api/candidates?anchor=**", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    await route.continue().catch(() => undefined);
+  });
+  await page.evaluate((id) => {
+    window.location.hash = `#/?anchor=${id}`;
+  }, second.id);
+  const notice = page.getByTestId("anchor-notice");
+  await expect(notice).toContainText(`Showing results for ${first.name}`);
+  await expect(notice).toContainText(`loading ${second.name}`);
+  await expect(page.getByTestId("inspector")).toContainText(`Matched ${first.name} face`);
+  await expect(page.locator("[data-anchor]")).toHaveAttribute("data-anchor", second.id);
+  await page.unroute("**/api/candidates?anchor=**");
+  await page.evaluate(() => {
+    window.location.hash = "#/";
+  });
+  await expect(page.getByTestId("no-anchor")).toBeVisible();
+  await expect(page.locator('[role="gridcell"][data-index]')).toHaveCount(0);
+});
+
+test("a Shift range shrinks back when the focus returns", async ({ page }) => {
+  await openWorkbench(page, BASE, await pickAnchor());
+  await page.locator('[data-index="0"]').focus();
+  const selected = page.getByTestId("selected-count");
+  for (const count of [2, 3, 4]) {
+    await page.keyboard.press("Shift+ArrowRight");
+    await expect(selected).toHaveText(`${count} selected`);
+  }
+  await page.keyboard.press("Shift+ArrowLeft");
+  await expect(selected).toHaveText("3 selected");
+  await page.keyboard.press("Shift+ArrowLeft");
+  await expect(selected).toHaveText("2 selected");
+});
+
+test("a focused card the slider hides leaves the inspector and the card keys alone", async ({ page }) => {
+  await openWorkbench(page, BASE, await pickAnchor());
+  const setSlider = (fraction: number) =>
+    page.locator("#distance-slider").evaluate((element, f) => {
+      const input = element as HTMLInputElement;
+      const value = (Number(input.min) + (Number(input.max) - Number(input.min)) * f).toFixed(2);
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, fraction);
+  await setSlider(1);
+  await page.getByTestId("grid").evaluate((element) => (element.scrollTop = element.scrollHeight));
+  await page.waitForTimeout(300);
+  const last = page.locator("[data-index]").last();
+  await last.click();
+  const inspector = page.getByTestId("inspector");
+  await expect(inspector).toBeVisible();
+  const shown = await inspector.getAttribute("data-candidate");
+  await page.waitForLoadState("networkidle");
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/api/")) requests.push(request.url());
+  });
+  await setSlider(0.1);
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Space");
+  await page.keyboard.press("x");
+  await page.keyboard.press("a");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("lightbox")).toBeHidden();
+  await expect(page.getByTestId("selected-count")).toHaveText("0 selected");
+  expect(await inspector.getAttribute("data-candidate")).toBe(shown);
+  expect(requests).toEqual([]);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-index") ?? null)).not.toBeNull();
 });
 
 test.describe("scale", () => {

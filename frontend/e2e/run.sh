@@ -6,14 +6,15 @@
 set -Eeuo pipefail
 
 usage() {
-  cat <<'USAGE'
+    cat <<'USAGE'
 Usage: frontend/e2e/run.sh [options] [-- playwright args]
 
 Options:
-  --out DIR        where screenshots and traces go (default: frontend/test-results)
+  --out DIR        where screenshots and traces go, made absolute (default: frontend/test-results)
   --grep PATTERN   run only the tests whose title matches
   --no-large       skip the large corpus, and with it the scale test
-  --timeout SECS   upper bound for the whole run (default 1500)
+  --timeout SECS   upper bound for the whole run: build, containers, and tests together (default 1500).
+                   The run is stopped and cleaned up when it is exceeded, and the exit status is 124.
   --no-build       reuse frontend/dist instead of building it first
   --help           show this text
 USAGE
@@ -27,44 +28,67 @@ limit=1500
 build=1
 extra=()
 
-while (($#)); do
-  case "$1" in
-    --out)
-      out="$2"
-      shift 2
-      ;;
-    --grep)
-      grep_pattern="$2"
-      shift 2
-      ;;
-    --no-large)
-      use_large=0
-      shift
-      ;;
-    --timeout)
-      limit="$2"
-      shift 2
-      ;;
-    --no-build)
-      build=0
-      shift
-      ;;
-    --help | -h)
-      usage
-      exit 0
-      ;;
-    --)
-      shift
-      extra=("$@")
-      break
-      ;;
-    *)
-      echo "run.sh: unknown argument: $1" >&2
-      usage >&2
-      exit 2
-      ;;
-  esac
+value_of() {
+    if (($# < 2)) || [[ "$2" == --* ]]; then
+        echo "run.sh: $1 needs a value" >&2
+        exit 2
+    fi
+}
+
+# Bounding the whole script from outside covers every step, and the trap below still cleans up on the signal.
+args_copy=("$@")
+for argument in "${args_copy[@]}"; do
+    if [[ "$argument" == --help || "$argument" == -h ]]; then
+        usage
+        exit 0
+    fi
 done
+
+while (($#)); do
+    case "$1" in
+    --out)
+        value_of "$@"
+        out="$(realpath -m -- "$2")"
+        shift 2
+        ;;
+    --grep)
+        value_of "$@"
+        grep_pattern="$2"
+        shift 2
+        ;;
+    --no-large)
+        use_large=0
+        shift
+        ;;
+    --timeout)
+        value_of "$@"
+        limit="$2"
+        shift 2
+        ;;
+    --no-build)
+        build=0
+        shift
+        ;;
+    --help | -h)
+        usage
+        exit 0
+        ;;
+    --)
+        shift
+        extra=("$@")
+        break
+        ;;
+    *)
+        echo "run.sh: unknown argument: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+done
+
+if [[ -z "${E2E_RUN_BOUNDED:-}" ]]; then
+    E2E_RUN_BOUNDED=1 exec timeout "$limit" "${BASH_SOURCE[0]}" "${args_copy[@]}"
+fi
 
 version="$(node -p "require('$root/frontend/package.json').devDependencies['@playwright/test']")"
 playwright_image="mcr.microsoft.com/playwright:v${version}-noble"
@@ -74,56 +98,59 @@ name="ipm-e2e-$(date +%s)-$$"
 containers=()
 
 cleanup() {
-  local status=$?
-  trap - EXIT INT TERM
-  if ((${#containers[@]})); then
-    docker rm -f "${containers[@]}"
-  fi
-  if docker network inspect "$name" >/dev/null 2>&1; then
-    docker network rm "$name"
-  fi
-  echo "--- left over after the run (both lists must be empty)"
-  docker ps -a --filter "network=$name" --format '{{.Names}}'
-  docker network ls --filter "name=$name" --format '{{.Name}}'
-  exit "$status"
+    local status=$?
+    trap - EXIT INT TERM
+    local container
+    for container in "${containers[@]}"; do
+        if docker container inspect "$container" >/dev/null 2>&1; then
+            docker rm -f "$container"
+        fi
+    done
+    if docker network inspect "$name" >/dev/null 2>&1; then
+        docker network rm "$name"
+    fi
+    echo "--- left over after the run (both lists must be empty)"
+    docker ps -a --filter "network=$name" --format '{{.Names}}'
+    docker network ls --filter "name=$name" --format '{{.Name}}'
+    exit "$status"
 }
 trap cleanup EXIT INT TERM
 
 start_stub() {
-  local corpus="$1" memory="$2" container="$name-$1"
-  containers+=("$container")
-  docker run -d --rm --name "$container" --network "$name" \
-    --user "$(id -u):$(id -g)" --memory "$memory" --pids-limit 512 \
-    --tmpfs /tmp:exec,size=1g --tmpfs /venv:exec,size=2g --tmpfs /tool:exec,size=512m \
-    -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv -e UV_LINK_MODE=copy -e UV_PROJECT_ENVIRONMENT=/venv \
-    -e PIP_DISABLE_PIP_VERSION_CHECK=1 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/work/src:/work/tests \
-    -v "$root:/work:ro" -w /work "$python_image" \
-    sh -c "python -m venv /tool && /tool/bin/pip install -q uv==$uv_version \
+    local corpus="$1" memory="$2" container="$name-$1"
+    containers+=("$container")
+    docker run -d --name "$container" --network "$name" \
+        --user "$(id -u):$(id -g)" --memory "$memory" --pids-limit 512 \
+        --tmpfs /tmp:exec,size=1g --tmpfs /venv:exec,size=2g --tmpfs /tool:exec,size=512m \
+        -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv -e UV_LINK_MODE=copy -e UV_PROJECT_ENVIRONMENT=/venv \
+        -e PIP_DISABLE_PIP_VERSION_CHECK=1 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/work/src:/work/tests \
+        -v "$root:/work:ro" -w /work "$python_image" \
+        sh -c "python -m venv /tool && /tool/bin/pip install -q uv==$uv_version \
       && /tool/bin/uv sync -q --frozen --no-dev --no-install-project --python /usr/local/bin/python \
       && exec /venv/bin/python tests/stub_server.py --corpus $corpus --host 0.0.0.0 --stub-port 2283 --app-port 8080 \
         --static-dir frontend/dist" >/dev/null
 }
 
 wait_listening() {
-  local container="$1" waited=0
-  while ((waited < 240)); do
-    if ! docker ps --filter "name=^$container\$" --format '{{.Names}}' | grep -q .; then
-      echo "run.sh: $container exited early:" >&2
-      docker logs "$container" >&2 || true
-      return 1
-    fi
-    if docker logs "$container" 2>&1 | grep -q '^app: '; then
-      return 0
-    fi
-    sleep 1
-    waited=$((waited + 1))
-  done
-  echo "run.sh: $container did not start listening within 240 s" >&2
-  return 1
+    local container="$1" waited=0
+    while ((waited < 240)); do
+        if ! docker ps --filter "name=^$container\$" --format '{{.Names}}' | grep -q .; then
+            echo "run.sh: $container exited early:" >&2
+            docker logs "$container" >&2 || true
+            return 1
+        fi
+        if docker logs "$container" 2>&1 | grep -q '^app: '; then
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo "run.sh: $container did not start listening within 240 s" >&2
+    return 1
 }
 
 if ((build)); then
-  (cd "$root/frontend" && npm run build)
+    (cd "$root/frontend" && npm run build)
 fi
 mkdir -p "$out"
 
@@ -141,8 +168,8 @@ env_args=(-e "E2E_SMALL_URL=http://$name-small:8080" -e E2E_OUT=/out)
 ((use_large)) && env_args+=(-e "E2E_LARGE_URL=http://$name-large:8080")
 
 containers+=("$name-playwright")
-timeout "$limit" docker run --rm --name "$name-playwright" --network "$name" \
-  --user "$(id -u):$(id -g)" --shm-size 1g --memory 8g --pids-limit 2048 \
-  --tmpfs /tmp:exec,size=1g -e HOME=/tmp "${env_args[@]}" \
-  -v "$root/frontend:/work/frontend:ro" -v "$out:/out" -w /work/frontend \
-  "$playwright_image" "${args[@]}"
+docker run --rm --name "$name-playwright" --network "$name" \
+    --user "$(id -u):$(id -g)" --shm-size 1g --memory 8g --pids-limit 2048 \
+    --tmpfs /tmp:exec,size=1g -e HOME=/tmp "${env_args[@]}" \
+    -v "$root/frontend:/work/frontend:ro" -v "$out:/out" -w /work/frontend \
+    "$playwright_image" "${args[@]}"
