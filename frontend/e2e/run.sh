@@ -3,6 +3,12 @@
 #
 # The stub and Playwright each run in a container on a network created for this run and removed after it.
 # Nothing is published to the host and no existing network is joined.
+#
+# Four stubs can run, each its own container with its own library, so a spec that merges never changes another's data:
+#   small      the default stub in dry run, for the specs that change nothing (E2E_SMALL_URL)
+#   large      the large corpus for the scale test and the screenshots (E2E_LARGE_URL)
+#   merge      --live with --merge-delay 1, for the merge specs that start real runs (E2E_MERGE_URL)
+#   mergefail  --live with --merge-fail-positions 2,4, so the second and fourth people of the first anchor fail (E2E_MERGE_FAIL_URL)
 set -Eeuo pipefail
 
 usage() {
@@ -13,6 +19,7 @@ Options:
   --out DIR        where screenshots and traces go, made absolute (default: frontend/test-results)
   --grep PATTERN   run only the tests whose title matches
   --no-large       skip the large corpus, and with it the scale test
+  --no-merge       skip the two live stubs, and with them the merge specs
   --timeout SECS   upper bound for the whole run: build, containers, and tests together (default 1500).
                    The run is stopped and cleaned up when it is exceeded, and the exit status is 124.
   --no-build       reuse frontend/dist instead of building it first
@@ -24,6 +31,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 out="$root/frontend/test-results"
 grep_pattern=""
 use_large=1
+use_merge=1
 limit=1500
 build=1
 extra=()
@@ -58,6 +66,10 @@ while (($#)); do
         ;;
     --no-large)
         use_large=0
+        shift
+        ;;
+    --no-merge)
+        use_merge=0
         shift
         ;;
     --timeout)
@@ -116,8 +128,11 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# start_stub LABEL CORPUS MEMORY [stub_server.py options]: the container is named after the label.
 start_stub() {
-    local corpus="$1" memory="$2" container="$name-$1"
+    local label="$1" corpus="$2" memory="$3"
+    shift 3
+    local container="$name-$label"
     containers+=("$container")
     docker run -d --name "$container" --network "$name" \
         --user "$(id -u):$(id -g)" --memory "$memory" --pids-limit 512 \
@@ -128,7 +143,7 @@ start_stub() {
         sh -c "python -m venv /tool && /tool/bin/pip install -q uv==$uv_version \
       && /tool/bin/uv sync -q --frozen --no-dev --no-install-project --python /usr/local/bin/python \
       && exec /venv/bin/python tests/stub_server.py --corpus $corpus --host 0.0.0.0 --stub-port 2283 --app-port 8080 \
-        --static-dir frontend/dist" >/dev/null
+        --static-dir frontend/dist $*" >/dev/null
 }
 
 wait_listening() {
@@ -155,10 +170,14 @@ fi
 mkdir -p "$out"
 
 docker network create "$name" >/dev/null
-start_stub small 6g
-((use_large)) && start_stub large 16g
+start_stub small small 6g
+((use_large)) && start_stub large large 16g
+((use_merge)) && start_stub merge small 6g --live --merge-delay 1
+((use_merge)) && start_stub mergefail small 6g --live --merge-fail-positions 2,4
 wait_listening "$name-small"
 ((use_large)) && wait_listening "$name-large"
+((use_merge)) && wait_listening "$name-merge"
+((use_merge)) && wait_listening "$name-mergefail"
 
 args=(npx playwright test)
 [[ -n "$grep_pattern" ]] && args+=(--grep "$grep_pattern")
@@ -166,6 +185,9 @@ args+=("${extra[@]}")
 
 env_args=(-e "E2E_SMALL_URL=http://$name-small:8080" -e E2E_OUT=/out)
 ((use_large)) && env_args+=(-e "E2E_LARGE_URL=http://$name-large:8080")
+if ((use_merge)); then
+    env_args+=(-e "E2E_MERGE_URL=http://$name-merge:8080" -e "E2E_MERGE_FAIL_URL=http://$name-mergefail:8080")
+fi
 
 containers+=("$name-playwright")
 docker run --rm --name "$name-playwright" --network "$name" \

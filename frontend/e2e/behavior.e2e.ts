@@ -164,6 +164,12 @@ test("keyboard navigation, range selection, and band selection work without a po
   await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toBeHidden();
+
+  // With nothing open, Esc clears what is still selected and then, with nothing selected, returns to the people browser.
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("people-browser")).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("people-browser")).toBeVisible();
 });
 
 test("moving the pointer from a card to the inspector leaves the inspector unchanged", async ({ page }) => {

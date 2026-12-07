@@ -31,11 +31,13 @@ export async function openWorkbench(page: Page, base: string, anchor: string): P
   await page.locator('[role="gridcell"][data-index]').first().waitFor();
 }
 
-export async function useTheme(page: Page, theme: "dark" | "light"): Promise<void> {
+// `mode.live` is read on every status request, so a test can switch the app between dry run and live while it runs.
+export async function useTheme(page: Page, theme: "dark" | "light", mode: { live: boolean } = { live: false }): Promise<void> {
   await page.route("**/api/status", async (route) => {
     const response = await route.fetch();
     const body = (await response.json()) as { settings: Record<string, unknown> };
     body.settings.theme = theme;
+    if (mode.live) body.settings.dry_run = false;
     await route.fulfill({ response, json: body });
   });
 }
@@ -62,4 +64,77 @@ export async function chipState(page: Page): Promise<{ unnamedOnly: string | nul
     unnamedOnly: await page.getByRole("button", { name: "Unnamed only" }).getAttribute("aria-pressed"),
     kind: await page.getByRole("radiogroup", { name: "Show" }).getByRole("radio", { checked: true }).textContent(),
   };
+}
+
+export interface CandidateSummary {
+  id: string;
+  kind: "person" | "face";
+  name: string | null;
+  is_hidden: boolean;
+  co_occurrence: number;
+  face_count: number;
+  best_distance: number;
+}
+
+export async function candidatesOf(base: string, anchor: string): Promise<CandidateSummary[]> {
+  const response = await fetch(`${base}/api/candidates?anchor=${anchor}`);
+  return ((await response.json()) as { candidates: CandidateSummary[] }).candidates;
+}
+
+// Moves the distance slider to a fraction of its track, which shows every candidate at 1.
+export async function setSlider(page: Page, fraction: number): Promise<void> {
+  await page.locator("#distance-slider").evaluate((element, f) => {
+    const input = element as HTMLInputElement;
+    const value = (Number(input.min) + (Number(input.max) - Number(input.min)) * f).toFixed(2);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, fraction);
+  await page.waitForTimeout(150);
+}
+
+export async function putSetting(base: string, key: string, value: unknown): Promise<void> {
+  const response = await fetch(`${base}/api/settings`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [key]: value }) });
+  if (!response.ok) throw new Error(`PUT /api/settings ${key} answered ${response.status}`);
+}
+
+// Counts the POSTs the page sends to /api/merge itself, never the stop or the polling.
+export function countMergePosts(page: Page): { count: () => number } {
+  let posts = 0;
+  void page.route("**/api/merge", async (route) => {
+    if (route.request().method() === "POST") posts += 1;
+    await route.continue();
+  });
+  return { count: () => posts };
+}
+
+// Clicks the cards of these candidates, which must all be in view.
+export async function selectCards(page: Page, ids: string[]): Promise<void> {
+  for (const id of ids) await page.locator(`[data-candidate-id="${id}"]`).click();
+}
+
+export async function firstPersonId(base: string): Promise<string> {
+  return (await people(base, 1))[0].id;
+}
+
+// Scrolls the grid until the candidate's card is rendered, then clicks it. The grid is virtualized, so a card far down is not in the DOM yet.
+export async function revealAndSelect(page: Page, id: string): Promise<void> {
+  const grid = page.getByTestId("grid");
+  const card = page.locator(`[data-candidate-id="${id}"]`);
+  await grid.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  for (let step = 0; step < 400; step += 1) {
+    await page.waitForTimeout(40);
+    if ((await card.count()) > 0) {
+      await card.click();
+      return;
+    }
+    const stuck = await grid.evaluate((element) => {
+      const before = element.scrollTop;
+      element.scrollTop += element.clientHeight * 0.8;
+      return element.scrollTop === before;
+    });
+    if (stuck) break;
+  }
+  throw new Error(`the card of ${id} never rendered`);
 }
