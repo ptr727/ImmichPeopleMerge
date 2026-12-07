@@ -1,6 +1,6 @@
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
-import { useStatus } from "./useStatus";
+import type { StatusState } from "./useStatus";
 
 const number = new Intl.NumberFormat("en-US");
 
@@ -89,12 +89,11 @@ function ToolCard({ status }: { status: Status }) {
   );
 }
 
-export default function StatusPage() {
-  const { data, error } = useStatus();
+export default function StatusPage({ data, error }: StatusState) {
   return (
     <>
       {error !== null && (
-        <div role="alert" className="mb-4 rounded border border-red-700 bg-red-950 p-3 text-sm text-red-200">
+        <div role="alert" className="mb-4 rounded border border-bad-fg bg-bad-bg p-3 text-sm text-bad-fg">
           {error}
         </div>
       )}

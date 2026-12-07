@@ -1,2 +1,146 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
+
+/* Light values are the base and the dark class overrides them, so a page is themed by one class on the root. */
+:root {
+  --c-surface: #f3f4f6;
+  --c-panel: #ffffff;
+  --c-raised: #e5e8ed;
+  --c-line: #b8bec9;
+  --c-fg: #12151a;
+  --c-muted: #465062;
+  --c-accent: #0a58c2;
+  --c-on-accent: #ffffff;
+  --c-ok-bg: #d6f2e2;
+  --c-ok-fg: #0a5233;
+  --c-warn-bg: #fdecc4;
+  --c-warn-fg: #6a4200;
+  --c-bad-bg: #fde0e0;
+  --c-bad-fg: #8c1111;
+  color-scheme: light;
+}
+
+:root.dark {
+  --c-surface: #0e1014;
+  --c-panel: #171a20;
+  --c-raised: #232831;
+  --c-line: #3c4350;
+  --c-fg: #e9ecf1;
+  --c-muted: #a3adbd;
+  --c-accent: #6cb2ff;
+  --c-on-accent: #04101f;
+  --c-ok-bg: #0f3324;
+  --c-ok-fg: #7fe3b2;
+  --c-warn-bg: #3d2c08;
+  --c-warn-fg: #f6c65f;
+  --c-bad-bg: #3d1315;
+  --c-bad-fg: #ff9d9d;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-surface: var(--c-surface);
+  --color-panel: var(--c-panel);
+  --color-raised: var(--c-raised);
+  --color-line: var(--c-line);
+  --color-fg: var(--c-fg);
+  --color-muted: var(--c-muted);
+  --color-accent: var(--c-accent);
+  --color-on-accent: var(--c-on-accent);
+  --color-ok-bg: var(--c-ok-bg);
+  --color-ok-fg: var(--c-ok-fg);
+  --color-warn-bg: var(--c-warn-bg);
+  --color-warn-fg: var(--c-warn-fg);
+  --color-bad-bg: var(--c-bad-bg);
+  --color-bad-fg: var(--c-bad-fg);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--c-surface);
+  color: var(--c-fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@keyframes pulse-soft {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.skeleton {
+  background: var(--c-raised);
+  animation: pulse-soft 1.6s ease-in-out infinite;
+}
+
+.distance-range {
+  appearance: none;
+  height: 20px;
+  background: transparent;
+  margin: 0;
+  cursor: pointer;
+}
+
+.distance-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--c-line);
+}
+
+.distance-range::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--c-line);
+}
+
+.distance-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 50%;
+  border: 2px solid var(--c-surface);
+  background: var(--c-accent);
+}
+
+.distance-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--c-surface);
+  background: var(--c-accent);
+}
+
+.distance-range:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+.indeterminate {
+  animation: slide 1.4s ease-in-out infinite;
+}

@@ -1,6 +1,6 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import App from "./App";
+import App, { pageFromHash } from "./App";
 import type { Status } from "./types";
 
 const status: Status = {
@@ -34,11 +34,13 @@ const status: Status = {
 
 afterEach(() => {
   cleanup();
+  window.location.hash = "";
   vi.unstubAllGlobals();
 });
 
 describe("Status page", () => {
   it("renders cards from the status endpoint", async () => {
+    window.location.hash = "#/status";
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(status) }));
     render(<App />);
     await waitFor(() => expect(screen.getByText("3.4.2")).toBeTruthy());
@@ -50,8 +52,42 @@ describe("Status page", () => {
   });
 
   it("shows an error banner when the request fails", async () => {
+    window.location.hash = "#/status";
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) }));
     render(<App />);
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("HTTP 502"));
+  });
+});
+
+describe("Routing", () => {
+  it("maps hashes to pages and defaults to the workbench", () => {
+    expect(pageFromHash("")).toBe("workbench");
+    expect(pageFromHash("#/")).toBe("workbench");
+    expect(pageFromHash("#/?anchor=abc")).toBe("workbench");
+    expect(pageFromHash("#/status")).toBe("status");
+    expect(pageFromHash("#/settings")).toBe("settings");
+  });
+
+  it("shows the workbench at the root and applies the theme from the settings", async () => {
+    const light = { ...status, settings: { ...status.settings, theme: "light" as const } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve(
+              url === "/api/store"
+                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 }
+                : light,
+            ),
+        }),
+      ),
+    );
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("The face store is not configured")).toBeTruthy());
+    expect(screen.getByText("No face source")).toBeTruthy();
+    await waitFor(() => expect(document.documentElement.classList.contains("dark")).toBe(false));
   });
 });

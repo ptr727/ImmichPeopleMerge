@@ -5,9 +5,9 @@ import { Card, Note, Row } from "./ui";
 import { useChanges, useFaceSettings } from "./useFaceSettings";
 import { usePolled } from "./usePolled";
 
-const focus = "focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400";
-const buttonClass = `rounded bg-slate-600 px-3 py-1 text-sm font-medium hover:bg-slate-500 disabled:opacity-50 ${focus}`;
-const inputClass = `rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm ${focus}`;
+const focus = "focus:outline-none focus-visible:ring-2 focus-visible:ring-accent";
+const buttonClass = `rounded bg-raised px-3 py-1 text-sm font-medium hover:bg-line disabled:opacity-50 ${focus}`;
+const inputClass = `rounded border border-line bg-surface px-2 py-1 text-sm ${focus}`;
 
 const SOURCES = ["default", "database", "file", "env", "user preference", "unknown"];
 
@@ -47,7 +47,7 @@ class RequestError extends Error {
 
 function Alert({ children }: { children: ReactNode }) {
   return (
-    <div role="alert" className="rounded border border-red-700 bg-red-950 p-3 text-sm text-red-200">
+    <div role="alert" className="rounded border border-bad-fg bg-bad-bg p-3 text-sm text-bad-fg">
       {children}
     </div>
   );
@@ -124,15 +124,15 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
       <Row label="Current value">{setting.readable ? formatValue(setting.value) : "could not be read"}</Row>
       <Row label="Default">{formatValue(setting.default)}</Row>
       <Row label="Source">
-        <span className="rounded bg-slate-700 px-2 py-0.5 text-xs font-medium">{source}</span>
+        <span className="rounded bg-raised px-2 py-0.5 text-xs font-medium">{source}</span>
       </Row>
       <p>{setting.meaning}</p>
-      <p className="text-slate-300">{setting.effect}</p>
+      <p className="text-muted">{setting.effect}</p>
       <div>
         <h3 className="font-medium">What to run afterwards</h3>
         <p>
           {setting.destructive_follow_up && (
-            <span className="mr-2 rounded border border-amber-500 bg-amber-900 px-2 py-0.5 text-xs font-bold text-amber-100">
+            <span className="mr-2 rounded border border-warn-fg bg-warn-bg px-2 py-0.5 text-xs font-bold text-warn-fg">
               Destructive
             </span>
           )}
@@ -142,7 +142,7 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
       {!setting.writable ? (
         <Note>{setting.write_block ?? "This setting cannot be changed from here."}</Note>
       ) : (
-        <div className="space-y-2 border-t border-slate-700 pt-2">
+        <div className="space-y-2 border-t border-line pt-2">
           {setting.kind === "bool" ? (
             <label htmlFor={inputId} className="flex items-center gap-2">
               <input
@@ -177,7 +177,7 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
             </button>
           </div>
           {preview !== null && (
-            <div className="space-y-2 rounded border border-slate-600 bg-slate-900 p-2">
+            <div className="space-y-2 rounded border border-line bg-surface p-2">
               {preview.changes.length === 0 ? (
                 <p>No change: the setting already has this value.</p>
               ) : (
@@ -201,7 +201,7 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
           )}
           {error !== null && <Alert>{error}</Alert>}
           {success !== null && (
-            <p role="status" className="rounded border border-emerald-700 bg-emerald-950 p-2 text-emerald-200">
+            <p role="status" className="rounded border border-ok-fg bg-ok-bg p-2 text-ok-fg">
               Applied. What to run afterwards: {success.follow_up}
             </p>
           )}
@@ -218,7 +218,7 @@ function QueueSection({ doc }: { doc: FaceSettingsDocument }) {
   return (
     <Card title="Queue status">
       {doc.recognition_running && (
-        <p role="status" className="rounded border border-amber-500 bg-amber-950 p-2 text-amber-200">
+        <p role="status" className="rounded border border-warn-fg bg-warn-bg p-2 text-warn-fg">
           Face detection or recognition is running. Merging now can race with it.
         </p>
       )}
@@ -233,10 +233,10 @@ function QueueSection({ doc }: { doc: FaceSettingsDocument }) {
       )}
       {doc.links !== null && (
         <div className="flex flex-wrap gap-4">
-          <a href={doc.links.settings} target="_blank" rel="noreferrer" className={`text-sky-300 underline ${focus}`}>
+          <a href={doc.links.settings} target="_blank" rel="noreferrer" className={`text-accent underline ${focus}`}>
             Open Immich settings
           </a>
-          <a href={doc.links.queues} target="_blank" rel="noreferrer" className={`text-sky-300 underline ${focus}`}>
+          <a href={doc.links.queues} target="_blank" rel="noreferrer" className={`text-accent underline ${focus}`}>
             Open Immich job queues
           </a>
         </div>
@@ -302,7 +302,7 @@ function RecentChanges({ data, error }: { data: ChangeRecord[] | null; error: st
         <ul className="space-y-1">
           {data.map((change) => (
             <li key={change.id} className="break-all">
-              <time dateTime={change.created_at} className="text-slate-400">
+              <time dateTime={change.created_at} className="text-muted">
                 {change.created_at}
               </time>{" "}
               {change.path}: {formatValue(change.before)} -&gt; {formatValue(change.after)} ({change.outcome})

@@ -105,3 +105,89 @@ export interface ChangeRecord {
   after: unknown;
   outcome: string;
 }
+
+export type StoreState = "unconfigured" | "loading" | "ready" | "error";
+
+export interface StoreStatus {
+  state: StoreState;
+  error: string | null;
+  faces: number;
+  people: number;
+  named_people: number;
+  loose_faces: number;
+  dimension: number;
+  assignment_generation: number;
+}
+
+export interface Person {
+  id: string;
+  name: string | null;
+  is_hidden: boolean;
+  face_count: number;
+  thumbnail_face_id: string;
+}
+
+export interface PeoplePage {
+  total: number;
+  people: Person[];
+}
+
+export type Box = [number, number, number, number];
+
+export interface Candidate {
+  kind: "person" | "face";
+  id: string;
+  person_id: string | null;
+  name: string | null;
+  is_hidden: boolean;
+  face_count: number;
+  best_distance: number;
+  best_face: { id: string; asset_id: string; box: Box };
+  anchor_face_id: string;
+  in_cap_count: number;
+  photo_date: string;
+  co_occurrence: number;
+}
+
+export interface CandidatesResponse {
+  anchor_id: string;
+  cap: number;
+  method: string;
+  anchor_faces: number;
+  candidate_faces: number;
+  survivors: number;
+  seconds: number;
+  assignment_generation: number;
+  candidates: Candidate[];
+}
+
+export interface PersonFace {
+  id: string;
+  asset_id: string;
+  box: Box;
+  image_width: number;
+  image_height: number;
+  photo_date: string;
+}
+
+export interface PersonFaces {
+  person_id: string;
+  total: number;
+  faces: PersonFace[];
+}
+
+export interface AssetFace {
+  id: string;
+  box: Box;
+  image_width: number;
+  image_height: number;
+  person_id: string | null;
+  name: string | null;
+  is_hidden: boolean;
+}
+
+export interface AssetFaces {
+  asset_id: string;
+  photo_date: string;
+  faces: AssetFace[];
+}

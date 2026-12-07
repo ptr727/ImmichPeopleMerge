@@ -192,7 +192,7 @@ describe("Settings page", () => {
 describe("Navigation", () => {
   it("switches pages by hash and marks the current one", async () => {
     stub(document_());
-    window.location.hash = "";
+    window.location.hash = "#/status";
     render(<App />);
     expect(screen.getByRole("link", { name: "Status" }).getAttribute("aria-current")).toBe("page");
     expect(screen.getByRole("link", { name: "Settings" }).getAttribute("aria-current")).toBeNull();

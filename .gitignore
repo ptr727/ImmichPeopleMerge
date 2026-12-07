@@ -32,3 +32,5 @@ coverage.xml
 .coverage
 .coverage.*
 htmlcov/
+
+frontend/test-results/
