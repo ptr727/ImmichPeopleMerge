@@ -403,9 +403,19 @@ The UI shows load progress while the store is not ready.
   With 1,024 exemplars the sampling pass alone took about 9 s and pruned nothing more, which is why the default is 256.
   The process peaked at 3.2 GB resident including the generator's own tables, and the store itself is about 0.7 GB.
 - **Output per candidate:** kind, person id where there is one, name, hidden flag, and face count.
-  It also carries best distance, best face (id, asset id, box), matched anchor face, in-cap face count, photo date, and a co-occurrence count.
+  It also carries best distance, best face (id, asset id, box), matched anchor face, in-cap face count, photo date, a co-occurrence count, the in-cap distances, and a known-companion count.
 - **Co-occurrence** is the number of photos containing both an anchor face and a candidate face.
   One person rarely appears twice in a photo, so a nonzero count is a strong "different person" warning.
+- **In-cap distances** are the best distance of each of the candidate's faces that lies within the cap, ascending and rounded to 4 decimals.
+  A loose face has one entry, and the length always equals the in-cap face count.
+  The browser counts the entries at or below the slider for the "Matching faces" sort.
+- **Known companions** are the distinct named people, other than the anchor and the candidate itself, who have a face on any photo holding any of the candidate's faces.
+  All of the candidate's faces count, not only those in the cap.
+  "Named" means a non-empty name, and hidden named people count.
+  A face in a crowd of people the reviewer knows is less likely to be a stranger.
+  Both fields are computed in the engine beside the co-occurrence count, as joins over the photo table.
+  On the large synthetic corpus the largest anchor (35,030 faces, cap 0.6) searched in the same 12 to 13 s as before.
+  Its response grew from 2.37 MB to 2.64 MB.
 - **The store and engine are not thread-safe.**
   The workbench serializes every search, assignment re-read, and store read behind one lock, because FastAPI runs its sync endpoints on a thread pool.
 - **The whole candidate list up to the cap is returned in one response.**
@@ -448,12 +458,13 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 
 | Route | Answer |
 | --- | --- |
-| `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, or `error`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation |
-| `POST /api/refresh` | Re-reads assignments and returns the same document. In the `error` state it restarts the background load instead and returns the document, which then reads `loading`. In `loading` and `unconfigured` it answers 503. |
-| `GET /api/people?q=&limit=` | `{total, people}` for people with at least one face, named first by name and then unnamed by face count. `q` matches a name substring or an id prefix, and `limit` is 1 to 500 with a default of 50. Each person has `id`, `name`, `is_hidden`, `face_count`, and `thumbnail_face_id`, which is the feature face when Immich has one, else the first face. |
+| `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, `error`, or `cancelled`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation |
+| `POST /api/store/cancel` | Body `{}`, a JSON object with no fields, so a cross-site form post is refused with 422. Sets a flag that the load thread checks between its steps (faces, assignments, the store, publishing), and returns the document, which still reads `loading` until the thread notices. A load that saw the flag publishes nothing and the state becomes `cancelled`. Outside `loading` it answers 409. |
+| `POST /api/refresh` | Re-reads assignments and returns the same document. In the `error` and `cancelled` states it restarts the background load instead and returns the document, which then reads `loading`. In `loading` and `unconfigured` it answers 503. |
+| `GET /api/people?q=&limit=&offset=&named=&hidden=&min_faces=&sort=` | `{total, people}` for people with at least one face, where `total` counts the filtered set and `people` is the page. `q` matches a name substring or an id prefix. `limit` is 1 to 500 with a default of 50, `offset` is 0 or more, `named` is `named`, `unnamed`, or `all` (default), `hidden` is a bool that defaults to true and means hidden people are included, and `min_faces` is 1 or more. `sort=name` (the default) puts named people first by name and then unnamed by face count, and `sort=faces` is face count descending with ties by name. Any other value answers 422. Each person has `id`, `name`, `is_hidden`, `face_count`, and `thumbnail_face_id`, which is the feature face when Immich has one, else the first face. |
 | `GET /api/people/{id}` | One person of the same shape |
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
-| `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`, each as in the candidate engine's output with ISO 8601 dates. |
+| `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`, each as in the candidate engine's output with ISO 8601 dates, including `in_cap_distances` and `known_companions`. |
 | `GET /api/assets/{id}/faces` | Every face on the asset with its box, image size, person id, name, and hidden flag |
 | `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request, 404 when the anchor is gone, 403 when a live request with faces meets a key lacking `face.update`, 409 while a run is active, 502 when the key's permissions cannot be read, and 503 until the store is ready. |
 | `GET /api/merge/current` | The running run's state document, else 404 |
@@ -607,7 +618,7 @@ The tool starts no job.
 
 ```text
 +--------------------------------------------------------------------------------------------+
-| [Anchor: (face) Name  12,404 faces v]  [Unnamed only] [Hidden] [Min faces]  Sort: Distance  |
+| (face) Name  12,404 faces [Change person]  [Unnamed only] [Hidden] [Min faces]  Sort: Distance |
 | Distance  0.20 |--#####=====O-------------| 0.60   0.42      412 candidates  37 selected    |
 |                 histogram under the track, marker at Immich's 0.30         [Merge 37 -> Name]|
 +----------------------------------------------------------+---------------------------------+
@@ -624,11 +635,12 @@ The tool starts no job.
 ```
 
 - **Pages.**
-  The workbench above is the main page at `#/`, and the anchor is the `anchor` query of that hash.
+  The workbench above is the main page at `#/`, and the anchor is the `anchor` query of that hash, with the preset in `mode` (see "People Browser").
+  Without an anchor the same page shows the people browser.
   Status lives at `#/status` and Settings at `#/settings`.
   A Settings page holds the Face Settings explorer (section 6) and the tool's own settings.
   A Status page shows the Immich URL and version, key permissions and the derived modes, the schema check result, counts, and the tool version.
-- **Top bar:** anchor picker (searchable, with thumbnail and face count, named people first), filter chips, and sort.
+- **Top bar:** the anchor's thumbnail, name, and face count with a "Change person" button, filter chips, and sort.
   It also holds the distance slider, live counts, and the primary merge button.
 - **Grid:** a virtualized contact sheet, grouped under distance-band headers.
   Each card is a square face crop with a distance badge and a face-count badge when above 1.
@@ -676,27 +688,39 @@ The tool starts no job.
 | Esc | Close or clear |
 | ? | Shortcut help |
 
+In the people browser the arrows move focus over the cards, Enter or a click adds faces, `U` tags unknown faces, `/` focuses the search, and `?` shows help.
+`Esc` in the workbench keeps its meaning (close the viewer or help, else clear the selection), so it does not return to the browser, and the "Change person" button does.
+
 ### Workbench Behavior Decisions
 
 - **One fetch per anchor.**
   The browser asks for `/api/candidates?anchor=` once, with no `cap`, so the server's `default_distance_cap` applies.
   An `AbortController` per fetch cancels a superseded anchor, and a response is applied only when its `anchor_id` is the current anchor.
   The previous grid stays visible until the replacement is ready.
+  While the first search for an anchor runs, the grid pane shows the shared `Busy` indicator ("Finding candidates for the name") with a Cancel button.
+  Cancel aborts the fetch and returns to the people browser.
+  The server search runs to completion regardless, because the engine cannot be interrupted, and its result is cached for the next request.
 - **The slider track** runs from the smallest candidate distance, floored to 0.05, up to the response `cap`.
   When the cap is above 0.30 the track starts no higher than 0.30, so the marker always shows, and the histogram has empty bins below the data.
   Its default is the smaller of the cap and 0.40.
   A histogram of best distances in 0.01 bins sits under the track, with a fixed marker at 0.30 labelled as Immich's default.
   The marker is omitted only when the cap is at or below 0.30 and the track starts above it.
   The slider, the chips, and the sort act on the held result only, in memoized steps: sort once per sort key, filter per control change.
-- **Defaults of the chips:** both kinds shown, "Unnamed only" on, "Hidden" on (hidden people are included and carry the hidden mark), and a minimum of 1 face.
+- **Defaults of the chips:** both kinds shown, "Unnamed only" on or off by the preset, "Hidden" on (hidden people are included and carry the hidden mark), and a minimum of 1 face.
+  A new anchor or preset starts the chips again from the preset.
   Sort is Distance by default.
   Distance sort groups cards under 0.05 band headers.
-  Face count and Date sort give one list with no headers.
+  Matching faces, Known people in photo, Face count, and Date sort give one list with no headers.
+- **The sorts** are Distance, Matching faces, Known people in photo, Face count, and Date.
+  Matching faces orders by the number of the candidate's `in_cap_distances` at or below the slider, descending, ties by best distance.
+  It follows the slider, so a slider step re-sorts the held result in the browser, within the 50 ms budget.
+  Known people in photo orders by `known_companions` descending, ties by best distance.
+  The card footer shows the value the active sort orders by (the matching count, the companion count, the face count, or the date), and Distance shows none.
+  The inspector's "best of N faces in range" counts the faces at or below the slider.
 - **The grid** is virtualized with `@tanstack/react-virtual`.
   A band header row and card rows are flattened into rows, and the column count comes from the measured width and one of three densities.
   Cards are squares showing `/img/face/{id}?s=160`, or `s=320` at the largest density.
   The column count is the most whole cards of the density's size that fit, and the card edge stretches from that size so the columns fill the row width.
-  The loading skeleton uses the same columns and edge.
   Distance and every mark are text or a shape, never color alone.
   Only the focused card is in the tab order, and the arrow keys move in two dimensions and cross band headers into the neighbouring band.
 - **Selection** survives the slider.
@@ -704,9 +728,9 @@ The tool starts no job.
   The merge button counts only selected cards in view, so a merge never includes a card the reviewer cannot see.
   Escape clears the whole selection.
 - **Everything tied to the anchor follows the result on screen.**
-  The merge target, the inspector's anchor, and the anchor faces come from the anchor of the held result, and only the picker follows the URL.
+  The merge target, the inspector's anchor, and the anchor faces come from the anchor of the held result, and only the header's name follows the URL.
   While another anchor loads or fails, a notice names both anchors.
-  A URL with no anchor shows the no-anchor state, not the previous grid.
+  A URL with no anchor shows the people browser, not the previous grid.
 - **A Shift range** is the selection before the range plus the cards from its start to the focus, so it shrinks when the focus moves back.
 - **A focused card that the slider hides** keeps the inspector on its last card and makes Space, X, A, and Enter do nothing.
   The next arrow key moves focus to the nearest visible card.
@@ -725,10 +749,31 @@ The tool starts no job.
 - **The lightbox** opens zoomed to the face, steps through the visible candidates in grid order, and clamps the zoom so the photo never leaves an empty margin.
 - **The primary merge button** shows the live count and is disabled with an accessible description until phase 5.
   The `M` key, confirmation, journal, progress, and report are phase 5.
-- **Store states:** `unconfigured` names the reason the server gives, `loading` shows an indeterminate bar with the face count from the status document and the elapsed time, and `error` shows the message with a retry that posts `/api/refresh`, which restarts the load and re-reads every face.
+- **Store states:** `unconfigured` names the reason the server gives, `loading` shows `Busy` ("Indexing faces") with the face count from the status document and the elapsed time, and `error` shows the message with a retry that posts `/api/refresh`, which restarts the load and re-reads every face.
+  Cancel on the loading panel posts `/api/store/cancel` and waits, as "Cancelling...", until the store reports `cancelled`.
+  `cancelled` shows "Loading was cancelled" with a "Load" button that posts `/api/refresh` and so restarts the load.
+  A refresh request in flight shows `Busy` whose Cancel aborts the fetch.
   A failed retry shows its own error inside the panel.
-  The server reports no counts while loading, so there is no true progress to show.
+  The server reports no counts while loading, so there is no true progress to show, which is why there is no progress bar.
 - **Themes:** the `dark` class on the root follows `settings.theme`, and every page paints with semantic color tokens.
+
+### People Browser
+
+- **It is the workbench's view when no anchor is chosen.**
+  It lists every person with at least one face in a virtualized grid of cards, and replaces the anchor dropdown, which does not scale to thousands of faces.
+- **A card** shows the person's thumbnail crop, the name or "Unnamed", the face count, and a mark for a hidden person.
+  Size S, M, and L reuse the workbench's card sizes and stretch to fill the row width.
+- **Controls:** a search box (name substring or id prefix, debounced), Named, Unnamed, or Both, a Hidden toggle, Min faces, sort by Face count (descending, the default) or Name, and the filtered total.
+  Pages of 100 load as the virtualizer reaches them, with the first page giving the total, and a change to any control starts a new listing at its top.
+- **Two actions per card** appear on hover and on keyboard focus.
+  "Add faces" opens the workbench on that person with every candidate, which means the Unnamed only chip off.
+  "Tag unknown faces" opens it with the Unnamed only chip on.
+  Both leave the People, Loose, and Both control on Both, and every chip stays changeable afterwards.
+  A click on the card or Enter does "Add faces", and `U` does "Tag unknown faces".
+- **The preset is in the URL** beside the anchor as `mode=add` or `mode=unknown`, so a reload keeps it.
+  A URL with an anchor and no mode behaves as `unknown`.
+- **Change person** in the workbench header returns to the browser with its scroll position, search, filters, and size as they were.
+  The browser's state lives above the workbench for that reason.
 
 ### Merge Flow
 
@@ -789,8 +834,12 @@ The tool starts no job.
 
 ### Quality Bar
 
-- **States:** loading (skeletons), empty (with a hint to raise the cap), error (with retry), and startup indexing (with progress).
+- **States:** loading (a spinner with Cancel), empty (with a hint to raise the cap), error (with retry), cancelled (with a way to start again), and startup indexing (a spinner with Cancel).
   All are designed, not left to defaults.
+- **Unknown duration:** an operation of unknown duration shows the `Busy` spinner with a label and a Cancel button.
+  It never shows an indeterminate progress bar or any infinite animation without a Cancel.
+  Under `prefers-reduced-motion` the spinner is a still icon and the label carries the state.
+  A progress bar appears only where the progress is real, such as the merge in phase 5.
 - **No layout shift:** every image sits in a fixed-ratio box.
 - **Accessibility:** visible focus rings, a roving tab index on the grid, and WCAG AA contrast.
   Distance and warnings are never conveyed by color alone, and reduced motion is respected.
