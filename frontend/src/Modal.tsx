@@ -18,6 +18,8 @@ export default function Modal({ title, onEscape, footer, children }: Props) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
+      // The workbench's window listener must not also act on the press that closed this dialog.
+      event.stopPropagation();
       onEscape?.();
     };
     document.addEventListener("keydown", onKey);
