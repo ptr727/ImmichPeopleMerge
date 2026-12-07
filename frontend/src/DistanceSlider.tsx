@@ -1,0 +1,85 @@
+import { useMemo } from "react";
+import { IMMICH_DEFAULT_DISTANCE, type Bounds } from "./logic";
+
+const THUMB = 16;
+const HEIGHT = 44;
+
+interface Props {
+  bounds: Bounds;
+  value: number;
+  bins: number[];
+  onChange: (value: number) => void;
+}
+
+// The histogram shares the track's x scale, inset by half a thumb so a bin sits over the value it stands for.
+export default function DistanceSlider({ bounds, value, bins, onChange }: Props) {
+  const peak = useMemo(() => bins.reduce((most, count) => Math.max(most, count), 1), [bins]);
+  const span = bounds.max - bounds.min;
+  const marker = IMMICH_DEFAULT_DISTANCE >= bounds.min && IMMICH_DEFAULT_DISTANCE <= bounds.max;
+  const at = (distance: number) => `${((distance - bounds.min) / span) * 100}%`;
+
+  return (
+    <div className="flex min-w-0 flex-1 items-center gap-3">
+      <label htmlFor="distance-slider" className="text-sm font-medium">
+        Distance
+      </label>
+      <span className="text-xs text-muted tabular-nums">{bounds.min.toFixed(2)}</span>
+      <div className="relative min-w-40 flex-1">
+        <div className="relative" style={{ marginInline: THUMB / 2 }}>
+          <svg
+            viewBox={`0 0 ${bins.length} 1`}
+            preserveAspectRatio="none"
+            width="100%"
+            height={HEIGHT}
+            role="img"
+            aria-label="Histogram of candidate distances"
+            className="block"
+          >
+            {bins.map((count, index) => {
+              const edge = bounds.min + (index + 1) / 100;
+              // A square root keeps a thin tail visible beside a tall peak.
+              const height = count === 0 ? 0 : Math.max(0.05, Math.sqrt(count / peak));
+              return (
+                <rect
+                  // Bins are fixed positions, so the position is the identity.
+                  key={index}
+                  x={index + 0.08}
+                  width={0.84}
+                  y={1 - height}
+                  height={height}
+                  className={edge <= value + 1e-9 ? "fill-accent" : "fill-line"}
+                />
+              );
+            })}
+          </svg>
+          {marker && (
+            <span
+              className="pointer-events-none absolute top-0 bottom-0 border-l-2 border-dashed border-fg"
+              style={{ left: at(IMMICH_DEFAULT_DISTANCE) }}
+              data-testid="immich-marker"
+            >
+              <span className="absolute top-0 left-1 text-[10px] leading-3 font-medium whitespace-nowrap text-muted">
+                Immich default 0.30
+              </span>
+            </span>
+          )}
+        </div>
+        <input
+          id="distance-slider"
+          type="range"
+          min={bounds.min}
+          max={bounds.max}
+          step={0.01}
+          value={value}
+          onChange={(event) => onChange(Number(event.target.value))}
+          aria-valuetext={`${value.toFixed(2)} cosine distance`}
+          className="distance-range block w-full"
+        />
+      </div>
+      <span className="text-xs text-muted tabular-nums">{bounds.max.toFixed(2)}</span>
+      <output htmlFor="distance-slider" className="w-12 text-right text-lg font-semibold tabular-nums" data-testid="slider-value">
+        {value.toFixed(2)}
+      </output>
+    </div>
+  );
+}

@@ -1,0 +1,115 @@
+import { useEffect, useState, type ReactNode } from "react";
+import type { StoreStatus } from "./types";
+
+const number = new Intl.NumberFormat("en-US");
+
+function Panel({ title, children, busy }: { title: string; children: ReactNode; busy?: boolean }) {
+  return (
+    <div className="flex h-full items-center justify-center p-6">
+      <section
+        aria-busy={busy}
+        className="w-full max-w-xl rounded-lg border border-line bg-panel p-6"
+        role="status"
+        aria-live="polite"
+        data-testid="store-panel"
+      >
+        <h2 className="mb-2 text-lg font-semibold">{title}</h2>
+        <div className="space-y-3 text-sm text-muted">{children}</div>
+      </section>
+    </div>
+  );
+}
+
+function Elapsed() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setSeconds((previous) => previous + 1), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <span className="tabular-nums">{seconds} s</span>;
+}
+
+interface Props {
+  store: StoreStatus | null;
+  fetchError: string | null;
+  expectedFaces: number | null;
+  onRetry: () => void;
+}
+
+export default function StorePanel({ store, fetchError, expectedFaces, onRetry }: Props) {
+  const retry = (
+    <button
+      type="button"
+      onClick={onRetry}
+      className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel focus-visible:outline-none"
+    >
+      Retry
+    </button>
+  );
+
+  if (store === null) {
+    if (fetchError !== null) {
+      return (
+        <Panel title="The workbench cannot reach its server">
+          <p role="alert" className="text-bad-fg">
+            {fetchError}
+          </p>
+          {retry}
+        </Panel>
+      );
+    }
+    return (
+      <Panel title="Connecting" busy>
+        <div className="skeleton h-2 rounded" />
+      </Panel>
+    );
+  }
+
+  if (store.state === "unconfigured") {
+    return (
+      <Panel title="The face store is not configured">
+        <p>The workbench reads every face and person from a face source, and none is set up.</p>
+        <p>{store.error ?? "No reason was reported."}</p>
+        <p>
+          The Database card on the{" "}
+          <a href="#/status" className="text-accent underline">
+            Status page
+          </a>{" "}
+          shows what is configured.
+        </p>
+      </Panel>
+    );
+  }
+
+  if (store.state === "error") {
+    return (
+      <Panel title="Loading the face store failed">
+        <p role="alert" className="text-bad-fg">
+          {store.error ?? "No reason was reported."}
+        </p>
+        <p>Retrying re-reads every face from the source.</p>
+        {retry}
+      </Panel>
+    );
+  }
+
+  return (
+    <Panel title="Indexing faces" busy>
+      <p>
+        Reading {expectedFaces === null ? "every face" : `about ${number.format(expectedFaces)} faces`} into memory. The server reports no count until the
+        index is complete.
+      </p>
+      <div
+        role="progressbar"
+        aria-label="Indexing faces"
+        aria-valuetext="In progress"
+        className="relative h-2 overflow-hidden rounded bg-raised"
+      >
+        <div className="indeterminate absolute inset-y-0 left-0 w-1/3 rounded bg-accent" />
+      </div>
+      <p>
+        Elapsed <Elapsed />
+      </p>
+    </Panel>
+  );
+}
