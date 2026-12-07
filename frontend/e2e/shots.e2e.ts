@@ -1,6 +1,6 @@
 import { test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT, SMALL } from "./env";
-import { cards, openBrowser, personCards, pickAnchor, useTheme } from "./helpers";
+import { candidatesOf, cards, openBrowser, personCards, pickAnchor, revealAndSelect, setSlider, useTheme } from "./helpers";
 
 const sizes = [
   { name: "1280x720", width: 1280, height: 720 },
@@ -31,16 +31,6 @@ async function settle(page: Page): Promise<void> {
 const shot = async (page: Page, size: string, theme: string, state: string) =>
   page.screenshot({ path: `${OUT}/${size}/${theme}/${state}.png`, fullPage: false });
 
-async function setSlider(page: Page, fraction: number): Promise<void> {
-  await page.locator("#distance-slider").evaluate((element, f) => {
-    const input = element as HTMLInputElement;
-    const value = (Number(input.min) + (Number(input.max) - Number(input.min)) * f).toFixed(2);
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, fraction);
-  await page.waitForTimeout(150);
-}
-
 test.beforeEach(() => {
   test.skip(LARGE === "", "the screenshots need the large corpus");
 });
@@ -50,7 +40,8 @@ for (const size of sizes) {
     test(`screenshots ${size.name} ${theme}`, async ({ page }) => {
       test.setTimeout(600_000);
       await page.setViewportSize({ width: size.width, height: size.height });
-      await useTheme(page, theme);
+      const appMode = { live: false };
+      await useTheme(page, theme, appMode);
       const failed: string[] = [];
       page.on("response", (response) => {
         if (response.status() >= 400 && response.url().includes("/img/")) failed.push(`${response.status()} ${response.url()}`);
@@ -169,6 +160,117 @@ for (const size of sizes) {
       await settle(page);
       await take("15-candidates-error");
       await page.unroute("**/api/candidates?anchor=**");
+
+      // The merge flow. A real dry run gives the simulated report and banner, and the live pieces are served from
+      // fabricated state documents built from real candidate ids, since a live run would change the shared library.
+      await page.goto(`${BASE}/#/?anchor=${anchor}&mode=add`);
+      await page.reload();
+      await cards(page).first().waitFor();
+      await setSlider(page, 1);
+      const dialog = page.getByTestId("merge-dialog");
+      await page.locator('[data-index="2"]').click();
+      await page.keyboard.press("a");
+      await page.keyboard.press("m");
+      await dialog.waitFor();
+      await settle(page);
+      await take("19-merge-confirm-dry");
+      await dialog.getByRole("button", { name: "Simulate merge" }).click();
+      await page.getByTestId("merge-headline").waitFor();
+      await settle(page);
+      await take("20-merge-report-simulated");
+      // Closing the report refreshes the store and searches again, and the shots wait for that new result.
+      const searched = page.waitForResponse((response) => response.url().includes("/api/candidates"), { timeout: 60_000 });
+      await page.getByRole("button", { name: "Close" }).click();
+      await page.getByTestId("merge-banner").waitFor();
+      await searched;
+      await settle(page);
+      await take("21-merge-banner-simulated");
+      // The new result starts the slider over.
+      await setSlider(page, 1);
+
+      // A selection with every warning kind, and a status that reads live so the confirmation is the live one.
+      const all = await candidatesOf(BASE, anchor);
+      const people = all.filter((candidate) => candidate.kind === "person");
+      const pick = [
+        ...people.filter((candidate) => candidate.co_occurrence > 0).slice(0, 3),
+        ...people.filter((candidate) => candidate.name !== null && candidate.name !== "").slice(0, 3),
+        ...people.filter((candidate) => candidate.is_hidden).slice(0, 2),
+        ...people.slice(0, 24),
+        ...all.filter((candidate) => candidate.kind === "face").slice(0, 3),
+      ];
+      const chosen = [...new Map(pick.map((candidate) => [candidate.id, candidate])).values()];
+      await page.keyboard.press("Escape");
+      for (const candidate of chosen) await revealAndSelect(page, candidate.id);
+      appMode.live = true;
+      await page.waitForResponse((response) => response.url().includes("/api/status"), { timeout: 20_000 });
+      await page.keyboard.press("m");
+      await dialog.waitFor();
+      await settle(page);
+      await take("22-merge-confirm-live-warnings");
+
+      const chosenPeople = chosen.filter((candidate) => candidate.kind === "person");
+      const chosenFaces = chosen.filter((candidate) => candidate.kind === "face");
+      const stamp = new Date().toISOString();
+      const run = (extra: Record<string, unknown>) => ({
+        run_id: "9001",
+        journal_id: 9001,
+        state: "running",
+        mode: "live",
+        outcome: null,
+        anchor_id: anchor,
+        totals: { people: chosenPeople.length, faces: chosenFaces.length },
+        done: { people_merged: 0, faces_assigned: 0 },
+        chunk: { index: 1, count: 1 },
+        merged: [],
+        failed: [],
+        not_attempted: [],
+        error: null,
+        started_at: stamp,
+        finished_at: null,
+        ...extra,
+      });
+      const person = (candidate: { id: string }) => ({ id: candidate.id, kind: "person" });
+      const merged = chosenPeople.slice(0, 14).map(person);
+      const mid = run({ done: { people_merged: merged.length, faces_assigned: 0 }, merged });
+      const partial = run({
+        state: "done",
+        outcome: "partial",
+        done: { people_merged: merged.length, faces_assigned: 0 },
+        chunk: { index: 1, count: 1 },
+        merged,
+        failed: [{ ...person(chosenPeople[14]), error: "Immich did not merge this person" }],
+        not_attempted: [
+          ...chosenPeople.slice(15).map((candidate) => ({ ...person(candidate), reason: "earlier_failure" })),
+          ...chosenFaces.map((candidate) => ({ id: candidate.id, kind: "face", reason: "earlier_failure" })),
+        ],
+        finished_at: stamp,
+      });
+      let finished = false;
+      await page.route("**/api/merge", (route) => (route.request().method() === "POST" ? route.fulfill({ status: 202, json: mid }) : route.continue()));
+      await page.route("**/api/merge/9001", (route) => route.fulfill({ json: finished ? partial : mid }));
+      await dialog.getByRole("button", { name: /^Merge \d+ people/ }).click();
+      await page.getByTestId("merge-progress-bar").waitFor();
+      await settle(page);
+      await take("23-merge-progress");
+      finished = true;
+      await page.getByTestId("merge-headline").waitFor();
+      await settle(page);
+      await take("24-merge-report-partial");
+      const searchedAgain = page.waitForResponse((response) => response.url().includes("/api/candidates"), { timeout: 60_000 });
+      await page.getByRole("button", { name: "Close" }).click();
+      await page.getByTestId("merge-banner").waitFor();
+      await searchedAgain;
+      await settle(page);
+      await take("25-merge-banner-partial");
+      await page.unroute("**/api/merge");
+      await page.unroute("**/api/merge/9001");
+      appMode.live = false;
+
+      await page.goto(`${BASE}/#/status`);
+      await page.reload();
+      await page.getByTestId("recent-merges").waitFor();
+      await settle(page);
+      await take("26-status-recent-merges");
 
       await page.route("**/api/store", (route) => route.fulfill({ json: storeBody("cancelled", null) }));
       await page.goto(`${SMALL}/#/`);
