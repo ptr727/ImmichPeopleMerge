@@ -1,0 +1,170 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getJson, isAbort, messageOf } from "./api";
+import { isCurrentResponse } from "./logic";
+import type { CandidatesResponse, StoreStatus } from "./types";
+
+export const STORE_POLL_MS = 1500;
+
+export interface StoreState {
+  data: StoreStatus | null;
+  error: string | null;
+  refresh: () => void;
+}
+
+// Polling stops once the store is ready, because a ready store only changes through an explicit refresh.
+export function useStore(): StoreState {
+  const [state, setState] = useState<{ data: StoreStatus | null; error: string | null }>({ data: null, error: null });
+  const [round, setRound] = useState(0);
+  const settled = state.data?.state === "ready";
+
+  useEffect(() => {
+    if (settled) return;
+    let active = true;
+    const load = () => {
+      getJson<StoreStatus>("/api/store").then(
+        (data) => {
+          if (active) setState({ data, error: null });
+        },
+        (error: unknown) => {
+          if (active) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        },
+      );
+    };
+    load();
+    const timer = setInterval(load, STORE_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [settled, round]);
+
+  const refresh = useCallback(() => {
+    fetch("/api/refresh", { method: "POST" })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Refresh failed with HTTP ${response.status}`);
+        return response.json() as Promise<StoreStatus>;
+      })
+      .then(
+        (data) => {
+          setState({ data, error: null });
+          setRound((previous) => previous + 1);
+        },
+        (error: unknown) => setState((previous) => ({ data: previous.data, error: messageOf(error) })),
+      );
+  }, []);
+
+  return { data: state.data, error: state.error, refresh };
+}
+
+export interface CandidatesState {
+  data: CandidatesResponse | null;
+  error: string | null;
+  loading: boolean;
+  retry: () => void;
+}
+
+// One request per anchor, never refetched by the controls. The previous result stays until its replacement arrives.
+export function useCandidates(anchor: string | null): CandidatesState {
+  const [state, setState] = useState<{ data: CandidatesResponse | null; error: string | null; settled: string | null }>({
+    data: null,
+    error: null,
+    settled: null,
+  });
+  const [attempt, setAttempt] = useState(0);
+  const current = useRef<string | null>(anchor);
+
+  useEffect(() => {
+    current.current = anchor;
+    if (anchor === null) return;
+    const controller = new AbortController();
+    getJson<CandidatesResponse>(`/api/candidates?anchor=${encodeURIComponent(anchor)}`, controller.signal).then(
+      (data) => {
+        if (isCurrentResponse(data.anchor_id, current.current)) setState({ data, error: null, settled: anchor });
+      },
+      (error: unknown) => {
+        if (isAbort(error) || current.current !== anchor) return;
+        setState((previous) => ({ data: previous.data, error: messageOf(error), settled: anchor }));
+      },
+    );
+    return () => controller.abort();
+  }, [anchor, attempt]);
+
+  const retry = useCallback(() => {
+    setState((previous) => ({ ...previous, error: null, settled: null }));
+    setAttempt((previous) => previous + 1);
+  }, []);
+
+  const loading = anchor !== null && state.settled !== anchor;
+  return { data: state.data, error: loading ? null : state.error, loading, retry };
+}
+
+export interface JsonState<T> {
+  data: T | null;
+  error: string | null;
+  loading: boolean;
+}
+
+const cache = new Map<string, unknown>();
+const CACHE_LIMIT = 400;
+
+// Answers for a url are kept, so stepping back to a card shows its inspector at once.
+export function useJson<T>(url: string | null): JsonState<T> {
+  const [state, setState] = useState<{ url: string | null; data: T | null; error: string | null }>({
+    url: null,
+    data: null,
+    error: null,
+  });
+
+  useEffect(() => {
+    if (url === null || cache.has(url)) return;
+    const controller = new AbortController();
+    getJson<T>(url, controller.signal).then(
+      (data) => {
+        if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+        cache.set(url, data);
+        setState({ url, data, error: null });
+      },
+      (error: unknown) => {
+        if (!isAbort(error)) setState({ url, data: null, error: messageOf(error) });
+      },
+    );
+    return () => controller.abort();
+  }, [url]);
+
+  if (url === null) return { data: null, error: null, loading: false };
+  if (cache.has(url)) return { data: cache.get(url) as T, error: null, loading: false };
+  if (state.url === url) return { data: state.data, error: state.error, loading: state.error === null && state.data === null };
+  return { data: null, error: null, loading: true };
+}
+
+export function useDebounced<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return debounced;
+}
+
+export interface Size {
+  width: number;
+  height: number;
+}
+
+export function useSize(element: HTMLElement | null): Size {
+  const [size, setSize] = useState<Size>({ width: 0, height: 0 });
+  useEffect(() => {
+    if (element === null) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      setSize((previous) => (previous.width === width && previous.height === height ? previous : { width, height }));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+  return size;
+}
+
+export function clearJsonCache(): void {
+  cache.clear();
+}
