@@ -25,7 +25,7 @@ export default function DistanceSlider({ bounds, value, bins, onChange }: Props)
       </label>
       <span className="text-xs text-muted tabular-nums">{bounds.min.toFixed(2)}</span>
       <div className="relative min-w-40 flex-1">
-        <div className="relative" style={{ marginInline: THUMB / 2 }}>
+        <div className="relative pt-4" style={{ marginInline: THUMB / 2 }}>
           <svg
             viewBox={`0 0 ${bins.length} 1`}
             preserveAspectRatio="none"

@@ -88,7 +88,7 @@ export function columnsFor(width: number, cardSize: number, gap: number): number
 
 export type MoveKey = "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown";
 
-// Up and down keep the column and stop at the end of a band, so a band reads as its own block.
+// Up and down keep the column and step over band headers into the neighbouring band, clamping at the ends.
 export function moveFocus(rows: readonly Row[], count: number, index: number, key: MoveKey): number {
   if (count === 0) return -1;
   if (index < 0) return 0;
@@ -130,6 +130,39 @@ export function rangeIds(
     if (!dismissed.has(visible[i].id)) ids.push(visible[i].id);
   }
   return ids;
+}
+
+// A Shift range is the selection as it was before the range began, plus every card from its start to the focus.
+// Recomputing from that base lets the range shrink when the focus moves back.
+export function applyRange(
+  base: ReadonlySet<string>,
+  visible: readonly Candidate[],
+  from: number,
+  to: number,
+  dismissed: ReadonlySet<string>,
+): Set<string> {
+  return withIds(base, rangeIds(visible, from, to, dismissed));
+}
+
+export function firstMatching(sorted: readonly Candidate[], filters: Filters): Candidate | null {
+  return filterCandidates(sorted, filters)[0] ?? null;
+}
+
+// The visible card closest in sorted order to a candidate that the slider or a chip has hidden.
+export function nearestVisible(sorted: readonly Candidate[], visible: readonly Candidate[], id: string): number {
+  if (visible.length === 0) return -1;
+  const position = new Map(sorted.map((candidate, index) => [candidate.id, index]));
+  const target = position.get(id) ?? 0;
+  let best = 0;
+  let distance = Number.POSITIVE_INFINITY;
+  visible.forEach((candidate, index) => {
+    const gap = Math.abs((position.get(candidate.id) ?? 0) - target);
+    if (gap < distance) {
+      distance = gap;
+      best = index;
+    }
+  });
+  return best;
 }
 
 export function toggled(selected: ReadonlySet<string>, id: string): Set<string> {
@@ -220,7 +253,7 @@ export function boxRect(box: readonly [number, number, number, number], imageWid
   };
 }
 
-// Scales so the face fills about a third of the viewport's short side, and centres it.
+// Scales so the face fills about 0.4 of the viewport's short side (at most 12x, at least 1x), and centres it.
 export function zoomTransform(
   viewport: { width: number; height: number },
   shown: Rect,

@@ -45,7 +45,7 @@ interface CardProps {
   dismissed: boolean;
   focused: boolean;
   onClick: (index: number, shift: boolean) => void;
-  onEnter: (index: number) => void;
+  onMove: (index: number, event: React.PointerEvent) => void;
   onLeave: () => void;
   onFocus: (index: number) => void;
 }
@@ -59,15 +59,14 @@ const Card = memo(function Card(props: CardProps) {
       type="button"
       role="gridcell"
       data-index={index}
+      data-candidate-id={candidate.id}
       data-selected={selected}
-      aria-pressed={selected}
+      aria-selected={selected}
       aria-label={describeCandidate(candidate)}
       tabIndex={focused ? 0 : -1}
       style={{ width: size, height: size }}
       onClick={(event) => props.onClick(index, event.shiftKey)}
-      onPointerEnter={(event) => {
-        if (event.pointerType === "mouse") props.onEnter(index);
-      }}
+      onPointerMove={(event) => props.onMove(index, event)}
       onPointerLeave={props.onLeave}
       onFocus={() => props.onFocus(index)}
       className={`group relative shrink-0 overflow-hidden rounded-md bg-raised outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface ${
@@ -142,7 +141,7 @@ interface GridProps {
   reveal: Reveal | null;
   bandAllSelected: (row: Extract<Row, { type: "band" }>) => boolean;
   onCardClick: (index: number, shift: boolean) => void;
-  onCardEnter: (index: number) => void;
+  onCardMove: (index: number, event: React.PointerEvent) => void;
   onCardLeave: () => void;
   onCardFocus: (index: number) => void;
   onBandToggle: (row: Extract<Row, { type: "band" }>) => void;
@@ -196,6 +195,7 @@ export default function CandidateGrid(props: GridProps) {
     <div
       ref={setScrollEl}
       role="grid"
+      aria-multiselectable="true"
       aria-label="Candidates"
       aria-rowcount={rows.length}
       aria-colcount={columns}
@@ -259,7 +259,7 @@ export default function CandidateGrid(props: GridProps) {
                         dismissed={props.dismissed.has(candidate.id)}
                         focused={index === focusIndex}
                         onClick={props.onCardClick}
-                        onEnter={props.onCardEnter}
+                        onMove={props.onCardMove}
                         onLeave={props.onCardLeave}
                         onFocus={props.onCardFocus}
                       />

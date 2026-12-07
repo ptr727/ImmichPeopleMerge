@@ -87,7 +87,12 @@ export default function StorePanel({ store, fetchError, expectedFaces, onRetry }
         <p role="alert" className="text-bad-fg">
           {store.error ?? "No reason was reported."}
         </p>
-        <p>Retrying re-reads every face from the source.</p>
+        <p>Retrying starts the load again and re-reads every face from the source.</p>
+        {fetchError !== null && (
+          <p role="alert" className="text-bad-fg" data-testid="refresh-error">
+            The retry failed: {fetchError}
+          </p>
+        )}
         {retry}
       </Panel>
     );

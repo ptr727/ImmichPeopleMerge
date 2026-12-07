@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   bandIndex,
+  applyRange,
   bandLabel,
   boxRect,
   buildRows,
   columnsFor,
   filterCandidates,
+  firstMatching,
+  nearestVisible,
   fitRect,
   histogram,
   isCurrentResponse,
@@ -211,5 +214,31 @@ describe("photo geometry", () => {
     const edge = zoomTransform(view, shown, { x: 0, y: 100, w: 100, h: 100 });
     expect(edge.x).toBeCloseTo(0);
     expect(zoomTransform(view, shown, { x: 0, y: 100, w: 400, h: 200 })).toEqual({ scale: 1, x: 300, y: 200 });
+  });
+});
+
+describe("range selection", () => {
+  const visible = ["a", "b", "c", "d", "e"].map((id, i) => candidate(id, 0.3 + i / 100));
+
+  it("grows and shrinks with the focus because it is recomputed from the base", () => {
+    const base = new Set(["e"]);
+    expect([...applyRange(base, visible, 1, 3, new Set())].sort()).toEqual(["b", "c", "d", "e"]);
+    expect([...applyRange(base, visible, 1, 2, new Set())].sort()).toEqual(["b", "c", "e"]);
+    expect([...applyRange(base, visible, 1, 1, new Set())].sort()).toEqual(["b", "e"]);
+  });
+});
+
+describe("hidden focus", () => {
+  const sorted = ["a", "b", "c", "d", "e"].map((id, i) => candidate(id, 0.3 + i / 100));
+
+  it("moves to the visible card nearest the hidden one", () => {
+    expect(nearestVisible(sorted, [sorted[0], sorted[1]], "e")).toBe(1);
+    expect(nearestVisible(sorted, [sorted[0], sorted[4]], "b")).toBe(0);
+    expect(nearestVisible(sorted, [], "b")).toBe(-1);
+  });
+
+  it("finds the default inspector card without looking at the slider", () => {
+    expect(firstMatching(sorted, open)?.id).toBe("a");
+    expect(firstMatching(sorted, { ...open, minFaces: 9 })).toBeNull();
   });
 });
