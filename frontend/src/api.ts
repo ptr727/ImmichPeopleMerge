@@ -10,6 +10,44 @@ export class HttpError extends Error {
   }
 }
 
+// A non-2xx answer with the server's own words, since a merge refusal explains itself in `detail`.
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+// FastAPI answers a string, a list of validation items, or the store's {state, error} object.
+export function detailText(body: unknown, status: number): string {
+  const detail = typeof body === "object" && body !== null && "detail" in body ? (body as { detail: unknown }).detail : null;
+  if (typeof detail === "string" && detail !== "") return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail.map((item) => (typeof item === "object" && item !== null && "msg" in item ? String((item as { msg: unknown }).msg) : String(item)));
+    if (messages.length > 0) return messages.join("; ");
+  }
+  if (typeof detail === "object" && detail !== null && "error" in detail && typeof (detail as { error: unknown }).error === "string") {
+    return (detail as { error: string }).error;
+  }
+  return `The server answered HTTP ${status}`;
+}
+
+export async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+  const text = await response.text();
+  let parsed: unknown;
+  try {
+    parsed = text === "" ? null : JSON.parse(text);
+  } catch {
+    parsed = null;
+  }
+  if (!response.ok) throw new ApiError(response.status, detailText(parsed, response.status));
+  return parsed as T;
+}
+
 export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal });
   if (!response.ok) throw new HttpError(url, response.status);

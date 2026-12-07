@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useCandidates, usePeople, useStore } from "./hooks";
+import { MERGE_POLL_MS, useCandidates, useMergePolling, usePeople, useStore } from "./hooks";
 import { DEFAULT_PEOPLE_QUERY, PEOPLE_PAGE } from "./people";
 import type { CandidatesResponse, PeopleQuery, Person } from "./types";
 
@@ -202,5 +202,57 @@ describe("useStore cancel and refresh", () => {
     expect(signal?.aborted).toBe(true);
     expect(result.current.refreshing).toBe(false);
     expect(result.current.error).toBeNull();
+  });
+});
+
+describe("useMergePolling", () => {
+  const doc = (state: "running" | "done") => ({ run_id: "7", state });
+
+  it("polls until the run is done and then stops", async () => {
+    vi.useFakeTimers();
+    let answers = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        answers += 1;
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(doc(answers >= 3 ? "done" : "running")) });
+      }),
+    );
+    const seen: string[] = [];
+    renderHook(() => useMergePolling("7", (run) => seen.push(run.state)));
+    for (let tick = 0; tick < 6; tick += 1) await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS));
+    expect(seen).toEqual(["running", "running", "done"]);
+    expect(answers).toBe(3);
+    vi.useRealTimers();
+  });
+
+  it("stops polling when the component unmounts", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(doc("running")) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { unmount } = renderHook(() => useMergePolling("7", () => undefined));
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS * 2));
+    const before = fetchMock.mock.calls.length;
+    expect(before).toBeGreaterThan(0);
+    unmount();
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS * 5));
+    expect(fetchMock.mock.calls.length).toBe(before);
+    vi.useRealTimers();
+  });
+
+  it("reports a failed poll and keeps polling", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(fail ? { ok: false, status: 500, json: () => Promise.resolve({}) } : { ok: true, status: 200, json: () => Promise.resolve(doc("running")) })),
+    );
+    const { result } = renderHook(() => useMergePolling("7", () => undefined));
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS));
+    expect(result.current).toContain("HTTP 500");
+    fail = false;
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS));
+    expect(result.current).toBeNull();
+    vi.useRealTimers();
   });
 });

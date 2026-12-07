@@ -207,3 +207,32 @@ export interface AssetFaces {
   photo_date: string;
   faces: AssetFace[];
 }
+
+export type MergeMode = "live" | "dry_run";
+export type MergeOutcome = "completed" | "partial" | "stopped" | "failed" | "simulated" | "interrupted";
+export type MergeKind = "person" | "face";
+
+export interface MergeRequest {
+  anchor_id: string;
+  person_ids: string[];
+  face_ids: string[];
+}
+
+// The state document of a merge run, from the live run or from the journal.
+export interface MergeRun {
+  run_id: string;
+  journal_id: number;
+  state: "running" | "done";
+  mode: MergeMode | null;
+  outcome: MergeOutcome | null;
+  anchor_id: string;
+  totals: { people: number; faces: number };
+  done: { people_merged: number; faces_assigned: number };
+  chunk: { index: number; count: number };
+  merged: { id: string; kind: MergeKind }[];
+  failed: { id: string; kind: MergeKind; error: string }[];
+  not_attempted: { id: string; kind: MergeKind; reason: string }[];
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+}

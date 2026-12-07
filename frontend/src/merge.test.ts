@@ -1,0 +1,235 @@
+import { describe, expect, it } from "vitest";
+import {
+  bannerText,
+  buildRequest,
+  confirmLabel,
+  headline,
+  mergeMode,
+  mergeWarnings,
+  outcomeLabel,
+  progressFraction,
+  progressText,
+  pruneMerged,
+  reasonText,
+  requestSummary,
+  toneOf,
+} from "./merge";
+import type { Candidate, MergeRun, Status } from "./types";
+
+function candidate(id: string, extra: Partial<Candidate> = {}): Candidate {
+  return {
+    kind: "person",
+    id,
+    person_id: id,
+    name: null,
+    is_hidden: false,
+    face_count: 1,
+    best_distance: 0.3,
+    best_face: { id: `f-${id}`, asset_id: "a", box: [0, 0, 1, 1] },
+    anchor_face_id: "x",
+    in_cap_count: 1,
+    photo_date: "2020-01-01T00:00:00",
+    co_occurrence: 0,
+    in_cap_distances: [0.3],
+    known_companions: 0,
+    ...extra,
+  };
+}
+
+const loose = (id: string, extra: Partial<Candidate> = {}) => candidate(id, { kind: "face", person_id: null, ...extra });
+
+function run(extra: Partial<MergeRun> = {}): MergeRun {
+  return {
+    run_id: "7",
+    journal_id: 7,
+    state: "done",
+    mode: "live",
+    outcome: "completed",
+    anchor_id: "anchor",
+    totals: { people: 120, faces: 12 },
+    done: { people_merged: 120, faces_assigned: 12 },
+    chunk: { index: 3, count: 3 },
+    merged: [],
+    failed: [],
+    not_attempted: [],
+    error: null,
+    started_at: "2026-01-01T00:00:00+00:00",
+    finished_at: "2026-01-01T00:01:00+00:00",
+    ...extra,
+  };
+}
+
+function status(permissions: string[] | null, dryRun = false): Status {
+  return { settings: { dry_run: dryRun }, key: { present: true, permissions, error: null } } as unknown as Status;
+}
+
+describe("requestSummary", () => {
+  it("counts people with the faces they hold, and loose faces apart", () => {
+    const chosen = [candidate("a", { face_count: 4 }), candidate("b", { face_count: 6 }), loose("c"), loose("d")];
+    expect(requestSummary(chosen)).toBe("2 people (10 faces) and 2 loose faces");
+  });
+
+  it("uses the singular and leaves out an empty kind", () => {
+    expect(requestSummary([candidate("a")])).toBe("1 person (1 face)");
+    expect(requestSummary([loose("c")])).toBe("1 loose face");
+  });
+});
+
+describe("mergeMode", () => {
+  it("is live when the key can merge and dry run is off", () => {
+    expect(mergeMode(status(["person.merge", "face.update"]))).toEqual({ dryRun: false, reason: null, canAssignFaces: true });
+  });
+
+  it("names the setting when dry run is on", () => {
+    expect(mergeMode(status(["person.merge"], true)).reason).toBe("Dry run is on in Settings.");
+  });
+
+  it("names the missing permission when the key cannot merge", () => {
+    const mode = mergeMode(status(["person.read"]));
+    expect(mode.dryRun).toBe(true);
+    expect(mode.reason).toBe("The API key lacks person.merge.");
+  });
+
+  it("flags loose faces only for a live key without face.update, and accepts a full-access key", () => {
+    expect(mergeMode(status(["person.merge"])).canAssignFaces).toBe(false);
+    expect(mergeMode(status(["all"])).canAssignFaces).toBe(true);
+    expect(mergeMode(status(["person.merge"], true)).canAssignFaces).toBe(true);
+  });
+});
+
+describe("confirmLabel and buildRequest", () => {
+  const live = { dryRun: false, reason: null, canAssignFaces: true };
+  const chosen = [candidate("a"), candidate("b"), loose("c")];
+
+  it("reads Simulate merge in a dry run and the counts when live", () => {
+    expect(confirmLabel({ ...live, dryRun: true, reason: "x" }, chosen)).toBe("Simulate merge");
+    expect(confirmLabel(live, chosen)).toBe("Merge 2 people and 1 face");
+  });
+
+  it("sends people by person id and loose faces by face id", () => {
+    expect(buildRequest("anchor", chosen, live)).toEqual({ anchor_id: "anchor", person_ids: ["a", "b"], face_ids: ["c"] });
+  });
+
+  it("sends no faces, and does not promise them, when the key cannot assign them", () => {
+    const blocked = { ...live, canAssignFaces: false };
+    expect(buildRequest("anchor", chosen, blocked).face_ids).toEqual([]);
+    expect(confirmLabel(blocked, chosen)).toBe("Merge 2 people");
+  });
+});
+
+describe("mergeWarnings", () => {
+  const live = { dryRun: false, reason: null, canAssignFaces: true };
+
+  it("counts and lists each kind apart", () => {
+    const chosen = [
+      candidate("a", { co_occurrence: 2 }),
+      candidate("b", { name: "Pat" }),
+      candidate("c", { is_hidden: true }),
+      candidate("d", { name: "Sam", co_occurrence: 1 }),
+    ];
+    const found = mergeWarnings(chosen, [candidate("z")], live);
+    expect(found.map((item) => [item.key, item.count])).toEqual([
+      ["co-occurrence", 2],
+      ["named", 2],
+      ["hidden", 1],
+      ["out-of-view", 1],
+    ]);
+    expect(found[0].items[0]).toContain("Unnamed person");
+    expect(found[1].text).toContain("keeps the anchor's name");
+  });
+
+  it("caps the list and counts the rest", () => {
+    const many = Array.from({ length: 8 }, (_, index) => candidate(`h${index}`, { is_hidden: true }));
+    const [hidden] = mergeWarnings(many, [], live);
+    expect(hidden.items).toHaveLength(5);
+    expect(hidden.more).toBe(3);
+  });
+
+  it("says loose faces cannot be assigned only when the key lacks face.update", () => {
+    const chosen = [candidate("a"), loose("c"), loose("d")];
+    expect(mergeWarnings(chosen, [], live)).toEqual([]);
+    const [item] = mergeWarnings(chosen, [], { ...live, canAssignFaces: false });
+    expect(item.key).toBe("no-face-update");
+    expect(item.count).toBe(2);
+    expect(item.text).toContain("merges the people only");
+  });
+
+  it("has nothing to say for a clean selection", () => {
+    expect(mergeWarnings([candidate("a")], [], live)).toEqual([]);
+  });
+});
+
+describe("wording", () => {
+  it("maps every reason code to words and passes an unknown one through", () => {
+    for (const code of ["gone", "assigned_since", "stopped", "anchor_gone", "earlier_failure"]) {
+      expect(reasonText(code)).not.toBe(code);
+      expect(reasonText(code)).not.toContain("_");
+    }
+    expect(reasonText("new_reason")).toBe("new_reason");
+  });
+
+  it("gives progress as chunk, people, and faces, and says Simulating in a dry run", () => {
+    const running = run({ state: "running", outcome: null, chunk: { index: 2, count: 3 }, done: { people_merged: 50, faces_assigned: 0 } });
+    expect(progressText(running)).toBe("Merging chunk 2 of 3: 50 of 120 people, 0 of 12 faces");
+    expect(progressText({ ...running, mode: "dry_run" })).toBe("Simulating chunk 2 of 3: 50 of 120 people, 0 of 12 faces");
+    expect(progressText({ ...running, chunk: { index: 0, count: 3 } })).toBe("Merging: 50 of 120 people, 0 of 12 faces");
+  });
+
+  it("moves the bar by settled ids and ends at one for an empty run", () => {
+    const half = run({ merged: Array.from({ length: 60 }, (_, i) => ({ id: `m${i}`, kind: "person" as const })), failed: [], totals: { people: 120, faces: 0 } });
+    expect(progressFraction(half)).toBe(0.5);
+    expect(progressFraction(run({ totals: { people: 0, faces: 0 } }))).toBe(1);
+  });
+
+  it("gives one headline per outcome, the same for both modes apart from the Simulated prefix", () => {
+    expect(headline(run())).toBe("Merge completed");
+    expect(headline(run({ mode: "dry_run", outcome: "simulated" }))).toBe("Simulated merge completed");
+    const outcomes = ["completed", "partial", "stopped", "failed", "interrupted"] as const;
+    expect(new Set(outcomes.map((outcome) => headline(run({ outcome })))).size).toBe(5);
+    expect(headline(run({ outcome: "stopped", mode: "dry_run" }))).toBe("Simulated merge was stopped before it finished");
+  });
+
+  it("marks only a clean finish as good", () => {
+    expect(toneOf(run())).toBe("good");
+    expect(toneOf(run({ mode: "dry_run", outcome: "simulated" }))).toBe("good");
+    for (const outcome of ["partial", "stopped", "failed", "interrupted"] as const) expect(toneOf(run({ outcome }))).toBe("attention");
+  });
+
+  it("words the banner for success, a dry run, and a stop", () => {
+    expect(bannerText(run({ done: { people_merged: 37, faces_assigned: 12 } }), "Person 1")).toBe("Merged 37 people and 12 faces into Person 1");
+    expect(bannerText(run({ mode: "dry_run", outcome: "simulated", done: { people_merged: 3, faces_assigned: 0 } }), "Person 1")).toBe("Simulated: 3 people would be merged into Person 1");
+    expect(bannerText(run({ outcome: "stopped", totals: { people: 120, faces: 0 }, done: { people_merged: 50, faces_assigned: 0 } }), "Person 1")).toBe(
+      "Merge stopped: 50 of 120 people merged",
+    );
+  });
+
+  it("labels a run's outcome for the history list", () => {
+    expect(outcomeLabel(run({ outcome: "partial" }))).toBe("Partial");
+    expect(outcomeLabel(run({ state: "running", outcome: null }))).toBe("Running");
+  });
+});
+
+describe("pruneMerged", () => {
+  const selected = new Set(["a", "b", "c", "d"]);
+  const outcome = run({
+    merged: [
+      { id: "a", kind: "person" },
+      { id: "d", kind: "face" },
+    ],
+    failed: [{ id: "b", kind: "person", error: "boom" }],
+    not_attempted: [{ id: "c", kind: "person", reason: "stopped" }],
+  });
+
+  it("drops merged ids and keeps failed and not attempted ones selected", () => {
+    expect([...pruneMerged(selected, outcome)].sort()).toEqual(["b", "c"]);
+  });
+
+  it("keeps everything after a dry run, which moved nothing", () => {
+    expect([...pruneMerged(selected, { ...outcome, mode: "dry_run" })].sort()).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("does not change the set it was given", () => {
+    pruneMerged(selected, outcome);
+    expect(selected.size).toBe(4);
+  });
+});

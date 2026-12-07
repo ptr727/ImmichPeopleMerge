@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Re
 import { getJson, isAbort, messageOf } from "./api";
 import { isCurrentResponse } from "./logic";
 import { PEOPLE_PAGE, missingPages, pagesForRange, peopleUrl, queryKey } from "./people";
-import type { CandidatesResponse, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
+import type { CandidatesResponse, MergeRun, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
 
 export const STORE_POLL_MS = 1500;
+export const MERGE_POLL_MS = 500;
 
 export interface StoreState {
   data: StoreStatus | null;
@@ -278,8 +279,8 @@ export interface PeopleListing {
 }
 
 // A listing for one query, loaded page by page. A new query starts over, and its first page gives the total.
-export function usePeople(query: PeopleQuery): PeopleListing {
-  const key = queryKey(query);
+export function usePeople(query: PeopleQuery, epoch = 0): PeopleListing {
+  const key = `${queryKey(query)}#${epoch}`;
   const [state, setState] = useState<Listing>(() => emptyListing(""));
   const inflight = useRef(new Set<number>());
   const abort = useRef<AbortController | null>(null);
@@ -328,4 +329,37 @@ export function usePeople(query: PeopleQuery): PeopleListing {
     [total, pages, fetchPage],
   );
   return { total, pages, error: current.error, ensure };
+}
+
+// Polls a run's state until the caller passes null, and stops with the component. A failed poll is reported and retried.
+export function useMergePolling(runId: string | null, onState: (run: MergeRun) => void): string | null {
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (runId === null) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    const tick = () => {
+      getJson<MergeRun>(`/api/merge/${encodeURIComponent(runId)}`, controller.signal).then(
+        (run) => {
+          if (!active) return;
+          setError(null);
+          onState(run);
+          if (run.state === "running") timer = setTimeout(tick, MERGE_POLL_MS);
+        },
+        (failure: unknown) => {
+          if (!active || isAbort(failure)) return;
+          setError(messageOf(failure));
+          timer = setTimeout(tick, MERGE_POLL_MS);
+        },
+      );
+    };
+    timer = setTimeout(tick, MERGE_POLL_MS);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [runId, onState]);
+  return error;
 }
