@@ -14,6 +14,7 @@ from typing import Any, Literal, Protocol
 
 from immich_people_merge import state
 from immich_people_merge.immich_client import BulkIdResult, ImmichError, check_uuid, has_permission
+from immich_people_merge.tested_versions import judge
 from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
 
 Mode = Literal["live", "dry_run"]
@@ -417,6 +418,9 @@ class MergeEnvironment:
     settings: Callable[[], tuple[bool, int]]
     permissions: Callable[[], list[str] | None]
     live_executor: Callable[[], MergeExecutor]
+    # The server's version as Immich reports it now; raises MergeRefused when it cannot be read.
+    server_version: Callable[[], str]
+    allow_untested_version: bool
 
 
 class MergeManager:
@@ -444,6 +448,15 @@ class MergeManager:
                     mode = "dry_run"
                 elif faces and not has_permission(permissions, "face.update"):
                     raise MergeRefused(403, "The API key lacks face.update, which assigning faces needs")
+            if mode == "live" and not self._env.allow_untested_version:
+                # The version is read at this run's start, never cached, so a restart of the stack costs nothing.
+                try:
+                    version: str | None = self._env.server_version()
+                except MergeRefused:
+                    version = None
+                verdict = judge(version, override=False)
+                if not verdict.merge_allowed:
+                    raise MergeRefused(403, verdict.refusal())
             view = self._workbench.merge_view([anchor, *people], faces)
             if anchor not in view.people:
                 raise MergeRefused(404, f"{anchor} is not in the face store")

@@ -43,6 +43,7 @@ class Environment:
     cache_dir: Path
     port: int
     static_dir: Path
+    allow_untested_version: bool = False
 
     def __repr__(self) -> str:
         """Hide secret values from any log line or traceback."""
@@ -78,6 +79,7 @@ def load_environment(env: Mapping[str, str] | None = None) -> Environment:
         cache_dir=Path(source.get("PEOPLEMERGE_CACHE_DIR", "/cache")),
         port=port,
         static_dir=Path(source.get("PEOPLEMERGE_STATIC_DIR", "/app/static")),
+        allow_untested_version=source.get("PEOPLEMERGE_ALLOW_UNTESTED_VERSION", "").strip().lower() == "true",
     )
 
 

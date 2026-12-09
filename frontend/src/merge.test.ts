@@ -60,8 +60,15 @@ function run(extra: Partial<MergeRun> = {}): MergeRun {
   };
 }
 
-function status(permissions: string[] | null, dryRun = false): Status {
-  return { settings: { dry_run: dryRun }, key: { present: true, permissions, error: null } } as unknown as Status;
+const inRange = { tested_lowest: "3.4.2", tested_highest: "4.0.0", in_range: true, override: false, merge_allowed: true };
+
+function status(permissions: string[] | null, dryRun = false, versionCheck: Partial<typeof inRange> = {}, version = "3.4.2"): Status {
+  return {
+    settings: { dry_run: dryRun },
+    key: { present: true, permissions, error: null },
+    immich: { version },
+    version_check: { ...inRange, ...versionCheck },
+  } as unknown as Status;
 }
 
 describe("requestSummary", () => {
@@ -78,7 +85,7 @@ describe("requestSummary", () => {
 
 describe("mergeMode", () => {
   it("is live when the key can merge and dry run is off", () => {
-    expect(mergeMode(status(["person.merge", "face.update"]))).toEqual({ dryRun: false, reason: null, canAssignFaces: true });
+    expect(mergeMode(status(["person.merge", "face.update"]))).toEqual({ dryRun: false, reason: null, canAssignFaces: true, blocked: null });
   });
 
   it("names the setting when dry run is on", () => {
@@ -91,6 +98,27 @@ describe("mergeMode", () => {
     expect(mode.reason).toBe("The API key lacks person.merge.");
   });
 
+  it("blocks a live merge on an untested version and names the version, the range, and the override", () => {
+    const untested = { in_range: false, merge_allowed: false };
+    const mode = mergeMode(status(["person.merge"], false, untested, "4.1.0"));
+    expect(mode.blocked).toContain("Immich 4.1.0 is outside");
+    expect(mode.blocked).toContain("3.4.2 to 4.0.0");
+    expect(mode.blocked).toContain("PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true");
+  });
+
+  it("says so when the version could not be read", () => {
+    const untested = { in_range: false, merge_allowed: false };
+    const mode = mergeMode({ ...status(["person.merge"], false, untested), immich: { version: null } } as unknown as Status);
+    expect(mode.blocked).toContain("could not be read");
+  });
+
+  it("never blocks a dry run, and never blocks when the override allows merging", () => {
+    const untested = { in_range: false, merge_allowed: false };
+    expect(mergeMode(status(["person.merge"], true, untested, "4.1.0")).blocked).toBeNull();
+    expect(mergeMode(status(["person.read"], false, untested, "4.1.0")).blocked).toBeNull();
+    expect(mergeMode(status(["person.merge"], false, { in_range: false, override: true }, "4.1.0")).blocked).toBeNull();
+  });
+
   it("flags loose faces only for a live key without face.update, and accepts a full-access key", () => {
     expect(mergeMode(status(["person.merge"])).canAssignFaces).toBe(false);
     expect(mergeMode(status(["all"])).canAssignFaces).toBe(true);
@@ -99,7 +127,7 @@ describe("mergeMode", () => {
 });
 
 describe("confirmLabel and buildRequest", () => {
-  const live = { dryRun: false, reason: null, canAssignFaces: true };
+  const live = { dryRun: false, reason: null, canAssignFaces: true, blocked: null };
   const chosen = [candidate("a"), candidate("b"), loose("c")];
 
   it("reads Simulate merge in a dry run and the counts when live", () => {
@@ -119,7 +147,7 @@ describe("confirmLabel and buildRequest", () => {
 });
 
 describe("mergeWarnings", () => {
-  const live = { dryRun: false, reason: null, canAssignFaces: true };
+  const live = { dryRun: false, reason: null, canAssignFaces: true, blocked: null };
 
   it("counts and lists each kind apart", () => {
     const chosen = [

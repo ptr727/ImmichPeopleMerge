@@ -44,7 +44,7 @@ const info: ConfirmInfo = {
   anchorFace: "af",
   chosen: [person],
   hiddenSelected: [],
-  mode: { dryRun: false, reason: null, canAssignFaces: true },
+  mode: { dryRun: false, reason: null, canAssignFaces: true, blocked: null },
 };
 
 const running: MergeRun = {
@@ -104,6 +104,19 @@ describe("MergeDialog", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" })));
     await waitFor(() => expect(screen.getByTestId("merge-refusal").textContent).toContain("A merge is already running"));
     expect(screen.getByRole("button", { name: "Show the running merge" })).toBeTruthy();
+  });
+
+  it("explains an untested Immich version and disables the live merge button", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const reason = "Immich 4.1.0 is outside the range this release was tested on (3.4.2 to 4.0.0), so merging is off.";
+    const blocked: ConfirmInfo = { ...info, mode: { ...info.mode, blocked: reason } };
+    render(<MergeDialog confirm={blocked} initialRun={null} lookup={new Map()} onClose={vi.fn()} />);
+    expect(screen.getByTestId("merge-blocked").textContent).toContain(reason);
+    const button = screen.getByRole("button", { name: "Merge 1 person" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   describe("a report opened from history", () => {

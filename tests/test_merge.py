@@ -28,11 +28,21 @@ Doc = dict[str, Any]
 class Live:
     """An app over a stub with merges enabled, and the ids a test merges."""
 
-    def __init__(self, tmp_path: Path, corpus: Corpus, permissions: list[str] | None = None, chunk: int | None = None):
+    def __init__(
+        self,
+        tmp_path: Path,
+        corpus: Corpus,
+        permissions: list[str] | None = None,
+        chunk: int | None = None,
+        version: tuple[int, int, int] | None = None,
+        allow_untested_version: bool = False,
+    ):
         self.tmp_path = tmp_path
         self.corpus = corpus
         self.stub = library_stub(corpus, permissions)
-        self.client, self.workbench = make_app(tmp_path, self.stub)
+        if version is not None:
+            self.stub.version = version
+        self.client, self.workbench = make_app(tmp_path, self.stub, allow_untested_version=allow_untested_version)
         changes: dict[str, object] = {"dry_run": False}
         if chunk is not None:
             changes["merge_chunk_size"] = chunk
@@ -660,8 +670,8 @@ def test_a_journal_write_failure_at_the_start_releases_the_executor(
     monkeypatch.setattr(ImmichClient, "close", lambda self: (closed.append(True), real_close(self))[1])
     with pytest.raises(sqlite3.OperationalError):
         client.post("/api/merge", json={"anchor_id": live.anchor, "person_ids": live.sources[:2]})
-    # One client read the permissions and one was built for the executor, and both were closed.
-    assert len(closed) == 2
+    # One client read the permissions, one read the version, and one was built for the executor, and all were closed.
+    assert len(closed) == 3
 
 
 class DroppingExecutor(ApiExecutor):

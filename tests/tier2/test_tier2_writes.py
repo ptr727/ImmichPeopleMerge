@@ -37,6 +37,8 @@ def manager(tier2: Tier2, tmp_path: Path, workbench: Workbench) -> MergeManager:
             settings=lambda: (False, 50),
             permissions=lambda: permissions,
             live_executor=lambda: ApiExecutor(ImmichClient(tier2.url, tier2.api_key)),
+            server_version=lambda: ImmichClient(tier2.url, tier2.api_key).server_version(),
+            allow_untested_version=False,
         ),
     )
 

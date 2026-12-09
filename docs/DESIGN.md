@@ -279,6 +279,7 @@ Process configuration comes from environment variables.
 | `PEOPLEMERGE_CACHE_DIR` | Image cache directory | `/cache` |
 | `PEOPLEMERGE_PORT` | Listen port | `8080` |
 | `PEOPLEMERGE_STATIC_DIR` | Built frontend files | `/app/static` |
+| `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` lifts the untested-version merge gate (section 5, Compatibility Rules item 6); any other value leaves it on | unset |
 
 A secret read from `NAME_FILE` wins over `NAME`.
 The `Environment` representation reports only whether each secret is set.
@@ -337,12 +338,21 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    The one exception is `GET /server/features` on 3.x, called only where `GET /admin/config/fields` is absent.
    It is deprecated since 3.2.0, and it is the only 3.x response reporting a config file in use, which 3.x needs for the write gate below.
    A `null` or empty person name both mean unnamed.
-6. **Startup checks the schema and the server version.**
+6. **Startup checks the schema, and each merge run checks the server version.**
    A missing table or column stops the tool, naming it.
-   Each release carries the range of Immich versions its Tier 2 suite passed on.
+   Each release carries the range of Immich versions its Tier 2 suite passed on, in `tested_versions.py`.
+   The range is the inclusive span between the lowest and highest `reported` value in `tests/tier2/versions.json`, compared as major, minor, and patch integers.
+   A test fails when the packaged range and the matrix disagree.
    The suite has passed on 3.4.2 and `v4.0.0-rc.0`, each at minimum recognized faces 1 and 3.
+   A 4.0.0 release candidate reports `4.0.0`, the same as the final release, so the two cannot be told apart at runtime and the range does not try to.
    On a version outside that range, browsing still works if the schema check passes.
-   Merging is off unless `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true` is set (planned), and the UI says why.
+   A live merge request is refused with 403 before anything is journaled, and the detail names the version, the tested range, and `PEOPLEMERGE_ALLOW_UNTESTED_VERSION`.
+   A server version that cannot be read is treated the same way.
+   A dry run is still allowed, since it sends nothing to Immich.
+   The variable set to `true` lifts the refusal, and then the version is not read at all.
+   The version is read from Immich at the start of each run, never once at startup, so a stack restart that brings Immich up after this tool cannot leave the tool stuck.
+   `/api/status` reports the tested range, whether the current version is inside it, and whether the override is set, as `version_check`.
+   The merge confirmation dialog shows the reason and disables the live merge button.
 7. **Tier 2 runs against every supported version** (section 8), starting with 3.4.2 and `v4.0.0-rc.0`.
 
 ### Database Reads (read-only)
@@ -822,7 +832,8 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    - what will be sent, as "N people (F faces) and L loose faces", counting only the selected cards in view;
    - the mode, announced from `/api/status` before the run exists, since the server decides it at the start.
      In dry run it says why ("Dry run is on in Settings" or "The API key lacks person.merge") and the button reads "Simulate merge".
-     Live, the button reads "Merge N people and L faces";
+     Live, the button reads "Merge N people and L faces".
+     On an untested Immich version a live merge shows "Merging is off" with the version, the tested range, and the override, and the button is disabled;
    - warnings, each counted and listed: selected candidates that share a photo with the anchor, named people among the sources (Immich keeps the anchor's name and copies a source's name only where the anchor has none), hidden people, and selected candidates the slider or a filter hides, which are not sent;
    - loose faces that a live key without `face.update` cannot assign.
      The warning says confirming merges the people only, and the request carries `face_ids: []`;
@@ -834,6 +845,9 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    With `dry_run` set the run is a dry run and Immich is not asked anything.
    Otherwise the key's permissions are read from Immich at that moment.
    A key lacking `person.merge` makes the run a dry run, and a request with loose faces against a key lacking `face.update` is refused with 403 before anything is journaled.
+   A live run then reads the server version, and a version outside the tested range, or one that cannot be read, is refused with 403 before anything is journaled unless `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true`.
+   An untested version refuses rather than forcing a dry run, so a request meant to merge never quietly becomes a simulation the user has to notice.
+   A run that is already a dry run, by setting or by key, is not refused on any version.
    A dry run uses `DryRunExecutor`, which answers success for every id and calls nothing, and a live run uses `ApiExecutor`.
    The run records its mode, `live` or `dry_run`, in the journal and in its state.
 3. **The request is classified before any write.**

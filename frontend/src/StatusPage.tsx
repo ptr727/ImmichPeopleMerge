@@ -47,6 +47,12 @@ function KeyCard({ status }: { status: Status }) {
           ? "Merges are sent to Immich."
           : "Merges are only simulated: dry-run is on or the key lacks person.merge."}
       </Note>
+      {!status.version_check.merge_allowed && (
+        <Note>
+          Immich {status.immich.version ?? "(version unreadable)"} is outside the tested range {status.version_check.tested_lowest} to{" "}
+          {status.version_check.tested_highest}, so live merging is refused. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.
+        </Note>
+      )}
       <Row label="Settings mode">
         <Badge ok={modes.settings_readable}>{settings.label}</Badge>
       </Row>

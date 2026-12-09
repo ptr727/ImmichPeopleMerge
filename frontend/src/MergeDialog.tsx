@@ -73,7 +73,7 @@ function Confirm({ info, onStarted, onCancel }: { info: ConfirmInfo; onStarted: 
           <button type="button" onClick={onCancel} disabled={sending} className={buttonClass}>
             Cancel
           </button>
-          <button type="button" onClick={send} disabled={sending} className={primaryClass}>
+          <button type="button" onClick={send} disabled={sending || mode.blocked !== null} className={primaryClass}>
             {sending ? "Starting..." : confirmLabel(mode, chosen)}
           </button>
         </>
@@ -90,7 +90,14 @@ function Confirm({ info, onStarted, onCancel }: { info: ConfirmInfo; onStarted: 
       <p data-testid="merge-summary">
         <span className="font-semibold">{requestSummary(chosen)}</span> will be {mode.dryRun ? "simulated as merged" : "merged"} into this person.
       </p>
-      {mode.dryRun ? (
+      {mode.blocked !== null ? (
+        <p role="alert" data-testid="merge-blocked" className="flex items-start gap-2 rounded border border-bad-fg bg-bad-bg px-3 py-2 text-bad-fg">
+          <WarnIcon className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            <strong>Merging is off.</strong> {mode.blocked}
+          </span>
+        </p>
+      ) : mode.dryRun ? (
         <p role="note" data-testid="merge-mode" className="flex items-start gap-2 rounded bg-warn-bg px-3 py-2 text-warn-fg">
           <WarnIcon className="mt-0.5 h-4 w-4 shrink-0" />
           <span>

@@ -30,6 +30,13 @@ export interface Status {
     settings_readable: boolean;
     settings_writable: boolean;
   };
+  version_check: {
+    tested_lowest: string;
+    tested_highest: string;
+    in_range: boolean;
+    override: boolean;
+    merge_allowed: boolean;
+  };
   database: {
     reachable: boolean;
     schema_ok: boolean;

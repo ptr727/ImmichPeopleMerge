@@ -23,6 +23,7 @@ const status: Status = {
   key: { present: true, permissions: ["person.merge", "person.read"], error: null },
   admin_key: { present: false, permissions: null, error: null },
   modes: { merge_enabled: false, settings_readable: false, settings_writable: false },
+  version_check: { tested_lowest: "3.4.2", tested_highest: "4.0.0", in_range: true, override: false, merge_allowed: true },
   database: {
     reachable: true,
     schema_ok: false,

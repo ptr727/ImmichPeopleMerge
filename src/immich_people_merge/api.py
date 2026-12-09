@@ -29,6 +29,7 @@ from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_s
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
+from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge
 from immich_people_merge.workbench import (
     NamedFilter,
     NotLoading,
@@ -152,6 +153,7 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
     key_perms: list[str] = key["permissions"] or []
     admin_perms: list[str] = admin["permissions"] or []
     database = deps.database_check(env.database_url)
+    verdict = judge(immich["version"], env.allow_untested_version)
     return {
         "tool": {"version": get_version(), "config_dir": str(env.config_dir), "settings_error": deps.settings.error},
         "settings": settings.model_dump(),
@@ -159,10 +161,19 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
         "key": key,
         "admin_key": admin,
         "modes": {
-            "merge_enabled": has_permission(key_perms, "person.merge") and not settings.dry_run,
+            "merge_enabled": has_permission(key_perms, "person.merge")
+            and not settings.dry_run
+            and verdict.merge_allowed,
             "settings_readable": has_permission(admin_perms, "adminConfig.read"),
             "settings_writable": has_permission(admin_perms, "adminConfig.update")
             and settings.allow_immich_config_writes,
+        },
+        "version_check": {
+            "tested_lowest": format_version(TESTED_LOWEST),
+            "tested_highest": format_version(TESTED_HIGHEST),
+            "in_range": verdict.in_range,
+            "override": verdict.override,
+            "merge_allowed": verdict.merge_allowed,
         },
         "database": {
             "reachable": database.reachable,
@@ -408,13 +419,30 @@ def create_app(deps: Dependencies) -> FastAPI:
         finally:
             client.close()
 
+    def server_version() -> str:
+        """The server's version as Immich reports it now."""
+        client = immich_client()
+        try:
+            return client.server_version()
+        except ImmichError as error:
+            raise MergeRefused(502, f"Reading the Immich version: {error}") from error
+        finally:
+            client.close()
+
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
         return current.dry_run, current.merge_chunk_size
 
     merges = MergeManager(
         workbench,
-        MergeEnvironment(deps.env.config_dir, tool_settings, key_permissions, lambda: ApiExecutor(immich_client())),
+        MergeEnvironment(
+            deps.env.config_dir,
+            tool_settings,
+            key_permissions,
+            lambda: ApiExecutor(immich_client()),
+            server_version,
+            deps.env.allow_untested_version,
+        ),
     )
 
     @app.exception_handler(NotReady)
