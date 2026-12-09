@@ -755,7 +755,7 @@ The tool starts no job.
 | ? | Shortcut help |
 
 In the people browser the arrows move focus over the cards.
-Enter or a click adds faces, `U` tags unknown faces, `/` focuses the search, and `?` shows help.
+There Enter or a click adds faces, `U` tags unknown faces, `/` focuses the search, and `?` shows help.
 `Esc` in the workbench closes the viewer, help, or a dialog first, then clears the selection.
 With nothing open and nothing selected it returns to the people browser, the same as the "Change person" button.
 Out of view selected cards count as selected, so they are cleared before Esc leaves.
@@ -969,7 +969,7 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    | `interrupted` | The process ended before the run did, set at the next startup |
    | `failed` | The run halted on something other than Immich reporting an id as failed. The cause was the anchor vanishing, the anchor's own result missing or failed, a verification mismatch, an Immich error, or an unexpected error |
    | `stopped` | A stop request ended the run before everything was sent |
-   | `partial` | Immich reported an id as failed and the re-read agrees with the rest, which stops the run. Some requested ids may also not have been attempted, because they were gone or assigned |
+   | `partial` | One of two causes. Immich reported an id as failed and the re-read agrees with the rest, which stops the run. Or some requested ids were not attempted because they were gone or assigned |
    | `simulated` | A dry run with nothing failed or not attempted |
    | `completed` | A live run with nothing failed or not attempted |
 

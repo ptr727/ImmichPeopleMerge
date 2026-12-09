@@ -391,7 +391,10 @@ describe("matching faces", () => {
       const sorted = sortCandidates(big, "matching", limit);
       expect(sorted).toHaveLength(big.length);
       const counts = sorted.map((c) => matchingCount(c, limit));
-      for (let i = 1; i < counts.length; i += 1) expect(counts[i]).toBeLessThanOrEqual(counts[i - 1]);
+      for (let i = 1; i < counts.length; i += 1) {
+        expect(counts[i]).toBeLessThanOrEqual(counts[i - 1]);
+        if (counts[i] === counts[i - 1]) expect(sorted[i].best_distance).toBeGreaterThanOrEqual(sorted[i - 1].best_distance);
+      }
     }
   });
 });

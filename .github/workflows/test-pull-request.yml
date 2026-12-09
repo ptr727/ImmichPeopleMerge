@@ -47,6 +47,7 @@ jobs:
               - '.dockerignore'
             frontend:
               - 'frontend/**'
+              - '.github/workflows/test-pull-request.yml'
               - 'src/**'
               - 'tests/stub_*.py'
               - 'tests/support.py'
