@@ -117,7 +117,8 @@ Large counts of small clusters are its normal case, not an edge case.
 
 ### Immich 4.0 (read at tag `v4.0.0-rc.0` and the draft release and migration posts)
 
-Immich 4.0 will very likely ship before this tool does, so 4.0 is the primary target and 3.4 the secondary one.
+3.4.2, the current release, is the primary target.
+The 4.0 release candidate is tested too, and verifying 4.0.0 final is a follow-up after the beta release rather than a step before it (section 12 "Still to Verify").
 
 - **What this design touches is unchanged in the release candidate.**
   `asset-face.table.ts`, `face-search.table.ts`, `person.table.ts`, and `person-group.table.ts` are byte-identical to 3.4.2.
@@ -1086,7 +1087,7 @@ No other operating system is required.
 | P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | Done. The API tests pass against the stub, which serves people, faces, merge, and images and runs over HTTP through `tests/stub_server.py`. |
 | P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Done. The section 9 screenshots are reviewed in both themes, and the Playwright assertions pass against the stub. The confirmation, progress, and partial-failure screenshots and the 120-person chunk assertion move to P5. |
 | P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | Done. The 120-person stub merge in three chunks (`tests/test_merge.py`), the injected-failure tests, and the browser specs for the confirmation, a live merge, a dry run, Stop, a reload during a run, and a partial failure pass. The confirmation, progress, partial-report, and banner screenshots are reviewed. |
-| P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Done. Tier 2 passes against Immich 3.4.2 and `v4.0.0-rc.1` at minimum recognized faces 1 and 3, and the tool runs on the test Immich reading its Postgres. 4.0.0 joins the matrix once it is tagged. |
+| P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Done. Tier 2 passes against Immich 3.4.2 and `v4.0.0-rc.1` at minimum recognized faces 1 and 3, and the tool runs on the test Immich reading its Postgres. 4.0.0 final joins the matrix as a follow-up once it is tagged, and does not hold up P7. |
 | P7 | Beta and first public release, with develop prereleases and develop-tagged images | A beta build is published and its image runs |
 | P8 | Trial on a real library in dry-run, using a disposable copy | The maintainer accepts the workflow on the real library |
 | P9 | Enable merges, first release, README with synthetic screenshots | First real merges verified in Immich |
@@ -1149,6 +1150,7 @@ No `v4.0.0` tag existed yet.
 ### Still to Verify
 
 - **Immich 4.0 final against the release candidate.**
+  This is a follow-up once `v4.0.0` is tagged, and it does not hold up the beta release.
   Re-diff the four schema files, the person and face controllers, and the permission enum at the `v4.0.0` tag, and read what #33591 removed.
   Between `v4.0.0-rc.0` and `v4.0.0-rc.1` the four schema files, the permission enum, and `docker/docker-compose.yml` are unchanged.
   The person and API-key controllers swap which verb is the documented update route (`PATCH` becomes the default and `PUT` is excluded from the schema), and the tool calls neither route.
