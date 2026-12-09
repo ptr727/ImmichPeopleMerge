@@ -961,6 +961,28 @@ It is torn down after the run.
   Each run uses the database image that version's Compose file names.
   This catches schema drift and removed endpoints, and it sets the tested range the startup check enforces.
 
+**Running the harness:**
+
+- `uv run python scripts/tier2.py` runs every version in `tests/tier2/versions.json` at minimum recognized faces 1 and 3.
+  `--version`, `--min-faces`, and the four `--*-timeout` options narrow or bound a run, and arguments after `--` go to pytest.
+- `uv run python scripts/tier2_corpus.py fetch` downloads and verifies the corpus alone.
+  Images live in `${XDG_CACHE_HOME:-$HOME/.cache}/immich-people-merge/tier2-corpus`, one file per SHA-256.
+  Wikimedia answers a burst of requests with a ten-minute 429, so the fetch waits out `Retry-After` and a cold cache can take a while.
+- Each run gets a project named `ipm-tier2-<version>-m<minimum faces>-<random>`, with named volumes and ports published on 127.0.0.1 only.
+  Every Compose command names that project, so no other container, network, or volume is read or changed.
+  `down -v` runs on success, on failure, and on SIGINT, SIGTERM, or SIGHUP, and the driver then lists the project's containers, networks, and volumes to prove none remain.
+- `tests/tier2/compose.yml` holds the four services, and `tests/tier2/versions.json` copies the images and the machine learning model revision from each version's own `docker-compose.yml` at its tag.
+  Adding a version means adding its entry and its matrix line in `.github/workflows/test-immich-tier2.yml`.
+- The driver waits for the server and the schema, creates the admin, sets recognition to a maximum distance of 0.3 with the minimum faces under test, and turns off smart search, OCR, and duplicate detection.
+  It then uploads the corpus, waits until every queue is idle and the face counts hold still, and names one person per identity, the one holding most faces from that identity's single-person portraits.
+  Every wait is bounded and ends as met, timed out, or the check failing, and the driver logs which.
+- The suite is `pytest -m tier2` over `tests/tier2`.
+  It is skipped unless the driver's environment is set, so an ordinary `pytest` run never needs Docker.
+  The `database_url` and `api_key` fixtures in `tests/tier2/conftest.py` carry `PEOPLEMERGE_TEST_DATABASE_URL` and the tool's key.
+  The Postgres source and the ranking-quality tests read them from there.
+  The suite runs its real merge and loose-face assignment through `MergeManager` and `ApiExecutor` over a test-side database source.
+- `.github/workflows/test-immich-tier2.yml` runs one job per version on `workflow_dispatch` and weekly.
+
 ### Tier 3: A Disposable Copy of a Real Library, Dry-Run
 
 The tool runs against a disposable copy of a real library, for example a filesystem snapshot clone of the Immich database and media.
