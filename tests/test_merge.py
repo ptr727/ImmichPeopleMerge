@@ -736,6 +736,7 @@ def test_a_face_call_lost_to_a_transport_error_is_verified_by_the_re_read(
     assert document["failed"] == []
     assert document["not_attempted"] == []
     assert live.face_owners(faces) == {live.anchor}
+    assert [json.loads(request.content)["id"] for request in live.writes()] == faces
 
 
 def test_a_face_call_lost_to_a_transport_error_that_never_applied_is_failed_by_the_re_read(
