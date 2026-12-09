@@ -386,13 +386,16 @@ class MergeRun:
     def _assign_group(self, group: list[MergeFace], current: dict[str, MergeFace]) -> None:
         loose: list[MergeFace] = []
         for face in group:
-            if face.id in current and current[face.id].person_id is not None:
+            if face.id not in current:
+                self._record(self._not_attempted, face.id, "face", "reason", GONE)
+            elif current[face.id].person_id is not None:
                 self._record(self._not_attempted, face.id, "face", "reason", ASSIGNED_SINCE)
             else:
                 loose.append(face)
         self._begin_write([{"id": face.id, "kind": "face"} for face in loose])
         sent: list[MergeFace] = []
         send_error: str | None = None
+        hard = False
         for face in loose:
             self._mark_sent(face.id)
             try:
@@ -403,6 +406,7 @@ class MergeRun:
                     # A transport error may still have reached Immich, so the re-read decides.
                     sent.append(face)
                 else:
+                    hard = True
                     self._failed_with(face.id, "face", send_error)
                 break
             sent.append(face)
@@ -421,6 +425,7 @@ class MergeRun:
                     # A face deleted in Immich meanwhile was not assigned, but it says nothing wrong about the run.
                     self._failed_with(face.id, "face", "verification failed: the face no longer exists")
                 elif now.person_id != self._anchor_id:
+                    hard = True
                     send_error = send_error or "a face is not on the anchor after the call"
                     self._failed_with(face.id, "face", "verification failed: the face is not on the anchor")
                 else:
@@ -428,8 +433,12 @@ class MergeRun:
         with self._lock:
             self._in_flight = []
         self._save()
-        if send_error is not None:
+        if hard:
             raise _Halt("failed", EARLIER_FAILURE, send_error)
+        rest = loose[len(sent) :]
+        if rest:
+            # A transport error that the re-read shows applied does not halt, so the unsent faces follow.
+            self._assign_group(rest, self._require_anchor([face.id for face in rest]))
 
 
 def _unmerged(
@@ -478,7 +487,7 @@ class MergeManager:
             mode: Mode = "dry_run" if dry_run else "live"
             if mode == "live":
                 permissions = self._env.permissions()
-                if people and not has_permission(permissions, "person.merge"):
+                if not has_permission(permissions, "person.merge"):
                     mode = "dry_run"
                 elif faces and not has_permission(permissions, "face.update"):
                     raise MergeRefused(403, "The API key lacks face.update, which assigning faces needs")

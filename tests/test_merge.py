@@ -731,11 +731,11 @@ def test_a_face_call_lost_to_a_transport_error_is_verified_by_the_re_read(
     faces = live.loose[:3]
     break_reassign(monkeypatch, faces[1], ImmichError("Immich is unreachable: ReadTimeout"), apply=True)
     document = live.run(faces=faces)
-    assert document["outcome"] == "failed"
-    assert ids_of(document["merged"]) == faces[:2]
+    assert document["outcome"] == "completed"
+    assert ids_of(document["merged"]) == faces
     assert document["failed"] == []
-    assert document["not_attempted"] == [{"id": faces[2], "kind": "face", "reason": "earlier_failure"}]
-    assert "unreachable" in document["error"]
+    assert document["not_attempted"] == []
+    assert live.face_owners(faces) == {live.anchor}
 
 
 def test_a_face_call_lost_to_a_transport_error_that_never_applied_is_failed_by_the_re_read(
@@ -747,6 +747,8 @@ def test_a_face_call_lost_to_a_transport_error_that_never_applied_is_failed_by_t
     assert ids_of(document["merged"]) == [faces[0]]
     assert ids_of(document["failed"]) == [faces[1]]
     assert "verification failed" in document["failed"][0]["error"]
+    assert document["not_attempted"] == [{"id": faces[2], "kind": "face", "reason": "earlier_failure"}]
+    assert "unreachable" in document["error"]
 
 
 def test_a_face_call_refused_with_a_status_is_failed_without_the_re_read(
@@ -778,6 +780,26 @@ def test_a_face_assigned_after_the_request_is_skipped_not_moved(live: Live) -> N
     assert document["not_attempted"] == [{"id": faces[1], "kind": "face", "reason": "assigned_since"}]
     assert [json.loads(r.content)["id"] for r in live.writes()] == [faces[0], faces[2]]
     assert live.face_owners([faces[1]]) == {live.sources[5]}
+
+
+def test_a_face_gone_before_its_group_is_not_attempted(live: Live) -> None:
+    faces = live.loose[:3]
+    real = live.workbench.merge_view
+    reads: list[int] = []
+
+    def watching(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
+        reads.append(1)
+        view = real(people, wanted)
+        if len(reads) == 2:
+            view = dataclasses.replace(view, faces={k: v for k, v in view.faces.items() if k != faces[1]})
+        return view
+
+    live.workbench.merge_view = watching  # type: ignore[method-assign]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "partial"
+    assert ids_of(document["merged"]) == [faces[0], faces[2]]
+    assert document["not_attempted"] == [{"id": faces[1], "kind": "face", "reason": "gone"}]
+    assert [json.loads(r.content)["id"] for r in live.writes()] == [faces[0], faces[2]]
 
 
 def test_an_unexpected_failure_mid_group_fails_only_the_sent_faces(live: Live, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -823,10 +845,9 @@ def test_a_snapshot_is_done_only_with_an_outcome(live: Live, tmp_path: Path) -> 
     assert (document["state"], document["outcome"]) == ("running", None)
 
 
-def test_loose_faces_run_live_without_person_merge(tmp_path: Path, corpus: Corpus) -> None:
+def test_loose_faces_without_person_merge_run_as_a_dry_run(tmp_path: Path, corpus: Corpus) -> None:
     live = Live(tmp_path, corpus, permissions=["person.read", "face.update"])
     document = live.run(faces=live.loose[:2])
-    assert (document["mode"], document["outcome"]) == ("live", "completed")
-    assert live.face_owners(live.loose[:2]) == {live.anchor}
-    mixed = live.run(live.sources[:2], live.loose[2:3])
-    assert mixed["mode"] == "dry_run"
+    assert (document["mode"], document["outcome"]) == ("dry_run", "simulated")
+    assert live.writes() == []
+    assert live.face_owners(live.loose[:2]) == {None}
