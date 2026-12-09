@@ -71,5 +71,6 @@ def test_a_named_person_ranks_its_own_identity_above_every_other_identity(
         f"ranking at cap {CAP}: recall {recall:.3f}, precision {precision:.3f}, "
         f"identities {len(recalls)}, inversions {inversions}"
     )
+    assert not inversions, f"other-identity people ranked ahead of an own-identity person: {inversions}"
     assert recall > 0.5
     assert precision > 0.5

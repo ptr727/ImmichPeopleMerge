@@ -1073,7 +1073,7 @@ It is torn down after the run.
   On `v4.0.0-rc.1` at minimum faces 1 the recall is 0.671 and the precision is 1.0 over 8 identities, with no inversions.
   At minimum faces 3 on `v4.0.0-rc.1` the measurement covers one identity, with recall 1.0 and precision 1.0.
   At minimum faces 3 few identities keep a second person holding only their own portraits, so the measurement covers one identity.
-  The test asserts only that recall and precision exceed 0.5.
+  The test asserts that no inversion occurs and that recall and precision exceed 0.5.
 - A full run of both versions at both settings takes about five minutes on a warm cache, including the server's own start.
   `v4.0.0-rc.1` took 268 seconds at minimum faces 1, with its images pulled, and 71 seconds at minimum faces 3.
 - `.github/workflows/test-immich-tier2.yml` runs one job per version on `workflow_dispatch` and weekly.
