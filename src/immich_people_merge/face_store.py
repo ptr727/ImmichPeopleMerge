@@ -96,7 +96,7 @@ class FixtureSource:
     """A `FaceSource` over snapshots held in memory. Replace `assignments` to simulate a merge.
 
     `faces` is the whole database. A load returns the faces the current assignments list, in a copy that the store
-    may normalize in place, followed by `spare_rows` rows of spare capacity.
+    may normalize in place. The copy is followed by `spare_rows` rows of spare capacity.
     """
 
     def __init__(self, faces: FaceSnapshot, assignments: AssignmentSnapshot, spare_rows: int = 0) -> None:
@@ -159,7 +159,8 @@ class FaceStore:
 
     def __init__(self, faces: FaceSnapshot, assignments: AssignmentSnapshot) -> None:
         buffer = faces.embeddings
-        # A float32, C-contiguous, writable matrix is adopted as it is. Anything else is converted into a copy.
+        # A float32, C-contiguous, writable matrix is adopted as it is.
+        # Anything else is converted into a copy.
         if not (buffer.dtype == np.float32 and buffer.flags.c_contiguous and buffer.flags.writeable):
             buffer = np.array(buffer, dtype=np.float32)
         if buffer.ndim != 2:

@@ -44,7 +44,8 @@ export async function useTheme(page: Page, theme: "dark" | "light", mode: { live
 
 export const cards = (page: Page) => page.locator('[role="gridcell"][data-index]');
 
-// The people browser's cards. Candidate cards have a data-candidate-id, and these have a data-person-id.
+// The people browser's cards.
+// Candidate cards have a data-candidate-id, and these have a data-person-id.
 export const personCards = (page: Page) => page.locator('[data-testid="people-grid"] [data-person-id]');
 
 export async function openBrowser(page: Page, base: string): Promise<void> {
@@ -116,7 +117,8 @@ export async function firstPersonId(base: string): Promise<string> {
   return (await people(base, 1))[0].id;
 }
 
-// Scrolls the grid until the candidate's card is rendered, then clicks it. The grid is virtualized, so a card far down is not in the DOM yet.
+// Scrolls the grid until the candidate's card is rendered, then clicks it.
+// The grid is virtualized, so a card far down is not in the DOM yet.
 export async function revealAndSelect(page: Page, id: string): Promise<void> {
   const grid = page.getByTestId("grid");
   const card = page.locator(`[data-candidate-id="${id}"]`);

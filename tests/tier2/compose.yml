@@ -1,8 +1,8 @@
-# The Tier 2 stack: Immich's own four services as its docker-compose.yml names them, minus everything that
-# is not needed to run detection and recognition.
+# The Tier 2 stack is Immich's own four services as its docker-compose.yml names them.
+# It leaves out everything that is not needed to run detection and recognition.
 #
-# The driver (scripts/tier2.py) passes the version, the two images, and the secrets through the environment and
-# always names the project with -p, so this file is never run bare and never touches another stack.
+# The driver (scripts/tier2.py) passes the version, the two images, and the secrets through the environment.
+# It always names the project with -p, so this file is never run bare and never touches another stack.
 # No container_name is set, so a project name makes every container and network name unique.
 # Volumes are named and belong to the project, so `down -v` removes every byte the run wrote.
 # The database and the server publish on 127.0.0.1 only, on ports Docker picks.

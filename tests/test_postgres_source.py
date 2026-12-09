@@ -281,7 +281,8 @@ def scratch() -> Iterator[Scratch]:
 
 @needs_database
 def test_another_owners_faces_and_people_never_enter_the_store(scratch: Scratch) -> None:
-    # Owner MINE has a person on SHARED_GROUP. Owner OTHER has a different person on the same group id.
+    # Owner MINE has a person on SHARED_GROUP.
+    # Owner OTHER has a different person on the same group id.
     scratch.add_person(MINE, SHARED_GROUP, "Mine", face_id(1))
     scratch.add_person(OTHER, SHARED_GROUP, "Theirs", face_id(3))
     scratch.add_face(1, MINE, SHARED_GROUP, ASSET_A)

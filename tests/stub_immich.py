@@ -1,8 +1,8 @@
 """A stub Immich answering the routes the tool calls, with 3.4.2 and 4.0 behavior where they differ.
 
-The shapes follow Immich's source at v3.4.2 and v4.0.0-rc.0: admin config routes need an admin key with
-adminConfig.read or adminConfig.update, PUT takes the full object, 4.0 adds /admin/config/fields and refuses a
-change to a locked field, and 3.4.2 refuses every PUT while a config file is in use.
+The shapes follow Immich's source at v3.4.2 and v4.0.0-rc.0. Admin config routes need an admin key with
+adminConfig.read or adminConfig.update, and PUT takes the full object. 4.0 adds /admin/config/fields and refuses a
+change to a locked field. 3.4.2 refuses every PUT while a config file is in use.
 """
 
 import copy

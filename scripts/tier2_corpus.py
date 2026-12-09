@@ -1,7 +1,7 @@
 """Fetch and verify the Tier 2 photo corpus listed in tests/tier2/corpus.json.
 
 Run it as `uv run python scripts/tier2_corpus.py fetch`. Images download into a cache outside the repository,
-`${XDG_CACHE_HOME:-$HOME/.cache}/immich-people-merge/tier2-corpus`, one file per SHA-256, and every file is
+`${XDG_CACHE_HOME:-$HOME/.cache}/immich-people-merge/tier2-corpus`, one file per SHA-256. Every file is
 verified against the manifest on download and again each time the cache is read. No image is committed.
 """
 

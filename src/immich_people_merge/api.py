@@ -726,8 +726,8 @@ def default_app_dependencies(env: Environment, client_factory: ClientFactory = _
     """Wire the production dependencies.
 
     The face source reads Postgres for the API key's owner, so it needs the database URL and an API key. Without them
-    the workbench stays unconfigured and says which is missing. The owner is looked up when the load runs, so an
-    Immich that is down at startup delays the load and never leaves the workbench unconfigured.
+    the workbench stays unconfigured and says which is missing. The owner is looked up when the load runs. An
+    Immich that is down at startup therefore delays the load and never leaves the workbench unconfigured.
     """
     return Dependencies(
         env=env,
@@ -753,8 +753,8 @@ def _owner_resolver(url: str, key: str, client_factory: ClientFactory) -> Callab
         try:
             owner_id = client.my_user().get("id")
         except ImmichError as error:
-            # Unreachable (no status), a timeout, or a 5xx may pass once Immich is up. Any answer that names the key,
-            # or any other 4xx, will not.
+            # Unreachable (no status), a timeout, or a 5xx may pass once Immich is up.
+            # Any answer that names the key, or any other 4xx, will not.
             retryable = error.status is None or error.status >= 500
             if error.status in (401, 403):
                 raise OwnerLookupError(f"{KEY_CANNOT_READ_USER}: {error}", retryable=False) from error

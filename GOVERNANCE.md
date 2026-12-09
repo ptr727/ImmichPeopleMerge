@@ -309,7 +309,7 @@ An overlap with `WORKFLOW.md` resolves **by subject**, never by blanket preceden
 
 ## Devcontainer
 
-This repository ships no devcontainer. Development runs against a local Python 3.14 toolchain managed with `uv` and a local Node.js toolchain for the frontend, with the clean-compile task chain defined in [`.vscode/tasks.json`](./.vscode/tasks.json). Contributors commit with signed commits, and the signing key and identity are host configuration rather than repo configuration, so a missing key is fixed on the host and never patched per repo.
+This repository ships no devcontainer. Development runs against a local Python 3.14 toolchain managed with `uv` and a local Node.js toolchain for the frontend. The clean-compile task chain is defined in [`.vscode/tasks.json`](./.vscode/tasks.json). Contributors commit with signed commits. The signing key and identity are host configuration rather than repo configuration. A missing key is fixed on the host and never patched per repo.
 
 ## Editor and Tasks
 
@@ -338,6 +338,6 @@ Every repo's GitHub repository details (the About panel) follow a fixed conventi
 - [`.github/workflows/`](./.github/workflows/): the pull request gate, the publisher, and the merge-bot caller, each calling the hub's reusable tasks by pin.
 - [`version.json`](./version.json): the version floor.
 
-Branch rulesets, general settings, and secret names are hub-hosted (`repo-config/` and `spec/secrets.json`), checked against this repo from a hub checkout rather than carried here, per "Hub-Hosted Tooling".
+Branch rulesets, general settings, and secret names are hub-hosted (`repo-config/` and `spec/secrets.json`), per "Hub-Hosted Tooling". They are checked against this repo from a hub checkout rather than carried here.
 
 After editing a doc, run the linters (see [`OPERATIONS.md`](./OPERATIONS.md) "Local Verification") before commit. The Comments, Character Set, and Line Endings rules above are the frequent regressions, so hold them exactly.

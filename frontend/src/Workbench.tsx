@@ -129,7 +129,7 @@ export function mergeLabel(chosen: readonly Candidate[], anchorName: string): st
   const what = [people > 0 ? plural(people, "person", "people") : null, faces > 0 ? plural(faces, "face", "faces") : null]
     .filter((part) => part !== null)
     .join(" and ");
-  return `Merge ${what} → ${anchorName}`;
+  return `Merge ${what} -> ${anchorName}`;
 }
 
 interface AnchorViewProps {

@@ -1,7 +1,7 @@
 """The production `FaceSource`: faces and assignments read from Immich's Postgres, read-only, for one owner.
 
 The SQL lives in `immich_schema`. This module owns the binary COPY wire format and the matrix the faces land in.
-Embeddings are selected as `real[]`, so the payload is a core Postgres array and each one is copied into the matrix
+Embeddings are selected as `real[]`, so the payload is a core Postgres array. Each one is copied into the matrix
 with numpy, never one Python float per value.
 """
 
@@ -227,8 +227,9 @@ def read_faces(
     return builder.build()
 
 
-# The owner lookup retries a connection error, a timeout, or a 5xx for this long in total, backing off from the first
-# delay and doubling to the cap. Compose starts the tool when the Immich container starts, not when it is healthy.
+# The owner lookup retries a connection error, a timeout, or a 5xx for this long in total.
+# It backs off from the first delay and doubles to the cap.
+# Compose starts the tool when the Immich container starts, not when it is healthy.
 OWNER_LOOKUP_BOUND = 180.0
 OWNER_LOOKUP_FIRST_DELAY = 2.0
 OWNER_LOOKUP_MAX_DELAY = 30.0

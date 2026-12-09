@@ -115,8 +115,9 @@ def test_a_face_is_assigned_to_a_person_through_the_real_route(
         None,
     )
     if pick is None:
-        # At minimum recognized faces 1 there are no loose faces. The route is the same for any face, so move a
-        # face of one person's portrait to another identity's named person and check Immich took it.
+        # At minimum recognized faces 1 there are no loose faces.
+        # The route is the same for any face.
+        # So move a face of one person's portrait to another identity's named person and check Immich took it.
         assert tier2.min_faces == 1, "loose faces exist, but none is a portrait face of a named identity"
         label = next(iter(named))
         donor = next(person for other, people in sorted(pure.items()) if other != label for person in sorted(people))

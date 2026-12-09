@@ -150,8 +150,8 @@ class SettingsStore:
         """Apply a partial change and return (before, after).
 
         Raises SettingsFileError while the file on disk is unreadable, since writing then would replace the
-        user's file with defaults, or for a field that does not exist, and pydantic.ValidationError for an
-        invalid value.
+        user's file with defaults. It raises the same for a field that does not exist, and
+        pydantic.ValidationError for an invalid value.
         """
         with self._lock:
             before = self._load()
@@ -160,7 +160,7 @@ class SettingsStore:
             unknown = sorted(set(changes) - set(Settings.model_fields))
             if unknown:
                 raise SettingsFileError(f"Unknown settings: {', '.join(unknown)}")
-            # schema_version describes the file layout, so a caller never sets it.
+            # The schema_version field describes the file layout, so a caller never sets it.
             after = Settings.model_validate({**before.model_dump(), **changes, "schema_version": before.schema_version})
             write_settings(self.path, after)
             self._settings = after

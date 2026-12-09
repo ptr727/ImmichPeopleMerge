@@ -161,8 +161,9 @@ for (const size of sizes) {
       await take("15-candidates-error");
       await page.unroute("**/api/candidates?anchor=**");
 
-      // The merge flow. A real dry run gives the simulated report and banner, and the live pieces are served from
-      // fabricated state documents built from real candidate ids, since a live run would change the shared library.
+      // The merge flow.
+      // A real dry run gives the simulated report and banner.
+      // The live pieces are served from fabricated state documents built from real candidate ids, since a live run would change the shared library.
       await page.goto(`${BASE}/#/?anchor=${anchor}&mode=add`);
       await page.reload();
       await cards(page).first().waitFor();

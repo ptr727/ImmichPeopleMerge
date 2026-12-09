@@ -24,6 +24,7 @@ jobs:
       pull-requests: read
     outputs:
       release: ${{ steps.filter.outputs.release }}
+      frontend: ${{ steps.filter.outputs.frontend }}
     steps:
       - name: Checkout code step
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,6 +45,14 @@ jobs:
               - '.python-version'
               - 'version.json'
               - '.dockerignore'
+            frontend:
+              - 'frontend/**'
+              - 'src/**'
+              - 'tests/stub_*.py'
+              - 'tests/support.py'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.python-version'
 
   validate:
     name: Validate sources job
@@ -89,10 +98,11 @@ jobs:
   # The frontend's own gates, which no hub task runs: lint, type check, the vitest suite, and the Playwright specs.
   # The browser specs run through frontend/e2e/run.sh against the small synthetic stub and the two merge stubs, all in containers.
   # The large corpus is skipped, since its scale test and screenshots are judged by eye rather than gated.
+  # It has a path filter of its own, since the specs are served from tests/stub_server.py, tests/stub_immich.py, and tests/support.py, which the release filter leaves out.
   frontend:
     name: Frontend tests job
     needs: [changes]
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.release == 'true'
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -123,6 +133,13 @@ jobs:
         run: npm test -- --run
       - name: Run Playwright step
         run: frontend/e2e/run.sh --no-large --timeout 1800
+      - name: Upload Playwright results step
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-test-results-step
+          path: frontend/test-results
+          retention-days: 7
 
   # Treats a skipped smoke-build or frontend job (an unchanged target) as pass, and blocks on failure or cancelled (D1.5, D7.4).
   # Only a pull_request run takes the ruleset-bound name.

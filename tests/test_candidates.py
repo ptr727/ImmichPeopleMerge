@@ -349,8 +349,9 @@ def test_known_companions_and_distances_are_not_trivial() -> None:
 
 
 def test_known_companions_count_named_people_once_and_skip_the_anchor() -> None:
-    # Photos 0 and 1 hold candidate C, and photo 0 also holds anchor A and named people N and H (hidden), while
-    # photo 1 holds N again and an unnamed person U. Only N and H are companions of C, each once.
+    # Photos 0 and 1 hold candidate C, and photo 0 also holds anchor A and named people N and H (hidden).
+    # Photo 1 holds N again and an unnamed person U.
+    # Only N and H are companions of C, each once.
     faces = [(0, "A"), (0, "N"), (0, "H"), (0, "C"), (1, "N"), (1, "U"), (1, "C")]
     ids = [f"f{i}" for i in range(len(faces))]
     vectors = np.zeros((len(faces), 4), dtype=np.float32)

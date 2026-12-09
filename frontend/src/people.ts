@@ -41,7 +41,8 @@ export function missingPages(wanted: readonly number[], loaded: ReadonlyMap<numb
   return wanted.filter((page) => !loaded.has(page) && !inflight.has(page));
 }
 
-// The preset a person card opens the workbench with. A URL with no mode keeps the workbench's long-standing default.
+// The preset a person card opens the workbench with.
+// A URL with no mode keeps the workbench's long-standing default.
 export type OpenMode = "add" | "unknown";
 
 export function modeFrom(value: string | null): OpenMode {

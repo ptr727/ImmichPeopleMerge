@@ -267,8 +267,8 @@ class Workbench:
             if cancel.is_set():
                 raise _Cancelled
 
-        # A reload begins while the caller that released the store still holds the lock. Waiting for the lock
-        # here means the old matrix is freed before the new one is allocated.
+        # A reload begins while the caller that released the store still holds the lock.
+        # Waiting for the lock here means the old matrix is freed before the new one is allocated.
         with self._lock:
             pass
         try:
@@ -372,7 +372,7 @@ class Workbench:
 
         New faces are fetched by id and appended, vanished faces are swap-removed, and then the assignments are
         applied. Where the new faces exceed the spare rows, the store is released and a background reload starts,
-        so two full matrices never coexist; the result is then True and the caller must not use the store.
+        so two full matrices never coexist. The result is then True, and the caller must not use the store.
         """
         assert self._source is not None
         changed = self._reconcile(store, self._source.load_assignments())

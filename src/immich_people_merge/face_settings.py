@@ -16,8 +16,10 @@ from immich_people_merge.state import record_config_change, set_config_change_ou
 Scope = Literal["admin", "user"]
 Kind = Literal["bool", "int", "float", "str"]
 
-# Citations below are to Immich's repository at the v3.4.2 and v4.0.0-rc.0 tags, written "3.4.2 / 4.0" where
-# the line numbers differ. "s/" stands for server/src/. Each statement shown to the user is sourced there.
+# Citations below are to Immich's repository at the v3.4.2 and v4.0.0-rc.0 tags.
+# They are written "3.4.2 / 4.0" where the line numbers differ.
+# "s/" stands for server/src/.
+# Each statement shown to the user is sourced there.
 
 
 @dataclass(frozen=True)
@@ -38,9 +40,10 @@ class SettingSpec:
 
 
 SPECS: tuple[SettingSpec, ...] = (
-    # isMachineLearningEnabled gates isFacialRecognitionEnabled: s/utils/misc.ts:94,99-100 / :93,98-99.
-    # Every detection and recognition handler returns Skipped on it: s/services/person.service.ts:361,387,509,565
-    # / :439,465,582,638. Its schema has no bounds: s/dtos/config.dto.ts:222 / :235.
+    # The isMachineLearningEnabled helper gates isFacialRecognitionEnabled: s/utils/misc.ts:94,99-100 / :93,98-99.
+    # Every detection and recognition handler returns Skipped on it.
+    # See s/services/person.service.ts:361,387,509,565 / :439,465,582,638.
+    # Its schema has no bounds: s/dtos/config.dto.ts:222 / :235.
     SettingSpec(
         key="machineLearning.enabled",
         scope="admin",
@@ -56,9 +59,10 @@ SPECS: tuple[SettingSpec, ...] = (
             "to process the photos added while it was off."
         ),
     ),
-    # The same helper reads facialRecognition.enabled, so one flag gates detection and recognition together:
-    # s/utils/misc.ts:99-100 / :98-99. The admin Job Queues page disables both queue cards on it:
-    # web/src/routes/admin/queues/QueuePanel.svelte:63-72 / :56-65.
+    # The same helper reads facialRecognition.enabled, so one flag gates detection and recognition together.
+    # See s/utils/misc.ts:99-100 / :98-99.
+    # The admin Job Queues page disables both queue cards on it.
+    # See web/src/routes/admin/queues/QueuePanel.svelte:63-72 / :56-65.
     SettingSpec(
         key="machineLearning.facialRecognition.enabled",
         scope="admin",
@@ -74,9 +78,10 @@ SPECS: tuple[SettingSpec, ...] = (
             "to process the photos added while it was off."
         ),
     ),
-    # The model is passed only at detect time: s/services/person.service.ts:401-403 / :479-481. No config
-    # update handler reads it, so saving starts nothing. Detection with force true deletes machine learning
-    # faces and cleans up people: s/services/person.service.ts:365-375 / :443-453.
+    # The model is passed only at detect time: s/services/person.service.ts:401-403 / :479-481.
+    # No config update handler reads it, so saving starts nothing.
+    # Detection with force true deletes machine learning faces and cleans up people.
+    # See s/services/person.service.ts:365-375 / :443-453.
     SettingSpec(
         key="machineLearning.facialRecognition.modelName",
         scope="admin",
@@ -96,10 +101,12 @@ SPECS: tuple[SettingSpec, ...] = (
         ),
         destructive_follow_up=True,
     ),
-    # Bounds 0.1 to 1: s/dtos/config.dto.ts:240-258 / :253-271. "Missing" sends force false and takes only
-    # assets never processed (s/repositories/asset-job.repository.ts:446-452 / :430-436); "Refresh" sends force
-    # undefined and re-queues every asset keeping faces (s/services/person.service.ts:365-379 / :443-457);
-    # the button mapping is web/src/routes/admin/queues/QueueCard.svelte:156,162,167.
+    # Bounds 0.1 to 1: s/dtos/config.dto.ts:240-258 / :253-271.
+    # "Missing" sends force false and takes only assets never processed.
+    # See s/repositories/asset-job.repository.ts:446-452 / :430-436.
+    # "Refresh" sends force undefined and re-queues every asset keeping faces.
+    # See s/services/person.service.ts:365-379 / :443-457.
+    # The button mapping is web/src/routes/admin/queues/QueueCard.svelte:156,162,167.
     SettingSpec(
         key="machineLearning.facialRecognition.minScore",
         scope="admin",
@@ -115,9 +122,9 @@ SPECS: tuple[SettingSpec, ...] = (
             'photo and keeps existing faces. "Reset" deletes every machine learning face first.'
         ),
     ),
-    # Bounds 0.1 to 2: s/dtos/config.dto.ts:240-258 / :253-271. Recognition with force false takes only faces
-    # on no person (s/services/person.service.ts:545-548 / :618-621); force true takes every machine learning
-    # face off its person (:529-532 / :602-605).
+    # Bounds 0.1 to 2: s/dtos/config.dto.ts:240-258 / :253-271.
+    # Recognition with force false takes only faces on no person (s/services/person.service.ts:545-548 / :618-621).
+    # Force true takes every machine learning face off its person (:529-532 / :602-605).
     SettingSpec(
         key="machineLearning.facialRecognition.maxDistance",
         scope="admin",
@@ -133,8 +140,9 @@ SPECS: tuple[SettingSpec, ...] = (
             "its person and clusters again, which can delete people left empty, named ones included."
         ),
     ),
-    # Integer, at least 1: s/dtos/config.dto.ts:240-258 / :253-271. The migration that copied it into each
-    # user's people.minimumFaces is s/schema/migrations/1784836013770-MinFacePreferenceMigration.ts:3-20.
+    # Integer, at least 1: s/dtos/config.dto.ts:240-258 / :253-271.
+    # A migration copied it into each user's people.minimumFaces.
+    # See s/schema/migrations/1784836013770-MinFacePreferenceMigration.ts:3-20.
     SettingSpec(
         key="machineLearning.facialRecognition.minFaces",
         scope="admin",
@@ -153,9 +161,9 @@ SPECS: tuple[SettingSpec, ...] = (
             "its person and clusters again, which can delete people left empty, named ones included."
         ),
     ),
-    # Stored and merged by the server but never read there (s/services/user.service.ts:84-93 at 3.4.2). The web
-    # app reads it for the sidebar entry and the command palette: web/src/lib/components/shared-components/
-    # side-bar/UserSidebar.svelte:59 and web/src/lib/commands.ts:103.
+    # Stored and merged by the server but never read there (s/services/user.service.ts:84-93 at 3.4.2).
+    # The web app reads it for the sidebar entry and the command palette.
+    # See web/src/lib/components/shared-components/side-bar/UserSidebar.svelte:59 and web/src/lib/commands.ts:103.
     SettingSpec(
         key="people.enabled",
         scope="user",
@@ -168,8 +176,9 @@ SPECS: tuple[SettingSpec, ...] = (
         effect="Changes only what this account's web app shows. Faces and people are untouched.",
         follow_up="None. No job is needed.",
     ),
-    # Integer, at least 1: s/dtos/user-preferences.dto.ts:45-53. The People query keeps a person with a name or
-    # with at least this many faces, defaulting to 3: s/repositories/person.repository.ts:154-161 and :425.
+    # Integer, at least 1: s/dtos/user-preferences.dto.ts:45-53.
+    # The People query keeps a person with a name or with at least this many faces, defaulting to 3.
+    # See s/repositories/person.repository.ts:154-161 and :425.
     SettingSpec(
         key="people.minimumFaces",
         scope="user",
@@ -316,8 +325,10 @@ def read_lock_state(client: SettingsClient) -> LockState:
         return LockState(error=f"Reading Immich's setting sources: {error}")
     if fields is not None:
         return LockState(fields=fields)
-    # 3.x has no fields route, and its /server/features, deprecated since 3.2.0, is the only report of a config
-    # file in use (configFile appears in no other 3.4.2 response). 4.0 never reaches this call.
+    # 3.x has no fields route.
+    # Its /server/features, deprecated since 3.2.0, is the only report of a config file in use.
+    # The configFile field appears in no other 3.4.2 response.
+    # 4.0 never reaches this call.
     try:
         features = client.server_features()
     except ImmichError as error:
@@ -331,8 +342,8 @@ def admin_lock(state: LockState, key: str) -> str | None:
     if state.error is not None:
         return "Whether Immich accepts changes to this setting could not be read."
     if state.fields is not None:
-        # On 4.0 a field set by the config file or an environment variable is locked, and a PUT changing it is
-        # refused: s/utils/config.ts:59-60 and s/services/system-config.service.ts:97-106.
+        # On 4.0 a field set by the config file or an environment variable is locked.
+        # A PUT changing it is refused: s/utils/config.ts:59-60 and s/services/system-config.service.ts:97-106.
         for field in state.fields:
             if field.get("key") == key:
                 if field.get("isEditable") is False:
@@ -507,8 +518,8 @@ def _partial(path: tuple[str, ...], value: object) -> dict[str, Any]:
     return body
 
 
-# One write at a time: two applies built from the same config would each PUT the full object, and the later one
-# would put the earlier one's field back while both re-reads still matched.
+# One write at a time, since two applies built from the same config would each PUT the full object.
+# The later one would put the earlier one's field back while both re-reads still matched.
 _WRITE_LOCK = threading.Lock()
 
 

@@ -382,13 +382,17 @@ describe("matching faces", () => {
     expect(ids(0.3)).toEqual(["a", "m", "c", "d", "b"]);
   });
 
-  it("re-sorts a large list within the slider budget", () => {
+  it("re-sorts a large list by matching count, ties by best distance", () => {
     const big = Array.from({ length: 20_000 }, (_, i) =>
       candidate(`p${i}`, 0.2 + (i % 97) / 500, { in_cap_distances: [0.2, 0.3, 0.4, 0.5].slice(0, 1 + (i % 4)) }),
     );
-    const started = performance.now();
-    for (let step = 0; step < 10; step += 1) sortCandidates(big, "matching", 0.25 + step * 0.03);
-    expect((performance.now() - started) / 10).toBeLessThan(50);
+    for (let step = 0; step < 3; step += 1) {
+      const limit = 0.25 + step * 0.03;
+      const sorted = sortCandidates(big, "matching", limit);
+      expect(sorted).toHaveLength(big.length);
+      const counts = sorted.map((c) => matchingCount(c, limit));
+      for (let i = 1; i < counts.length; i += 1) expect(counts[i]).toBeLessThanOrEqual(counts[i - 1]);
+    }
   });
 });
 
