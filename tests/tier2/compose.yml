@@ -1,0 +1,67 @@
+# The Tier 2 stack is Immich's own four services as its docker-compose.yml names them.
+# It leaves out everything that is not needed to run detection and recognition.
+#
+# The driver (scripts/tier2.py) passes the version, the two images, and the secrets through the environment.
+# It always names the project with -p, so this file is never run bare and never touches another stack.
+# No container_name is set, so a project name makes every container and network name unique.
+# Volumes are named and belong to the project, so `down -v` removes every byte the run wrote.
+# The database and the server publish on 127.0.0.1 only, on ports Docker picks.
+name: ${TIER2_PROJECT:?TIER2_PROJECT is required}
+
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:?IMMICH_VERSION is required}
+    volumes:
+      - upload:/data
+    environment:
+      DB_HOSTNAME: database
+      DB_USERNAME: postgres
+      DB_PASSWORD: ${TIER2_DB_PASSWORD:?TIER2_DB_PASSWORD is required}
+      DB_DATABASE_NAME: immich
+      REDIS_HOSTNAME: redis
+    ports:
+      - '127.0.0.1::2283'
+    # Immich's own file starts the server beside the database with no wait, so it needs to wait for the health checks.
+    depends_on:
+      redis:
+        condition: service_healthy
+      database:
+        condition: service_healthy
+    restart: on-failure
+    healthcheck:
+      disable: false
+
+  # The CPU image, so a hosted runner can run it.
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:?IMMICH_VERSION is required}
+    volumes:
+      - model-cache:/cache
+    healthcheck:
+      disable: false
+
+  redis:
+    image: ${TIER2_REDIS_IMAGE:?TIER2_REDIS_IMAGE is required}
+    healthcheck:
+      test: redis-cli ping | grep -q PONG || exit 1
+      interval: 3s
+
+  database:
+    image: ${TIER2_DB_IMAGE:?TIER2_DB_IMAGE is required}
+    environment:
+      POSTGRES_PASSWORD: ${TIER2_DB_PASSWORD:?TIER2_DB_PASSWORD is required}
+      POSTGRES_USER: postgres
+      POSTGRES_DB: immich
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - '127.0.0.1::5432'
+    shm_size: 128mb
+    healthcheck:
+      test: pg_isready --username postgres --dbname immich
+      interval: 3s
+
+volumes:
+  upload:
+  model-cache:
+  pgdata:

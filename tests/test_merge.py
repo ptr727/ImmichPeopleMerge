@@ -1,0 +1,854 @@
+"""The merge flow end to end against the stub: validation, modes, chunking, verification, failures, and the journal."""
+
+import dataclasses
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from stub_immich import StubImmich
+from support import KEY, URL, library_stub, make_app
+
+from immich_people_merge.immich_client import ImmichClient, ImmichError
+from immich_people_merge.merge import ApiExecutor, DryRunExecutor, MergeRun, _unmerged
+from immich_people_merge.state import finish_merge, get_merge, interrupt_open_merges, list_merges, start_merge
+from immich_people_merge.synthetic import Corpus
+from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
+
+Doc = dict[str, Any]
+
+
+class Live:
+    """An app over a stub with merges enabled, and the ids a test merges."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        corpus: Corpus,
+        permissions: list[str] | None = None,
+        chunk: int | None = None,
+        version: tuple[int, int, int] | None = None,
+        allow_untested_version: bool = False,
+    ):
+        self.tmp_path = tmp_path
+        self.corpus = corpus
+        self.stub = library_stub(corpus, permissions)
+        if version is not None:
+            self.stub.version = version
+        self.client, self.workbench = make_app(tmp_path, self.stub, allow_untested_version=allow_untested_version)
+        changes: dict[str, object] = {"dry_run": False}
+        if chunk is not None:
+            changes["merge_chunk_size"] = chunk
+        assert self.client.put("/api/settings", json=changes).status_code == 200
+        self.people = [person.id for person in corpus.assignments.people]
+        self.anchor = self.people[0]
+        self.sources = self.people[1:]
+        face_person = corpus.assignments.face_person
+        self.loose = [face for face in corpus.faces.face_ids if face_person.get(face) is None]
+
+    def start(self, people: list[str] | None = None, faces: list[str] | None = None) -> httpx.Response:
+        body = {"anchor_id": self.anchor, "person_ids": people or [], "face_ids": faces or []}
+        return self.client.post("/api/merge", json=body)
+
+    def run(self, people: list[str] | None = None, faces: list[str] | None = None) -> Doc:
+        response = self.start(people, faces)
+        assert response.status_code == 202, response.text
+        return wait_done(self.client, response.json()["run_id"])
+
+    def writes(self) -> list[httpx.Request]:
+        return [request for request in self.stub.requests if request.method in ("POST", "PUT")]
+
+    def face_owners(self, faces: list[str]) -> set[str | None]:
+        view = self.workbench.merge_view([], faces)
+        return {view.faces[face].person_id for face in faces}
+
+
+def wait_done(client: TestClient, run_id: str, timeout: float = 30.0) -> Doc:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        document: Doc = client.get(f"/api/merge/{run_id}").json()
+        if document["state"] == "done":
+            return document
+        time.sleep(0.02)
+    raise AssertionError("the run never finished")
+
+
+def ids_of(items: list[dict[str, str]]) -> list[str]:
+    return [item["id"] for item in items]
+
+
+def merge_calls(stub: StubImmich) -> list[list[str]]:
+    return [ids for _, _, ids in stub.merge_calls]
+
+
+def journal_rows(config_dir: Path) -> list[tuple[object, ...]]:
+    with closing(sqlite3.connect(config_dir / "state.db")) as conn:
+        return conn.execute("SELECT id, outcome, mode, payload_json, results_json FROM merge_journal").fetchall()
+
+
+@pytest.fixture
+def live(tmp_path: Path, corpus: Corpus) -> Live:
+    return Live(tmp_path, corpus)
+
+
+def test_120_people_merge_in_three_sequential_chunks(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus)
+    live.stub.merge_delay = 0.05
+    sources = live.sources[:120]
+    before = sum(1 for owner in corpus.assignments.face_person.values() if owner in sources)
+    anchor_before = live.workbench.person(live.anchor).face_count
+    document = live.run(sources)
+    calls = live.stub.merge_calls
+    assert [len(ids) for _, _, ids in calls] == [51, 51, 21]
+    assert all(ids[0] == live.anchor for _, _, ids in calls)
+    assert [ids[1:] for _, _, ids in calls] == [sources[:50], sources[50:100], sources[100:]]
+    # A call starts only after the previous one has ended.
+    assert all(calls[i + 1][0] >= calls[i][1] for i in range(2))
+    assert all(end - start >= 0.05 for start, end, _ in calls)
+    assert live.workbench.person(live.anchor).face_count == anchor_before + before
+    assert all(source not in {person.id for person in live.workbench.people(limit=500).people} for source in sources)
+    assert (document["outcome"], document["mode"], document["state"]) == ("completed", "live", "done")
+    assert document["totals"] == {"people": 120, "faces": 0}
+    assert document["done"] == {"people_merged": 120, "faces_assigned": 0}
+    assert document["chunk"] == {"index": 3, "count": 3}
+    assert ids_of(document["merged"]) == sources
+    assert document["failed"] == document["not_attempted"] == []
+    row = get_merge(live.tmp_path / "cfg", int(str(document["journal_id"])))
+    assert row is not None
+    assert row["outcome"] == "completed"
+    assert ids_of(row["results"]["merged"]) == sources
+    assert row["finished_at"] == document["finished_at"]
+
+
+def test_a_source_failing_in_chunk_two_stops_the_run_as_partial(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus)
+    sources = live.sources[:120]
+    live.stub.merge_fail_ids = {sources[60]}
+    document = live.run(sources)
+    assert len(live.stub.merge_calls) == 2
+    # Immich reported the failure and the re-read agrees with every other answer, so the record is trustworthy.
+    assert document["outcome"] == "partial"
+    assert document["failed"] == [{"id": sources[60], "kind": "person", "error": "unknown"}]
+    assert ids_of(document["merged"]) == [s for s in sources[:100] if s != sources[60]]
+    assert ids_of(document["not_attempted"]) == sources[100:]
+    assert {item["reason"] for item in document["not_attempted"]} == {"earlier_failure"}
+    assert document["done"] == {"people_merged": 99, "faces_assigned": 0}
+
+
+def vanish(live: Live) -> None:
+    """Delete the anchor the way Immich would, unassigning its faces."""
+    with live.stub.lock:
+        assert live.stub.library is not None
+        for face, owner in live.stub.library.face_person.items():
+            if owner == live.anchor:
+                live.stub.library.face_person[face] = None
+        del live.stub.library.people[live.anchor]
+
+
+def test_the_anchor_vanishing_between_chunks_sends_nothing_more(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    real = live.workbench.merge_view
+    reads: list[int] = []
+
+    def watching(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+        # The reads are: the request, before chunk 1, after chunk 1, and before chunk 2.
+        reads.append(1)
+        if len(reads) == 4:
+            vanish(live)
+        return real(people, faces)
+
+    live.workbench.merge_view = watching  # type: ignore[method-assign]
+    document = live.run(live.sources[:6])
+    assert len(live.stub.merge_calls) == 1
+    assert document["outcome"] == "failed"
+    assert "anchor" in str(document["error"])
+    assert ids_of(document["merged"]) == live.sources[:2]
+    assert ids_of(document["not_attempted"]) == live.sources[2:6]
+    assert {item["reason"] for item in document["not_attempted"]} == {"anchor_gone"}
+
+
+def test_the_anchor_vanishing_during_a_chunk_fails_that_chunk(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    live.stub.merge_hook = lambda call, phase: vanish(live) if (call, phase) == (1, "after") else None
+    document = live.run(live.sources[:6])
+    assert len(live.stub.merge_calls) == 1
+    assert document["outcome"] == "failed"
+    assert ids_of(document["failed"]) == live.sources[:2]
+    assert ids_of(document["not_attempted"]) == live.sources[2:6]
+
+
+@pytest.mark.parametrize("answer", ["missing", "failed"])
+def test_a_bad_anchor_result_stops_the_run(tmp_path: Path, corpus: Corpus, answer: str) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    live.stub.merge_anchor_result = answer
+    document = live.run(live.sources[:6])
+    # The sources merged and would verify, so only the anchor's own result stops the run.
+    assert len(live.stub.merge_calls) == 1
+    assert document["outcome"] == "failed"
+    assert "the anchor's own result" in str(document["error"])
+    assert ids_of(document["failed"]) == live.sources[:2]
+    assert all(item["error"].startswith("unverified") for item in document["failed"])
+    assert ids_of(document["not_attempted"]) == live.sources[2:6]
+
+
+def test_a_verification_mismatch_stops_the_run(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    live.stub.merge_noop = True
+    document = live.run(live.sources[:5])
+    assert len(live.stub.merge_calls) == 1
+    assert document["outcome"] == "failed"
+    assert ids_of(document["failed"]) == live.sources[:2]
+    assert all("verification failed" in item["error"] for item in document["failed"])
+    assert ids_of(document["not_attempted"]) == live.sources[2:5]
+    assert document["merged"] == []
+
+
+def test_a_loose_face_failure_stops_the_run(live: Live) -> None:
+    faces = live.loose[:5]
+    live.stub.reassign_fail_ids = {faces[2]}
+    document = live.run(faces=faces)
+    assert document["outcome"] == "failed"
+    assert ids_of(document["merged"]) == faces[:2]
+    assert ids_of(document["failed"]) == [faces[2]]
+    assert ids_of(document["not_attempted"]) == faces[3:]
+    assert live.face_owners(faces[:2]) == {live.anchor}
+    assert live.face_owners(faces[2:]) == {None}
+
+
+def test_loose_faces_verify_in_groups_of_fifty(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    assert stub.library is not None
+    victims = [face for face, owner in stub.library.face_person.items() if owner is not None][:60]
+    for face in victims:
+        stub.library.face_person[face] = None
+    client, workbench = make_app(tmp_path, stub)
+    client.put("/api/settings", json={"dry_run": False})
+    anchor = corpus.assignments.people[0].id
+    loose = [face for face in corpus.faces.face_ids if stub.library.face_person[face] is None]
+    assert len(loose) >= 60
+    reads: list[int] = []
+    real = workbench.merge_view
+
+    def counting(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+        reads.append(len(faces))
+        return real(people, faces)
+
+    workbench.merge_view = counting  # type: ignore[method-assign]
+    response = client.post("/api/merge", json={"anchor_id": anchor, "face_ids": loose[:60]})
+    document = wait_done(client, response.json()["run_id"])
+    assert document["outcome"] == "completed"
+    assert document["done"] == {"people_merged": 0, "faces_assigned": 60}
+    # The request's own read of all 60 comes first, then a read of each group before and after its writes.
+    assert [count for count in reads if count] == [60, 50, 50, 10, 10]
+
+
+def test_a_face_mismatch_after_a_group_stops_the_run(live: Live) -> None:
+    live.stub.reassign_noop = True
+    faces = live.loose[:3]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "failed"
+    assert ids_of(document["failed"]) == faces
+    assert all("verification failed" in item["error"] for item in document["failed"])
+
+
+def test_a_face_gone_after_its_call_is_failed_and_the_run_continues(live: Live) -> None:
+    faces = live.loose[:3]
+    real = live.workbench.merge_view
+
+    def without_second(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
+        view = real(people, wanted)
+        if live.writes():
+            view = dataclasses.replace(view, faces={k: v for k, v in view.faces.items() if k != faces[1]})
+        return view
+
+    live.workbench.merge_view = without_second  # type: ignore[method-assign]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "partial"
+    assert ids_of(document["merged"]) == [faces[0], faces[2]]
+    assert ids_of(document["failed"]) == [faces[1]]
+    assert document["failed"][0]["error"] == "verification failed: the face no longer exists"
+
+
+def test_immich_becoming_unreachable_mid_run(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+
+    def hook(call: int, phase: str) -> None:
+        if (call, phase) == (1, "after"):
+            live.stub.unreachable = True
+
+    live.stub.merge_hook = hook
+    document = live.run(live.sources[:6])
+    assert document["outcome"] == "failed"
+    assert "unreachable" in str(document["error"])
+    assert ids_of(document["merged"]) == live.sources[:2]
+    # The database re-read shows the second chunk never applied, so it is recorded as failed rather than guessed.
+    assert ids_of(document["failed"]) == live.sources[2:4]
+    assert ids_of(document["not_attempted"]) == live.sources[4:6]
+
+
+def test_the_journal_row_exists_before_the_first_merge_request(live: Live) -> None:
+    seen: list[tuple[object, ...]] = []
+
+    def hook(call: int, phase: str) -> None:
+        if (call, phase) == (1, "before"):
+            seen.extend(journal_rows(live.tmp_path / "cfg"))
+
+    live.stub.merge_hook = hook
+    sources = live.sources[:3]
+    live.run(sources)
+    assert len(seen) == 1
+    _, outcome, mode, payload, results = seen[0]
+    assert (outcome, mode) == (None, "live")
+    before = json.loads(str(payload))
+    assert [person["id"] for person in before["people"]] == sources
+    assert before["anchor_id"] == live.anchor
+    assert set(before["people"][0]) == {"id", "name", "is_hidden", "feature_face_id", "face_ids"}
+    assert before["mode"] == "live"
+    # The chunk about to be sent is recorded as in flight.
+    assert [item["id"] for item in json.loads(str(results))["in_flight"]] == sources
+
+
+def test_the_journal_payload_records_the_state_before_any_write(live: Live) -> None:
+    person = live.sources[0]
+    faces_before = [f for f, owner in live.corpus.assignments.face_person.items() if owner == person]
+    loose = live.loose[:2]
+    live.run([person], loose)
+    ((_, outcome, mode, payload, _),) = journal_rows(live.tmp_path / "cfg")
+    before = json.loads(str(payload))
+    assert (outcome, mode) == ("completed", "live")
+    assert before["people"][0]["face_ids"] == faces_before
+    assert [face["id"] for face in before["faces"]] == loose
+    assert all(face["asset_id"] for face in before["faces"])
+    assert before["assignment_generation"] == 0
+    assert before["not_attempted"] == []
+
+
+def test_a_dry_run_setting_makes_no_write_and_ends_simulated(tmp_path: Path, corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client, workbench = make_app(tmp_path, stub)
+    anchor, sources = corpus.assignments.people[0].id, [p.id for p in corpus.assignments.people[1:4]]
+    loose = [f for f in corpus.faces.face_ids if corpus.assignments.face_person.get(f) is None][:2]
+    count = workbench.person(anchor).face_count
+    response = client.post("/api/merge", json={"anchor_id": anchor, "person_ids": sources, "face_ids": loose})
+    assert response.status_code == 202
+    document = wait_done(client, response.json()["run_id"])
+    assert (document["mode"], document["outcome"]) == ("dry_run", "simulated")
+    assert ids_of(document["merged"]) == [*sources, *loose]
+    assert not [r for r in stub.requests if r.method in ("POST", "PUT")]
+    assert workbench.person(anchor).face_count == count
+    assert all(workbench.person(source) for source in sources)
+
+
+def test_a_key_without_person_merge_runs_as_a_dry_run(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, permissions=["person.read", "face.update"])
+    document = live.run(live.sources[:3])
+    assert (document["mode"], document["outcome"]) == ("dry_run", "simulated")
+    assert not live.writes()
+
+
+def test_assigning_faces_without_face_update_is_refused_before_the_journal(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, permissions=["person.read", "person.merge"])
+    response = live.start(live.sources[:2], live.loose[:1])
+    assert response.status_code == 403
+    assert "face.update" in response.json()["detail"]
+    assert not (tmp_path / "cfg" / "state.db").exists() or list_merges(tmp_path / "cfg") == []
+    assert not live.writes()
+    # The same key may merge people alone.
+    assert live.start(live.sources[:2]).status_code == 202
+
+
+def test_a_failed_permission_read_is_refused_with_502(live: Live) -> None:
+    live.stub.fail_routes = {"/api/api-keys/me"}
+    response = live.start(live.sources[:2])
+    assert response.status_code == 502
+    assert not live.writes()
+    assert list_merges(live.tmp_path / "cfg") == []
+
+
+def test_gone_and_reassigned_ids_are_not_attempted_and_never_sent(live: Live) -> None:
+    assert live.stub.library is not None
+    gone_person, gone_face = str(uuid.uuid4()), str(uuid.uuid4())
+    taken = live.loose[0]
+    live.stub.library.face_person[taken] = live.sources[5]
+    kept_person, kept_face = live.sources[0], live.loose[1]
+    document = live.run([gone_person, kept_person], [gone_face, taken, kept_face])
+    assert document["outcome"] == "partial"
+    assert document["not_attempted"] == [
+        {"id": gone_person, "kind": "person", "reason": "gone"},
+        {"id": gone_face, "kind": "face", "reason": "gone"},
+        {"id": taken, "kind": "face", "reason": "assigned_since"},
+    ]
+    assert ids_of(document["merged"]) == [kept_person, kept_face]
+    assert document["totals"] == {"people": 1, "faces": 1}
+    assert merge_calls(live.stub) == [[live.anchor, kept_person]]
+    put_paths = [r for r in live.writes() if r.method == "PUT"]
+    assert [json.loads(r.content)["id"] for r in put_paths] == [kept_face]
+    ((_, _, _, payload, _),) = journal_rows(live.tmp_path / "cfg")
+    assert len(json.loads(str(payload))["not_attempted"]) == 3
+
+
+class Pause:
+    """Holds the first merge request until released, so a test can act while a run is in flight."""
+
+    def __init__(self, stub: StubImmich) -> None:
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        stub.merge_hook = self
+
+    def __call__(self, call: int, phase: str) -> None:
+        if (call, phase) == (1, "before"):
+            self.reached.set()
+            assert self.release.wait(20)
+
+
+def test_stop_ends_the_run_after_the_current_chunk(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    pause = Pause(live.stub)
+    run_id = live.start(live.sources[:6]).json()["run_id"]
+    assert pause.reached.wait(20)
+    stopped = live.client.post(f"/api/merge/{run_id}/stop", json={})
+    assert stopped.status_code == 200
+    pause.release.set()
+    document = wait_done(live.client, run_id)
+    assert len(live.stub.merge_calls) == 1
+    assert document["outcome"] == "stopped"
+    assert ids_of(document["merged"]) == live.sources[:2]
+    assert ids_of(document["not_attempted"]) == live.sources[2:6]
+    assert {item["reason"] for item in document["not_attempted"]} == {"stopped"}
+
+
+def test_a_second_start_while_one_runs_answers_409(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus)
+    pause = Pause(live.stub)
+    run_id = live.start(live.sources[:3]).json()["run_id"]
+    assert pause.reached.wait(20)
+    second = live.start(live.sources[3:5])
+    assert second.status_code == 409
+    current = live.client.get("/api/merge/current")
+    assert current.status_code == 200
+    assert (current.json()["run_id"], current.json()["state"]) == (run_id, "running")
+    pause.release.set()
+    wait_done(live.client, run_id)
+    assert live.client.get("/api/merge/current").status_code == 404
+    assert len(list_merges(live.tmp_path / "cfg")) == 1
+    assert live.start(live.sources[3:5]).status_code == 202
+
+
+def test_startup_marks_open_journal_rows_interrupted(tmp_path: Path, corpus: Corpus) -> None:
+    config = tmp_path / "cfg"
+    journal_id, _ = start_merge(config, "a" * 8, {}, "live", {"merged": [{"id": "x", "kind": "person"}]})
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    row = get_merge(config, journal_id)
+    assert row is not None
+    assert (row["outcome"], row["finished_at"] is None) == ("interrupted", False)
+    document = client.get(f"/api/merge/{journal_id}").json()
+    assert (document["state"], document["outcome"], document["mode"]) == ("done", "interrupted", "live")
+    assert document["merged"] == [{"id": "x", "kind": "person"}]
+    assert client.get("/api/merge/current").status_code == 404
+    assert interrupt_open_merges(config) == 0
+
+
+def test_an_older_run_is_served_from_the_journal(tmp_path: Path, corpus: Corpus) -> None:
+    first = Live(tmp_path, corpus)
+    document = first.run(first.sources[:3])
+    again, _ = make_app(tmp_path, library_stub(corpus))
+    assert again.get(f"/api/merge/{document['run_id']}").json() == document
+
+
+def test_a_finished_run_serves_each_persons_name_and_feature_face_from_the_journal(
+    tmp_path: Path, corpus: Corpus
+) -> None:
+    config = tmp_path / "cfg"
+    named, unnamed, faceless = "n" * 8, "u" * 8, "f" * 8
+    payload = {
+        "people": [
+            {"id": named, "name": "Ada Example", "feature_face_id": "face-1", "face_ids": []},
+            {"id": unnamed, "name": "", "feature_face_id": "face-2", "face_ids": []},
+            {"id": faceless, "name": "Grace Example", "feature_face_id": None, "face_ids": []},
+        ]
+    }
+    merged = [{"id": item, "kind": "person"} for item in (named, unnamed, faceless)]
+    journal_id, _ = start_merge(config, "a" * 8, payload, "live", {})
+    finish_merge(config, journal_id, "completed", {"merged": merged})
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    document = client.get(f"/api/merge/{journal_id}").json()
+    assert document["people"] == [
+        {"id": named, "name": "Ada Example", "feature_face_id": "face-1"},
+        {"id": unnamed, "name": None, "feature_face_id": "face-2"},
+        {"id": faceless, "name": "Grace Example", "feature_face_id": None},
+    ]
+    assert all("people" not in row for row in client.get("/api/merges").json())
+
+
+def test_a_run_with_no_readable_payload_serves_no_people(tmp_path: Path, corpus: Corpus) -> None:
+    config = tmp_path / "cfg"
+    journal_id, _ = start_merge(config, "a" * 8, {}, "live", {})
+    finish_merge(config, journal_id, "completed", {})
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    assert client.get(f"/api/merge/{journal_id}").json()["people"] == []
+
+
+def test_a_live_run_document_lists_the_people_it_merged(live: Live) -> None:
+    document = live.run(live.sources[:2])
+    assert [item["id"] for item in document["people"]] == live.sources[:2]
+
+
+def test_history_lists_newest_first_without_the_payload(live: Live) -> None:
+    first = live.run(live.sources[:2])
+    second = live.run(live.sources[2:4])
+    rows = live.client.get("/api/merges").json()
+    assert [row["run_id"] for row in rows] == [second["run_id"], first["run_id"]]
+    assert all("payload" not in row and "payload_json" not in row for row in rows)
+    assert rows[0] == {key: value for key, value in second.items() if key != "people"}
+    assert [row["run_id"] for row in live.client.get("/api/merges?limit=1").json()] == [second["run_id"]]
+    assert live.client.get("/api/merges?limit=0").status_code == 422
+
+
+def test_a_text_plain_post_is_refused_without_a_journal_row_or_immich_call(live: Live) -> None:
+    body = json.dumps({"anchor_id": live.anchor, "person_ids": live.sources[:2], "face_ids": []})
+    response = live.client.post("/api/merge", content=body, headers={"content-type": "text/plain"})
+    assert response.status_code == 422
+    assert live.stub.requests == []
+    assert not (live.tmp_path / "cfg" / "state.db").exists() or list_merges(live.tmp_path / "cfg") == []
+    form = live.client.post("/api/merge", content=body, headers={"content-type": "application/x-www-form-urlencoded"})
+    assert form.status_code == 422
+    stop = live.client.post("/api/merge/1/stop", content="{}", headers={"content-type": "text/plain"})
+    assert stop.status_code == 422
+    assert live.stub.requests == []
+
+
+def test_requests_are_validated(live: Live) -> None:
+    people = live.sources[:3]
+    upper = people[0].upper()
+
+    def post(body: dict[str, object]) -> httpx.Response:
+        return live.client.post("/api/merge", json=body)
+
+    assert post({"anchor_id": live.anchor}).status_code == 422
+    assert post({"anchor_id": live.anchor, "person_ids": [people[0], people[0]]}).status_code == 422
+    assert post({"anchor_id": live.anchor, "face_ids": [live.loose[0], live.loose[0]]}).status_code == 422
+    assert post({"anchor_id": live.anchor, "person_ids": [live.anchor]}).status_code == 422
+    assert post({"anchor_id": live.anchor, "person_ids": ["not-a-uuid"]}).status_code == 422
+    assert post({"anchor_id": "x", "person_ids": people}).status_code == 422
+    assert post({"person_ids": people}).status_code == 422
+    assert post({"anchor_id": live.anchor, "person_ids": people, "extra": 1}).status_code == 422
+    assert post({"anchor_id": str(uuid.uuid4()), "person_ids": people}).status_code == 404
+    assert not live.writes()
+    assert list_merges(live.tmp_path / "cfg") == []
+    # An uppercase UUID is accepted and recorded in its canonical form.
+    document = wait_done(live.client, post({"anchor_id": live.anchor, "person_ids": [upper]}).json()["run_id"])
+    assert ids_of(document["merged"]) == [people[0]]
+
+
+def test_a_merge_before_the_store_is_ready_answers_503(tmp_path: Path, corpus: Corpus) -> None:
+    client, _ = make_app(tmp_path, library_stub(corpus), Workbench(None, "reading faces is not built"))
+    response = client.post("/api/merge", json={"anchor_id": str(uuid.uuid4()), "person_ids": [str(uuid.uuid4())]})
+    assert response.status_code == 503
+    assert response.json()["detail"]["state"] == "unconfigured"
+
+
+def test_unknown_runs_answer_404(live: Live) -> None:
+    assert live.client.get("/api/merge/999").status_code == 404
+    assert live.client.get("/api/merge/abc").status_code == 404
+    assert live.client.post("/api/merge/999/stop", json={}).status_code == 404
+    assert live.client.get("/api/merge/current").status_code == 404
+
+
+def test_stopping_a_finished_run_answers_its_document(live: Live) -> None:
+    document = live.run(live.sources[:2])
+    stopped = live.client.post(f"/api/merge/{document['run_id']}/stop", json={})
+    assert stopped.status_code == 200
+    assert stopped.json() == document
+
+
+def test_merge_view_reports_what_exists_as_of_a_re_read(live: Live) -> None:
+    person = live.sources[0]
+    faces = [f for f, owner in live.corpus.assignments.face_person.items() if owner == person]
+    view = live.workbench.merge_view([person, live.anchor, "missing"], [faces[0], live.loose[0], "missing"])
+    assert set(view.people) == {person, live.anchor}
+    assert view.people[person].face_ids == tuple(faces)
+    assert view.faces[faces[0]].person_id == person
+    assert view.faces[live.loose[0]].person_id is None
+    assert "missing" not in view.faces
+    live.run([person])
+    after = live.workbench.merge_view([person, live.anchor], [faces[0]])
+    assert set(after.people) == {live.anchor}
+    assert after.faces[faces[0]].person_id == live.anchor
+    assert after.assignment_generation > view.assignment_generation
+
+
+def test_executors() -> None:
+    dry = DryRunExecutor()
+    assert [(r.id, r.success) for r in dry.merge_people(["a", "b"])] == [("a", True), ("b", True)]
+    assert dry.reassign_face("a", "b") is None
+    dry.close()
+
+
+def test_api_executor_sends_both_writes_through_the_client(corpus: Corpus) -> None:
+    stub = library_stub(corpus)
+    client = ImmichClient(URL, KEY, transport=stub.transport())
+    executor = ApiExecutor(client)
+    anchor, source = corpus.assignments.people[0].id, corpus.assignments.people[1].id
+    assert [(r.id, r.success) for r in executor.merge_people([anchor, source])] == [(anchor, True), (source, True)]
+    face = next(f for f in corpus.faces.face_ids if corpus.assignments.face_person.get(f) is None)
+    executor.reassign_face(anchor, face)
+    assert [(r.method, r.url.path) for r in stub.requests] == [
+        ("POST", "/api/people/merge"),
+        ("PUT", f"/api/faces/{anchor}"),
+    ]
+    executor.close()
+
+
+def test_an_unexpected_failure_ends_the_run_with_the_chunk_unverified(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    real = live.workbench.merge_view
+    reads: list[int] = []
+
+    def breaking(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+        reads.append(1)
+        if len(reads) == 3:
+            raise RuntimeError("the database went away")
+        return real(people, faces)
+
+    live.workbench.merge_view = breaking  # type: ignore[method-assign]
+    document = live.run(live.sources[:4])
+    assert document["outcome"] == "failed"
+    assert "RuntimeError: the database went away" in document["error"]
+    assert ids_of(document["failed"]) == live.sources[:2]
+    assert all(item["error"].startswith("unverified") for item in document["failed"])
+    assert ids_of(document["not_attempted"]) == live.sources[2:4]
+
+
+def test_the_anchor_vanishing_during_a_face_group_fails_the_group(live: Live) -> None:
+    real = live.workbench.merge_view
+    reads: list[int] = []
+
+    def watching(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+        # The reads are: the request, before the group, and after the group.
+        reads.append(1)
+        if len(reads) == 3:
+            vanish(live)
+        return real(people, faces)
+
+    live.workbench.merge_view = watching  # type: ignore[method-assign]
+    faces = live.loose[:3]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "failed"
+    assert document["merged"] == []
+    assert ids_of(document["failed"]) == faces
+    assert all(item["error"] == "unverified: the anchor no longer exists" for item in document["failed"])
+    assert document["not_attempted"] == []
+
+
+def test_a_journal_write_failure_at_the_end_is_reported_in_the_document(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_args: object) -> str:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr("immich_people_merge.state.finish_merge", refuse)
+    document = live.run(live.sources[:2])
+    assert document["outcome"] == "completed"
+    assert "The journal could not be written: disk full" in document["error"]
+
+
+def test_a_journal_write_failure_at_the_start_releases_the_executor(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_args: object) -> tuple[int, str]:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr("immich_people_merge.state.start_merge", refuse)
+    closed: list[bool] = []
+    created: list[ImmichClient] = []
+    client, _ = make_app(live.tmp_path / "again", live.stub, created=created)
+    client.put("/api/settings", json={"dry_run": False})
+    real_close = ImmichClient.close
+    monkeypatch.setattr(ImmichClient, "close", lambda self: (closed.append(True), real_close(self))[1])
+    with pytest.raises(sqlite3.OperationalError):
+        client.post("/api/merge", json={"anchor_id": live.anchor, "person_ids": live.sources[:2]})
+    # One client read the permissions, one read the version, and one was built for the executor, and all were closed.
+    assert len(closed) == 3
+
+
+class DroppingExecutor(ApiExecutor):
+    """An executor whose answers omit the last id, as a malformed answer would."""
+
+    def merge_people(self, ids: list[str]) -> list:  # type: ignore[type-arg]
+        return super().merge_people(ids)[:-1]
+
+
+def test_an_id_missing_from_immichs_answer_is_failed(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = Live(tmp_path, corpus)
+    monkeypatch.setattr("immich_people_merge.api.ApiExecutor", DroppingExecutor)
+    document = live.run(live.sources[:3])
+    assert document["failed"] == [{"id": live.sources[2], "kind": "person", "error": "missing from Immich's answer"}]
+    assert document["outcome"] == "partial"
+
+
+def test_stopping_a_run_known_only_to_the_journal_changes_nothing(tmp_path: Path, corpus: Corpus) -> None:
+    first = Live(tmp_path, corpus)
+    document = first.run(first.sources[:2])
+    again, _ = make_app(tmp_path, library_stub(corpus))
+    stopped = again.post(f"/api/merge/{document['run_id']}/stop", json={})
+    assert stopped.json() == document
+
+
+def test_unmerged_reports_a_gone_person_whose_faces_are_elsewhere() -> None:
+    person = MergePerson("p", None, False, None, ("f1", "f2"))
+    faces = {"f1": MergeFace("f1", "a", "anchor"), "f2": MergeFace("f2", "a", None)}
+    assert _unmerged(person, {}, faces, "anchor") == "1 of its 2 faces are not on the anchor"
+    assert _unmerged(person, {"p": person}, faces, "anchor") == "the person still exists"
+    assert _unmerged(person, {}, {"f1": faces["f1"], "f2": MergeFace("f2", "a", "anchor")}, "anchor") is None
+
+
+def break_reassign(monkeypatch: pytest.MonkeyPatch, face: str, error: Exception, *, apply: bool) -> None:
+    """Make the reassignment of one face raise, after Immich applied it or without sending it."""
+    real = ImmichClient.reassign_face
+
+    def reassign(self: ImmichClient, person_id: str, face_id: str) -> dict[str, Any]:
+        if face_id != face:
+            return real(self, person_id, face_id)
+        if apply:
+            real(self, person_id, face_id)
+        raise error
+
+    monkeypatch.setattr(ImmichClient, "reassign_face", reassign)
+
+
+def test_a_face_call_lost_to_a_transport_error_is_verified_by_the_re_read(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    faces = live.loose[:3]
+    break_reassign(monkeypatch, faces[1], ImmichError("Immich is unreachable: ReadTimeout"), apply=True)
+    document = live.run(faces=faces)
+    assert document["outcome"] == "completed"
+    assert ids_of(document["merged"]) == faces
+    assert document["failed"] == []
+    assert document["not_attempted"] == []
+    assert live.face_owners(faces) == {live.anchor}
+    assert [json.loads(request.content)["id"] for request in live.writes()] == faces
+
+
+def test_a_face_call_lost_to_a_transport_error_that_never_applied_is_failed_by_the_re_read(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    faces = live.loose[:3]
+    break_reassign(monkeypatch, faces[1], ImmichError("Immich is unreachable: ReadTimeout"), apply=False)
+    document = live.run(faces=faces)
+    assert ids_of(document["merged"]) == [faces[0]]
+    assert ids_of(document["failed"]) == [faces[1]]
+    assert "verification failed" in document["failed"][0]["error"]
+    assert document["not_attempted"] == [{"id": faces[2], "kind": "face", "reason": "earlier_failure"}]
+    assert "unreachable" in document["error"]
+
+
+def test_a_face_call_refused_with_a_status_is_failed_without_the_re_read(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    faces = live.loose[:3]
+    break_reassign(monkeypatch, faces[1], ImmichError("Immich answered HTTP 500", 500), apply=True)
+    document = live.run(faces=faces)
+    assert ids_of(document["merged"]) == [faces[0]]
+    assert document["failed"] == [{"id": faces[1], "kind": "face", "error": "Immich answered HTTP 500"}]
+
+
+def test_a_face_assigned_after_the_request_is_skipped_not_moved(live: Live) -> None:
+    assert live.stub.library is not None
+    faces = live.loose[:3]
+    real = live.workbench.merge_view
+    reads: list[int] = []
+
+    def watching(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
+        reads.append(1)
+        if len(reads) == 2:
+            live.stub.library.face_person[faces[1]] = live.sources[5]  # type: ignore[union-attr]
+        return real(people, wanted)
+
+    live.workbench.merge_view = watching  # type: ignore[method-assign]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "partial"
+    assert ids_of(document["merged"]) == [faces[0], faces[2]]
+    assert document["not_attempted"] == [{"id": faces[1], "kind": "face", "reason": "assigned_since"}]
+    assert [json.loads(r.content)["id"] for r in live.writes()] == [faces[0], faces[2]]
+    assert live.face_owners([faces[1]]) == {live.sources[5]}
+
+
+def test_a_face_gone_before_its_group_is_not_attempted(live: Live) -> None:
+    faces = live.loose[:3]
+    real = live.workbench.merge_view
+    reads: list[int] = []
+
+    def watching(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
+        reads.append(1)
+        view = real(people, wanted)
+        if len(reads) == 2:
+            view = dataclasses.replace(view, faces={k: v for k, v in view.faces.items() if k != faces[1]})
+        return view
+
+    live.workbench.merge_view = watching  # type: ignore[method-assign]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "partial"
+    assert ids_of(document["merged"]) == [faces[0], faces[2]]
+    assert document["not_attempted"] == [{"id": faces[1], "kind": "face", "reason": "gone"}]
+    assert [json.loads(r.content)["id"] for r in live.writes()] == [faces[0], faces[2]]
+
+
+def test_an_unexpected_failure_mid_group_fails_only_the_sent_faces(live: Live, monkeypatch: pytest.MonkeyPatch) -> None:
+    faces = live.loose[:3]
+    break_reassign(monkeypatch, faces[1], RuntimeError("boom"), apply=False)
+    document = live.run(faces=faces)
+    assert document["outcome"] == "failed"
+    assert ids_of(document["failed"]) == faces[:2]
+    assert all(item["error"].startswith("unverified") for item in document["failed"])
+    assert document["not_attempted"] == [{"id": faces[2], "kind": "face", "reason": "earlier_failure"}]
+
+
+def test_a_journal_write_failure_before_a_chunk_does_not_fail_the_unsent_chunk(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_args: object) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr("immich_people_merge.state.save_merge_results", refuse)
+    document = live.run(live.sources[:2])
+    assert document["outcome"] == "failed"
+    assert document["failed"] == []
+    assert ids_of(document["not_attempted"]) == live.sources[:2]
+    assert not live.writes()
+
+
+def test_a_snapshot_is_done_only_with_an_outcome(live: Live, tmp_path: Path) -> None:
+    run = MergeRun(
+        journal_id=1,
+        started_at="2026-01-01T00:00:00+00:00",
+        mode="dry_run",
+        anchor_id=live.anchor,
+        people=[],
+        faces=[],
+        not_attempted=[],
+        chunk_size=50,
+        executor=DryRunExecutor(),
+        workbench=live.workbench,
+        config_dir=tmp_path,
+    )
+    run._finished.set()
+    document = run.snapshot()
+    assert (document["state"], document["outcome"]) == ("running", None)
+
+
+def test_loose_faces_without_person_merge_run_as_a_dry_run(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, permissions=["person.read", "face.update"])
+    document = live.run(faces=live.loose[:2])
+    assert (document["mode"], document["outcome"]) == ("dry_run", "simulated")
+    assert live.writes() == []
+    assert live.face_owners(live.loose[:2]) == {None}

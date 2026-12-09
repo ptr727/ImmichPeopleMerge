@@ -1,0 +1,770 @@
+"""FastAPI application: health, status, the workbench and merge routes, images, and the built frontend."""
+
+import threading
+from collections.abc import Callable, Iterator, MutableMapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Literal, Protocol
+
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, ValidationError
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from immich_people_merge import face_settings, get_version
+from immich_people_merge.config import MAX_DISTANCE_CAP, Environment, SettingsFileError, SettingsStore
+from immich_people_merge.face_settings import Gates, SettingsClient, WriteRefused
+from immich_people_merge.immich_client import (
+    BulkIdResult,
+    ImageBytes,
+    ImmichClient,
+    ImmichError,
+    KeyInfo,
+    has_permission,
+)
+from immich_people_merge.immich_schema import DatabaseStatus, check_database
+from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face
+from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
+from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
+from immich_people_merge.state import config_changes, record_settings_change
+from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge
+from immich_people_merge.workbench import (
+    NamedFilter,
+    NotLoading,
+    NotReady,
+    PeopleSort,
+    PersonRow,
+    StoreStatus,
+    UnknownIdError,
+    Workbench,
+)
+
+NO_DATABASE_URL = "No database URL is configured, so there is no face source"
+NO_OWNER_KEY = "No Immich API key is configured, so the owner of the faces cannot be resolved"
+KEY_CANNOT_READ_USER = (
+    "The API key cannot read its user, so the owner of the faces is unknown (the key needs user.read)"
+)
+FACE_SIZES = (160, 320)
+# Only raster types a browser displays safely are relayed, so a proxied image can never carry script.
+DISPLAYABLE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/avif", "image/gif")
+FACE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+ASSET_CACHE_CONTROL = "private, max-age=86400"
+
+
+class ImmichApi(SettingsClient, Protocol):
+    """The client surface the app uses."""
+
+    def server_version(self) -> str:
+        """Return the server version."""
+        ...
+
+    def my_user(self) -> dict[str, Any]:
+        """Return the user that owns the API key."""
+        ...
+
+    def api_key_info(self) -> KeyInfo:
+        """Return the key's permissions."""
+        ...
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        """Merge every id after the first into the first."""
+        ...
+
+    def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
+        """Put one face on a person."""
+        ...
+
+    def asset_image(self, asset_id: str, size: str) -> ImageBytes:
+        """Fetch an asset image."""
+        ...
+
+    def stream_asset_image(self, asset_id: str, size: str) -> AbstractContextManager[tuple[str, Iterator[bytes]]]:
+        """Open an asset image as a stream."""
+        ...
+
+    def close(self) -> None:
+        """Release resources."""
+        ...
+
+
+ClientFactory = Callable[[str, str | None], ImmichApi]
+DatabaseCheck = Callable[[str | None], DatabaseStatus]
+
+
+def _default_client(url: str, key: str | None) -> ImmichApi:
+    return ImmichClient(url, key)
+
+
+@dataclass
+class Dependencies:
+    """Everything the app needs from outside, replaceable in tests."""
+
+    env: Environment
+    settings: SettingsStore
+    client_factory: ClientFactory = _default_client
+    database_check: DatabaseCheck = check_database
+    workbench: Workbench = field(default_factory=Workbench)
+    cache_max_bytes: int = CACHE_MAX_BYTES
+
+
+def _key_status(deps: Dependencies, key: str | None) -> dict[str, Any]:
+    result: dict[str, Any] = {"present": key is not None, "permissions": None, "error": None}
+    if key is None or deps.env.immich_url is None:
+        return result
+    client = deps.client_factory(deps.env.immich_url, key)
+    try:
+        info = client.api_key_info()
+        result["permissions"] = info.permissions
+        if info.permissions is None:
+            result["error"] = "Immich did not report permissions for this key"
+    except ImmichError as error:
+        result["error"] = str(error)
+    finally:
+        client.close()
+    return result
+
+
+def build_status(deps: Dependencies) -> dict[str, Any]:
+    """Collect the status document; every failure is reported in the document, never raised."""
+    settings = deps.settings.get()
+    env = deps.env
+    immich: dict[str, Any] = {
+        "url": env.immich_url,
+        "external_url": env.immich_external_url,
+        "reachable": False,
+        "version": None,
+        "error": None,
+    }
+    if env.immich_url is None:
+        immich["error"] = "IMMICH_URL is not set"
+    else:
+        client = deps.client_factory(env.immich_url, env.api_key)
+        try:
+            immich["version"] = client.server_version()
+            immich["reachable"] = True
+        except ImmichError as error:
+            immich["error"] = str(error)
+        finally:
+            client.close()
+    key = _key_status(deps, env.api_key)
+    admin = _key_status(deps, env.admin_api_key)
+    key_perms: list[str] = key["permissions"] or []
+    admin_perms: list[str] = admin["permissions"] or []
+    database = deps.database_check(env.database_url)
+    verdict = judge(immich["version"], env.allow_untested_version)
+    return {
+        "tool": {"version": get_version(), "config_dir": str(env.config_dir), "settings_error": deps.settings.error},
+        "settings": settings.model_dump(),
+        "immich": immich,
+        "key": key,
+        "admin_key": admin,
+        "modes": {
+            "merge_enabled": has_permission(key_perms, "person.merge")
+            and not settings.dry_run
+            and verdict.merge_allowed,
+            "settings_readable": has_permission(admin_perms, "adminConfig.read"),
+            "settings_writable": has_permission(admin_perms, "adminConfig.update")
+            and settings.allow_immich_config_writes,
+        },
+        "version_check": {
+            "tested_lowest": format_version(TESTED_LOWEST),
+            "tested_highest": format_version(TESTED_HIGHEST),
+            "in_range": verdict.in_range,
+            "override": verdict.override,
+            "merge_allowed": verdict.merge_allowed,
+        },
+        "database": {
+            "reachable": database.reachable,
+            "schema_ok": database.schema_ok,
+            "missing": database.missing,
+            "counts": database.counts,
+            "error": database.error,
+        },
+    }
+
+
+class EmptyBody(BaseModel):
+    """A JSON body that must be an empty object, so a cross-site form post, which cannot send JSON, is refused."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class SettingChange(BaseModel):
+    """A requested value for one explorer setting; fingerprint is required to apply it."""
+
+    key: str
+    value: bool | int | float | str
+    fingerprint: str | None = None
+
+
+def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[str] | None, str | None]:
+    """A key's permissions, or the reason they could not be read; an unset key or URL is no error here."""
+    if key is None or deps.env.immich_url is None:
+        return None, None
+    client = deps.client_factory(deps.env.immich_url, key)
+    try:
+        return client.api_key_info().permissions, None
+    except ImmichError as error:
+        return None, f"Reading the {name}'s permissions: {error}"
+    finally:
+        client.close()
+
+
+def _gates(deps: Dependencies) -> Gates:
+    admin, admin_error = _permissions(deps, deps.env.admin_api_key, "admin key")
+    user, user_error = _permissions(deps, deps.env.api_key, "API key")
+    return Gates(
+        admin_permissions=admin,
+        user_permissions=user,
+        writes_allowed=deps.settings.get().allow_immich_config_writes,
+        admin_error=admin_error,
+        user_error=user_error,
+    )
+
+
+def build_face_settings(deps: Dependencies) -> dict[str, Any]:
+    """The explorer document; every failure is reported in it, never raised."""
+    env = deps.env
+    if env.immich_url is None:
+        document = face_settings.build_document(None, None, _gates(deps), env.immich_external_url)
+        document["errors"].insert(0, "IMMICH_URL is not set")
+        return document
+    admin = None if env.admin_api_key is None else deps.client_factory(env.immich_url, env.admin_api_key)
+    user = None if env.api_key is None else deps.client_factory(env.immich_url, env.api_key)
+    try:
+        return face_settings.build_document(admin, user, _gates(deps), env.immich_external_url)
+    finally:
+        for client in (admin, user):
+            if client is not None:
+                client.close()
+
+
+def change_setting(deps: Dependencies, change: SettingChange, *, confirm: bool) -> dict[str, Any]:
+    """Preview or apply one setting change after re-checking every write gate."""
+    spec = face_settings.SPEC_BY_KEY.get(change.key)
+    if spec is None:
+        raise WriteRefused(f"{change.key} is not a setting this tool covers", 404)
+    if confirm and change.fingerprint is None:
+        raise WriteRefused("Applying a change needs the fingerprint from its preview", 422)
+    env = deps.env
+    key = env.admin_api_key if spec.scope == "admin" else env.api_key
+    if env.immich_url is None or key is None:
+        raise WriteRefused("Immich or the key this setting needs is not configured", 409)
+    client = deps.client_factory(env.immich_url, key)
+    try:
+        lock = None
+        if spec.scope == "admin":
+            lock = face_settings.admin_lock(face_settings.read_lock_state(client), spec.key)
+        block = face_settings.write_block(spec, _gates(deps), lock)
+        if block is not None:
+            raise WriteRefused(block, 409)
+        if not confirm:
+            return face_settings.preview(spec, client, change.value)
+        assert change.fingerprint is not None
+        return face_settings.apply(spec, client, change.value, change.fingerprint, env.config_dir)
+    except ImmichError as error:
+        raise WriteRefused(f"Reading Immich failed: {error}", 502) from error
+    finally:
+        client.close()
+
+
+def update_tool_settings(deps: Dependencies, changes: dict[str, Any]) -> dict[str, Any]:
+    """Apply a partial change to the tool's own settings and audit it."""
+    try:
+        before, after = deps.settings.update(changes)
+    except SettingsFileError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValidationError as error:
+        problems = "; ".join(f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in error.errors())
+        raise HTTPException(status_code=422, detail=problems) from error
+    if before != after:
+        record_settings_change(deps.env.config_dir, before.model_dump(), after.model_dump())
+    return after.model_dump()
+
+
+class MergeBody(BaseModel):
+    """A merge request. A model, never a raw body, so a non-JSON content type is refused (version 1 has no login)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    anchor_id: str
+    person_ids: list[str] = []
+    face_ids: list[str] = []
+
+
+class StopBody(BaseModel):
+    """The empty JSON object a stop request carries, for the same content type guard as the merge request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class _AssetProxy:
+    """One proxied asset: the client and its open stream, closed exactly once whether or not the body is read."""
+
+    def __init__(self, client: ImmichApi, stream: AbstractContextManager[tuple[str, Iterator[bytes]]]) -> None:
+        self._client = client
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._chunks: Iterator[bytes] = iter(())
+        self._entered = False
+        self._closed = False
+
+    def open(self) -> str:
+        """Open the stream and return its content type."""
+        content_type, self._chunks = self._stream.__enter__()
+        self._entered = True
+        return content_type
+
+    def chunks(self) -> Iterator[bytes]:
+        try:
+            yield from self._chunks
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            if self._entered:
+                self._stream.__exit__(None, None, None)
+        finally:
+            self._client.close()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """A streaming response that closes its proxy however the exchange ends, including a disconnect before any body."""
+
+    def __init__(self, proxy: _AssetProxy, content: Iterator[bytes], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._proxy = proxy
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._proxy.close()
+
+
+class _NoSniff:
+    """ASGI middleware adding X-Content-Type-Options: nosniff to every /img response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith("/img/"):
+            await self._app(scope, receive, send)
+            return
+
+        async def guarded(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                message["headers"] = [*message.get("headers", []), (b"x-content-type-options", b"nosniff")]
+            await send(message)
+
+        await self._app(scope, receive, guarded)
+
+
+def _status_json(status: StoreStatus) -> dict[str, Any]:
+    return {
+        "state": status.state,
+        "error": status.error,
+        "faces": status.faces,
+        "people": status.people,
+        "named_people": status.named_people,
+        "loose_faces": status.loose_faces,
+        "dimension": status.dimension,
+        "assignment_generation": status.assignment_generation,
+    }
+
+
+def _box_json(box: tuple[int, int, int, int]) -> list[int]:
+    return list(box)
+
+
+def _not_found(error: UnknownIdError) -> HTTPException:
+    return HTTPException(status_code=404, detail=f"{error.args[0]} is not in the face store")
+
+
+def create_app(deps: Dependencies) -> FastAPI:
+    """Build the app around injected dependencies."""
+    app = FastAPI(title="ImmichPeopleMerge", docs_url=None, redoc_url=None)
+    app.add_middleware(_NoSniff)
+    workbench = deps.workbench
+    cache_holder: list[ImageCache] = []
+    cache_lock = threading.Lock()
+
+    def face_cache() -> ImageCache:
+        # The cache directory is created on first use, so an app that never serves a crop never writes to it.
+        with cache_lock:
+            if not cache_holder:
+                cache_holder.append(ImageCache(deps.env.cache_dir / "faces", deps.cache_max_bytes))
+            return cache_holder[0]
+
+    def immich_client() -> ImmichApi:
+        if deps.env.immich_url is None or deps.env.api_key is None:
+            raise HTTPException(status_code=502, detail="IMMICH_URL or the API key is not set")
+        return deps.client_factory(deps.env.immich_url, deps.env.api_key)
+
+    def key_permissions() -> list[str] | None:
+        """The main key's permissions as Immich reports them now."""
+        client = immich_client()
+        try:
+            return client.api_key_info().permissions
+        except ImmichError as error:
+            raise MergeRefused(502, f"Reading the API key's permissions: {error}") from error
+        finally:
+            client.close()
+
+    def server_version() -> str:
+        """The server's version as Immich reports it now."""
+        client = immich_client()
+        try:
+            return client.server_version()
+        except ImmichError as error:
+            raise MergeRefused(502, f"Reading the Immich version: {error}") from error
+        finally:
+            client.close()
+
+    def tool_settings() -> tuple[bool, int]:
+        current = deps.settings.get()
+        return current.dry_run, current.merge_chunk_size
+
+    merges = MergeManager(
+        workbench,
+        MergeEnvironment(
+            deps.env.config_dir,
+            tool_settings,
+            key_permissions,
+            lambda: ApiExecutor(immich_client()),
+            server_version,
+            deps.env.allow_untested_version,
+        ),
+    )
+
+    @app.exception_handler(NotReady)
+    def not_ready(_request: Request, error: NotReady) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        return JSONResponse(status_code=503, content={"detail": {"state": error.state, "error": error.error}})
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        return {"status": "ok"}
+
+    @app.get("/api/status")
+    def status() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        return build_status(deps)
+
+    @app.get("/api/face-settings")
+    def get_face_settings() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        return build_face_settings(deps)
+
+    @app.post("/api/face-settings/preview")
+    def preview_face_setting(change: SettingChange) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return change_setting(deps, change, confirm=False)
+        except WriteRefused as error:
+            raise HTTPException(status_code=error.status, detail=str(error)) from error
+
+    @app.post("/api/face-settings/apply")
+    def apply_face_setting(change: SettingChange) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return change_setting(deps, change, confirm=True)
+        except WriteRefused as error:
+            raise HTTPException(status_code=error.status, detail=str(error)) from error
+
+    @app.get("/api/face-settings/changes")
+    def face_setting_changes() -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
+        return config_changes(deps.env.config_dir)
+
+    @app.put("/api/settings")
+    def put_settings(changes: dict[str, Any] = Body(...)) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]  # noqa: B008
+        return update_tool_settings(deps, changes)
+
+    @app.get("/api/store")
+    def store_status() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        return _status_json(workbench.status())
+
+    @app.post("/api/store/cancel")
+    def cancel_store_load(_body: EmptyBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return _status_json(workbench.cancel())
+        except NotLoading as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @app.post("/api/refresh")
+    def refresh() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        return _status_json(workbench.refresh())
+
+    @app.post("/api/merge", status_code=202)
+    def start_merge(body: MergeBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return merges.start(body.anchor_id, body.person_ids, body.face_ids)
+        except MergeRefused as error:
+            raise HTTPException(status_code=error.status, detail=error.detail) from error
+
+    @app.get("/api/merge/current")
+    def current_merge() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        document = merges.current()
+        if document is None:
+            raise HTTPException(status_code=404, detail="No merge is running")
+        return document
+
+    @app.get("/api/merge/{run_id}")
+    def get_merge_run(run_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        document = merges.get(run_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+        return document
+
+    @app.post("/api/merge/{run_id}/stop")
+    def stop_merge_run(run_id: str, _body: StopBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        document = merges.stop(run_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+        return document
+
+    @app.get("/api/merges")
+    def list_merges(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
+        return merges.history(limit)
+
+    @app.get("/api/people")
+    def list_people(  # pyright: ignore[reportUnusedFunction]
+        q: str = "",
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        named: NamedFilter = "all",
+        hidden: bool = True,
+        min_faces: int = Query(1, ge=1),
+        sort: PeopleSort = "name",
+    ) -> dict[str, Any]:
+        page = workbench.people(q, limit, offset=offset, named=named, hidden=hidden, min_faces=min_faces, sort=sort)
+        return {"total": page.total, "people": [_person_json(person) for person in page.people]}
+
+    @app.get("/api/people/{person_id}")
+    def get_person(person_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            return _person_json(workbench.person(person_id))
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+
+    @app.get("/api/people/{person_id}/faces")
+    def get_person_faces(  # pyright: ignore[reportUnusedFunction]
+        person_id: str, near: datetime | None = None, limit: int = Query(100, ge=1, le=1000)
+    ) -> dict[str, Any]:
+        try:
+            result = workbench.person_faces(person_id, near, limit)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        return {
+            "person_id": result.person_id,
+            "total": result.total,
+            "faces": [
+                {
+                    "id": face.id,
+                    "asset_id": face.asset_id,
+                    "box": _box_json(face.box),
+                    "image_width": face.image_width,
+                    "image_height": face.image_height,
+                    "photo_date": face.photo_date.isoformat(),
+                }
+                for face in result.faces
+            ],
+        }
+
+    @app.get("/api/candidates")
+    def get_candidates(anchor: str, cap: float | None = None) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        if cap is not None and not 0 < cap <= MAX_DISTANCE_CAP:
+            raise HTTPException(status_code=422, detail=f"cap must be above 0 and at most {MAX_DISTANCE_CAP:g}")
+        used = deps.settings.get().default_distance_cap if cap is None else cap
+        try:
+            searched = workbench.search(anchor, used)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        result = searched.result
+        return {
+            "anchor_id": result.anchor_id,
+            "cap": result.cap,
+            "method": result.method,
+            "anchor_faces": result.anchor_faces,
+            "candidate_faces": result.candidate_faces,
+            "survivors": result.survivors,
+            "seconds": result.seconds,
+            "assignment_generation": searched.assignment_generation,
+            "candidates": [
+                {
+                    "kind": candidate.kind,
+                    "id": candidate.id,
+                    "person_id": candidate.person_id,
+                    "name": candidate.name,
+                    "is_hidden": candidate.is_hidden,
+                    "face_count": candidate.face_count,
+                    "best_distance": candidate.best_distance,
+                    "best_face": {
+                        "id": candidate.best_face.id,
+                        "asset_id": candidate.best_face.asset_id,
+                        "box": _box_json(candidate.best_face.box),
+                    },
+                    "anchor_face_id": candidate.anchor_face_id,
+                    "in_cap_count": candidate.in_cap_count,
+                    "photo_date": candidate.photo_date.isoformat(),
+                    "co_occurrence": candidate.co_occurrence,
+                    "in_cap_distances": list(candidate.in_cap_distances),
+                    "known_companions": candidate.known_companions,
+                }
+                for candidate in result.candidates
+            ],
+        }
+
+    @app.get("/api/assets/{asset_id}/faces")
+    def get_asset_faces(asset_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            result = workbench.asset_faces(asset_id)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        return {
+            "asset_id": result.asset_id,
+            "photo_date": result.photo_date.isoformat(),
+            "faces": [
+                {
+                    "id": face.id,
+                    "box": _box_json(face.box),
+                    "image_width": face.image_width,
+                    "image_height": face.image_height,
+                    "person_id": face.person_id,
+                    "name": face.name,
+                    "is_hidden": face.is_hidden,
+                }
+                for face in result.faces
+            ],
+        }
+
+    @app.get("/img/face/{face_id}")
+    def face_image(face_id: str, s: int = 160) -> Response:  # pyright: ignore[reportUnusedFunction]
+        if s not in FACE_SIZES:
+            raise HTTPException(status_code=422, detail="s must be 160 or 320")
+        try:
+            face = workbench.face(face_id)
+        except UnknownIdError as error:
+            raise _not_found(error) from error
+        headers = {"Cache-Control": FACE_CACHE_CONTROL}
+        cache = face_cache()
+        key = f"{face.id}-{s}.jpg"
+        cached = cache.get(key)
+        if cached is not None:
+            return Response(cached, media_type="image/jpeg", headers=headers)
+        client = immich_client()
+        try:
+            check_image_size(face.id, face.image_width, face.image_height)
+            preview = client.asset_image(face.asset_id, "preview")
+            crop = crop_face(preview.content, face.box, (face.image_width, face.image_height), s, face.id)
+        except ImmichError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=502, detail=f"Immich sent an image that cannot be cropped: {error}"
+            ) from error
+        finally:
+            client.close()
+        cache.put(key, crop)
+        return Response(crop, media_type="image/jpeg", headers=headers)
+
+    @app.get("/img/asset/{asset_id}")
+    def asset_image(  # pyright: ignore[reportUnusedFunction]
+        asset_id: str, size: Literal["preview", "fullsize"] = "preview"
+    ) -> Response:
+        # Only assets the store knows are proxied, so the browser cannot make the server fetch an arbitrary asset.
+        if not workbench.has_asset(asset_id):
+            raise HTTPException(status_code=404, detail=f"{asset_id} is not in the face store")
+        client = immich_client()
+        proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size))
+        try:
+            content_type = proxy.open()
+            if content_type.split(";")[0].strip().lower() not in DISPLAYABLE_TYPES:
+                raise ImmichError(f"Immich returned {content_type}, which the tool does not display")
+        except (ImmichError, ValueError) as error:
+            proxy.close()
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        except BaseException:
+            proxy.close()
+            raise
+        return _ClosingStreamingResponse(
+            proxy, proxy.chunks(), media_type=content_type, headers={"Cache-Control": ASSET_CACHE_CONTROL}
+        )
+
+    static_dir = deps.env.static_dir
+    if static_dir.is_dir():
+        index = static_dir / "index.html"
+
+        @app.get("/{path:path}", include_in_schema=False)
+        def spa(path: str) -> Response:  # pyright: ignore[reportUnusedFunction]
+            candidate = (static_dir / path).resolve()
+            if path and candidate.is_file() and candidate.is_relative_to(static_dir.resolve()):
+                return FileResponse(candidate)
+            return FileResponse(index)
+
+        assets = static_dir / "assets"
+        if assets.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    return app
+
+
+def _person_json(person: PersonRow) -> dict[str, Any]:
+    return {
+        "id": person.id,
+        "name": person.name,
+        "is_hidden": person.is_hidden,
+        "face_count": person.face_count,
+        "thumbnail_face_id": person.thumbnail_face_id,
+    }
+
+
+def default_app_dependencies(env: Environment, client_factory: ClientFactory = _default_client) -> Dependencies:
+    """Wire the production dependencies.
+
+    The face source reads Postgres for the API key's owner, so it needs the database URL and an API key. Without them
+    the workbench stays unconfigured and says which is missing. The owner is looked up when the load runs. An
+    Immich that is down at startup therefore delays the load and never leaves the workbench unconfigured.
+    """
+    return Dependencies(
+        env=env,
+        settings=SettingsStore(env.config_dir),
+        client_factory=client_factory,
+        workbench=_build_workbench(env, client_factory),
+    )
+
+
+def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workbench:
+    if env.database_url is None:
+        return Workbench(None, unconfigured_reason=NO_DATABASE_URL)
+    if env.api_key is None or env.immich_url is None:
+        return Workbench(None, unconfigured_reason=NO_OWNER_KEY)
+    return Workbench(PostgresSource(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory)))
+
+
+def _owner_resolver(url: str, key: str, client_factory: ClientFactory) -> Callable[[], str]:
+    """A resolver for the key's user id, classifying each failure as one a later attempt may fix or not."""
+
+    def resolve() -> str:
+        client = client_factory(url, key)
+        try:
+            owner_id = client.my_user().get("id")
+        except ImmichError as error:
+            # Unreachable (no status), a timeout, or a 5xx may pass once Immich is up.
+            # Any answer that names the key, or any other 4xx, will not.
+            retryable = error.status is None or error.status >= 500
+            if error.status in (401, 403):
+                raise OwnerLookupError(f"{KEY_CANNOT_READ_USER}: {error}", retryable=False) from error
+            raise OwnerLookupError(
+                f"The API key's user could not be looked up: {error}", retryable=retryable
+            ) from error
+        finally:
+            client.close()
+        if not isinstance(owner_id, str):
+            raise OwnerLookupError(f"{KEY_CANNOT_READ_USER}: the user has no id", retryable=False)
+        return owner_id
+
+    return resolve

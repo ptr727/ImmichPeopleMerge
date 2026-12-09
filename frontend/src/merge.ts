@@ -1,0 +1,258 @@
+import { isNamed } from "./logic";
+import type { Candidate, MergeRequest, MergeRun, RunPerson, Status } from "./types";
+
+const number = new Intl.NumberFormat("en-US");
+const SHOWN_ITEMS = 5;
+
+function plural(count: number, one: string, many: string): string {
+  return `${number.format(count)} ${count === 1 ? one : many}`;
+}
+
+export interface Chosen {
+  people: Candidate[];
+  faces: Candidate[];
+}
+
+export function split(chosen: readonly Candidate[]): Chosen {
+  return { people: chosen.filter((candidate) => candidate.kind === "person"), faces: chosen.filter((candidate) => candidate.kind === "face") };
+}
+
+// "N people (F faces) and L loose faces", where F is every face the people hold.
+export function requestSummary(chosen: readonly Candidate[]): string {
+  const { people, faces } = split(chosen);
+  const held = people.reduce((sum, candidate) => sum + candidate.face_count, 0);
+  const parts = [
+    people.length > 0 ? `${plural(people.length, "person", "people")} (${plural(held, "face", "faces")})` : null,
+    faces.length > 0 ? plural(faces.length, "loose face", "loose faces") : null,
+  ].filter((part) => part !== null);
+  return parts.join(" and ");
+}
+
+export interface MergeModeInfo {
+  dryRun: boolean;
+  // Why the run is a dry run, else null.
+  reason: string | null;
+  // Whether a live run can assign loose faces.
+  // A dry run needs no permission.
+  canAssignFaces: boolean;
+  // Why a live merge is refused, else null.
+  // A dry run is never blocked, since it sends nothing to Immich.
+  blocked: string | null;
+}
+
+const grants = (permissions: readonly string[] | null, permission: string): boolean =>
+  permissions !== null && (permissions.includes("all") || permissions.includes(permission));
+
+function untestedReason(version: string | null, check: Status["version_check"]): string {
+  const range = `${check.tested_lowest} to ${check.tested_highest}`;
+  const subject = version === null ? "The Immich version could not be read, so it cannot be checked against" : `Immich ${version} is outside`;
+  return `${subject} the range this release was tested on (${range}), so merging is off. Turn on Dry run in Settings to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.`;
+}
+
+// The server decides the mode at the start of a run from the same two inputs, so this only announces it in advance.
+export function mergeMode(status: Status): MergeModeInfo {
+  const { permissions } = status.key;
+  const dryRun = status.settings.dry_run || !grants(permissions, "person.merge");
+  let reason: string | null = null;
+  if (status.settings.dry_run) reason = "Dry run is on in Settings.";
+  else if (dryRun) reason = "The API key lacks person.merge.";
+  const check = status.version_check;
+  const blocked = dryRun || check.merge_allowed ? null : untestedReason(status.immich.version, check);
+  // An unreadable permission list is left to the server, which answers 502 or 403 with its own words.
+  return { dryRun, reason, canAssignFaces: dryRun || permissions === null || grants(permissions, "face.update"), blocked };
+}
+
+// The button text.
+// Loose faces the key cannot assign are not part of what it promises.
+export function confirmLabel(mode: MergeModeInfo, chosen: readonly Candidate[]): string {
+  if (mode.dryRun) return "Simulate merge";
+  const { people, faces } = split(chosen);
+  const sendFaces = mode.canAssignFaces ? faces.length : 0;
+  const what = [people.length > 0 ? plural(people.length, "person", "people") : null, sendFaces > 0 ? plural(sendFaces, "face", "faces") : null]
+    .filter((part) => part !== null)
+    .join(" and ");
+  return what === "" ? "Merge" : `Merge ${what}`;
+}
+
+export function buildRequest(anchorId: string, chosen: readonly Candidate[], mode: MergeModeInfo): MergeRequest {
+  const { people, faces } = split(chosen);
+  return { anchor_id: anchorId, person_ids: people.map((candidate) => candidate.id), face_ids: mode.canAssignFaces ? faces.map((candidate) => candidate.id) : [] };
+}
+
+// The tail of an id, which tells ids apart where the head is a shared prefix.
+export function shortId(id: string): string {
+  return id.slice(-6);
+}
+
+export function candidateLabel(candidate: Candidate): string {
+  if (candidate.kind === "face") return "Loose face";
+  return isNamed(candidate) ? (candidate.name ?? "") : "Unnamed person";
+}
+
+// What a report row shows for an id: the label and the face behind the thumbnail, or null for none.
+// The grid's candidate answers first, as in a live run; the person the run recorded answers when the grid has none.
+export function reportEntry(
+  id: string,
+  kind: "person" | "face",
+  lookup: ReadonlyMap<string, Candidate>,
+  recorded: readonly RunPerson[] | undefined,
+): { label: string; face: string | null } {
+  if (kind === "face") return { label: "Loose face", face: id };
+  const candidate = lookup.get(id);
+  if (candidate) return { label: candidateLabel(candidate), face: candidate.best_face.id };
+  const person = recorded?.find((item) => item.id === id);
+  if (person) return { label: person.name ? person.name : "Unnamed person", face: person.feature_face_id };
+  return { label: "Person", face: null };
+}
+
+export interface MergeWarning {
+  key: "co-occurrence" | "named" | "hidden" | "out-of-view" | "no-face-update";
+  text: string;
+  count: number;
+  // The first few labels, for the reviewer to recognize them.
+  items: string[];
+  more: number;
+}
+
+function warning(key: MergeWarning["key"], text: (count: number) => string, found: readonly Candidate[]): MergeWarning | null {
+  if (found.length === 0) return null;
+  const labels = found.map((candidate) => `${candidateLabel(candidate)} (${shortId(candidate.id)})`);
+  return { key, text: text(found.length), count: found.length, items: labels.slice(0, SHOWN_ITEMS), more: Math.max(0, labels.length - SHOWN_ITEMS) };
+}
+
+// `hiddenSelected` holds the selected candidates that the slider or a filter hides, which a merge leaves out.
+export function mergeWarnings(chosen: readonly Candidate[], hiddenSelected: readonly Candidate[], mode: MergeModeInfo): MergeWarning[] {
+  const { people, faces } = split(chosen);
+  const found = [
+    warning(
+      "co-occurrence",
+      (count) => `${plural(count, "selected candidate shares", "selected candidates share")} a photo with the anchor, so they may be a different person.`,
+      chosen.filter((candidate) => candidate.co_occurrence > 0),
+    ),
+    warning(
+      "named",
+      (count) =>
+        `${plural(count, "named person is", "named people are")} among the sources. Immich keeps the anchor's name and copies a source's name only where the anchor has none.`,
+      people.filter(isNamed),
+    ),
+    warning(
+      "hidden",
+      (count) => `${plural(count, "selected candidate is", "selected candidates are")} hidden in Immich.`,
+      chosen.filter((candidate) => candidate.is_hidden),
+    ),
+    warning(
+      "out-of-view",
+      (count) => `${plural(count, "selected candidate is", "selected candidates are")} hidden by the slider or a filter and not included. They stay selected.`,
+      hiddenSelected,
+    ),
+  ];
+  if (!mode.canAssignFaces) {
+    found.push(
+      warning(
+        "no-face-update",
+        (count) => `${plural(count, "loose face", "loose faces")} cannot be assigned with this API key, which lacks face.update. Confirming merges the people only.`,
+        faces,
+      ),
+    );
+  }
+  return found.filter((item) => item !== null);
+}
+
+const REASONS: Record<string, string> = {
+  gone: "No longer exists",
+  assigned_since: "Was given to a person since the search",
+  stopped: "Not reached, the run was stopped",
+  anchor_gone: "The anchor person no longer exists",
+  earlier_failure: "Not reached, an earlier merge failed",
+};
+
+export function reasonText(reason: string): string {
+  return REASONS[reason] ?? reason;
+}
+
+export function isRunning(run: MergeRun): boolean {
+  return run.state === "running";
+}
+
+const verb = (run: MergeRun): string => (run.mode === "dry_run" ? "Simulating" : "Merging");
+
+// "Merging chunk 2 of 3: 50 of 120 people, 0 of 12 faces".
+export function progressText(run: MergeRun): string {
+  const { chunk, done, totals } = run;
+  const where = chunk.count > 0 && chunk.index > 0 ? ` chunk ${chunk.index} of ${chunk.count}` : "";
+  const counts = [
+    `${number.format(done.people_merged)} of ${plural(totals.people, "person", "people")}`,
+    `${number.format(done.faces_assigned)} of ${plural(totals.faces, "face", "faces")}`,
+  ].join(", ");
+  return `${verb(run)}${where}: ${counts}`;
+}
+
+// Settled ids over all ids, so a failed id moves the bar like a merged one.
+export function progressFraction(run: MergeRun): number {
+  const total = run.totals.people + run.totals.faces;
+  if (total === 0) return 1;
+  return Math.min(1, (run.merged.length + run.failed.length) / total);
+}
+
+export type Tone = "good" | "attention";
+
+const HEADLINES: Record<string, string> = {
+  completed: "merge completed",
+  simulated: "merge completed",
+  partial: "merge finished, some people or faces were left out",
+  stopped: "merge was stopped before it finished",
+  failed: "merge failed",
+  interrupted: "merge was interrupted before it finished",
+};
+
+export function headline(run: MergeRun): string {
+  const text = HEADLINES[run.outcome ?? "failed"] ?? "merge ended";
+  return run.mode === "dry_run" ? `Simulated ${text}` : `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+}
+
+export function toneOf(run: MergeRun): Tone {
+  return run.outcome === "completed" || run.outcome === "simulated" ? "good" : "attention";
+}
+
+function counts(people: number, faces: number): string {
+  return [people > 0 ? plural(people, "person", "people") : null, faces > 0 ? plural(faces, "face", "faces") : null].filter((part) => part !== null).join(" and ");
+}
+
+// The one line above the grid after a run.
+export function bannerText(run: MergeRun, anchorName: string): string {
+  const { done, totals } = run;
+  const simulated = run.mode === "dry_run";
+  if (run.outcome === "completed" || run.outcome === "simulated") {
+    const what = counts(done.people_merged, done.faces_assigned) || "nothing";
+    return simulated ? `Simulated: ${what} would be merged into ${anchorName}` : `Merged ${what} into ${anchorName}`;
+  }
+  const progress = [`${number.format(done.people_merged)} of ${plural(totals.people, "person", "people")}`, totals.faces > 0 ? `${number.format(done.faces_assigned)} of ${plural(totals.faces, "face", "faces")}` : null]
+    .filter((part) => part !== null)
+    .join(", ");
+  const leads: Record<string, string> = { partial: "Merge finished with problems", stopped: "Merge stopped", interrupted: "Merge interrupted" };
+  const lead = leads[run.outcome ?? "failed"] ?? "Merge failed";
+  return `${simulated ? "Simulated: " : ""}${lead}: ${progress} ${simulated ? "simulated" : "merged"}`;
+}
+
+// A live run moved ids, so the merged ones leave the selection.
+// A dry run moved nothing and keeps it.
+export function pruneMerged(selected: ReadonlySet<string>, run: MergeRun): Set<string> {
+  const next = new Set(selected);
+  if (run.mode !== "live") return next;
+  for (const item of run.merged) next.delete(item.id);
+  return next;
+}
+
+const OUTCOMES: Record<string, string> = {
+  completed: "Completed",
+  simulated: "Simulated",
+  partial: "Partial",
+  stopped: "Stopped",
+  failed: "Failed",
+  interrupted: "Interrupted",
+};
+
+// The outcome word alone, for a list of runs.
+export function outcomeLabel(run: MergeRun): string {
+  return run.outcome === null ? "Running" : (OUTCOMES[run.outcome] ?? run.outcome);
+}

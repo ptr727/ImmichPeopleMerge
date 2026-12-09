@@ -1,0 +1,256 @@
+export interface Settings {
+  schema_version: number;
+  default_distance_cap: number;
+  merge_chunk_size: number;
+  dry_run: boolean;
+  theme: "dark" | "light";
+  allow_immich_config_writes: boolean;
+}
+
+export interface KeyStatus {
+  present: boolean;
+  permissions: string[] | null;
+  error: string | null;
+}
+
+export interface Status {
+  tool: { version: string; config_dir: string; settings_error: string | null };
+  settings: Settings;
+  immich: {
+    url: string | null;
+    external_url: string | null;
+    reachable: boolean;
+    version: string | null;
+    error: string | null;
+  };
+  key: KeyStatus;
+  admin_key: KeyStatus;
+  modes: {
+    merge_enabled: boolean;
+    settings_readable: boolean;
+    settings_writable: boolean;
+  };
+  version_check: {
+    tested_lowest: string;
+    tested_highest: string;
+    in_range: boolean;
+    override: boolean;
+    merge_allowed: boolean;
+  };
+  database: {
+    reachable: boolean;
+    schema_ok: boolean;
+    missing: string[];
+    counts: Record<string, number>;
+    error: string | null;
+  };
+}
+
+export interface FaceSetting {
+  key: string;
+  scope: "admin" | "user";
+  kind: "bool" | "int" | "float" | "str";
+  minimum: number | null;
+  maximum: number | null;
+  title: string;
+  meaning: string;
+  effect: string;
+  follow_up: string;
+  destructive_follow_up: boolean;
+  readable: boolean;
+  value: unknown;
+  default: unknown;
+  source: string;
+  writable: boolean;
+  write_block: string | null;
+}
+
+export interface QueueStatus {
+  name: string;
+  active: number;
+  waiting: number;
+  paused: boolean;
+  running: boolean;
+}
+
+export interface FaceSettingsDocument {
+  settings: FaceSetting[];
+  sources_known: boolean;
+  config_file: boolean | null;
+  queues: QueueStatus[] | null;
+  recognition_running: boolean;
+  links: { settings: string; queues: string } | null;
+  errors: string[];
+}
+
+export interface Change {
+  path: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface Preview {
+  key: string;
+  value: unknown;
+  changes: Change[];
+  fingerprint: string;
+}
+
+export interface ApplyResult {
+  key: string;
+  before: unknown;
+  after: unknown;
+  change_id: number | string;
+  follow_up: string;
+}
+
+export interface ChangeRecord {
+  id: number | string;
+  created_at: string;
+  path: string;
+  before: unknown;
+  after: unknown;
+  outcome: string;
+}
+
+export type StoreState = "unconfigured" | "loading" | "ready" | "error" | "cancelled";
+
+export interface StoreStatus {
+  state: StoreState;
+  error: string | null;
+  faces: number;
+  people: number;
+  named_people: number;
+  loose_faces: number;
+  dimension: number;
+  assignment_generation: number;
+}
+
+export interface Person {
+  id: string;
+  name: string | null;
+  is_hidden: boolean;
+  face_count: number;
+  thumbnail_face_id: string;
+}
+
+export interface PeoplePage {
+  total: number;
+  people: Person[];
+}
+
+export type NamedFilter = "all" | "named" | "unnamed";
+export type PeopleSort = "name" | "faces";
+
+// What the people browser asks /api/people for.
+// Every field shapes the answer, so any change starts a new listing.
+export interface PeopleQuery {
+  q: string;
+  named: NamedFilter;
+  hidden: boolean;
+  minFaces: number;
+  sort: PeopleSort;
+}
+
+export type Box = [number, number, number, number];
+
+export interface Candidate {
+  kind: "person" | "face";
+  id: string;
+  person_id: string | null;
+  name: string | null;
+  is_hidden: boolean;
+  face_count: number;
+  best_distance: number;
+  best_face: { id: string; asset_id: string; box: Box };
+  anchor_face_id: string;
+  in_cap_count: number;
+  photo_date: string;
+  co_occurrence: number;
+  // Best distance of each in-cap face, ascending.
+  // Its length is in_cap_count.
+  in_cap_distances: number[];
+  // Distinct named people other than the anchor and this candidate on any photo holding one of its faces.
+  known_companions: number;
+}
+
+export interface CandidatesResponse {
+  anchor_id: string;
+  cap: number;
+  method: string;
+  anchor_faces: number;
+  candidate_faces: number;
+  survivors: number;
+  seconds: number;
+  assignment_generation: number;
+  candidates: Candidate[];
+}
+
+export interface PersonFace {
+  id: string;
+  asset_id: string;
+  box: Box;
+  image_width: number;
+  image_height: number;
+  photo_date: string;
+}
+
+export interface PersonFaces {
+  person_id: string;
+  total: number;
+  faces: PersonFace[];
+}
+
+export interface AssetFace {
+  id: string;
+  box: Box;
+  image_width: number;
+  image_height: number;
+  person_id: string | null;
+  name: string | null;
+  is_hidden: boolean;
+}
+
+export interface AssetFaces {
+  asset_id: string;
+  photo_date: string;
+  faces: AssetFace[];
+}
+
+export type MergeMode = "live" | "dry_run";
+export type MergeOutcome = "completed" | "partial" | "stopped" | "failed" | "simulated" | "interrupted";
+export type MergeKind = "person" | "face";
+
+export interface MergeRequest {
+  anchor_id: string;
+  person_ids: string[];
+  face_ids: string[];
+}
+
+// A person of a run as captured when the run was confirmed, which outlives the person in Immich.
+export interface RunPerson {
+  id: string;
+  name: string | null;
+  feature_face_id: string | null;
+}
+
+// The state document of a merge run, from the live run or from the journal.
+export interface MergeRun {
+  run_id: string;
+  journal_id: number;
+  state: "running" | "done";
+  mode: MergeMode | null;
+  outcome: MergeOutcome | null;
+  anchor_id: string;
+  totals: { people: number; faces: number };
+  done: { people_merged: number; faces_assigned: number };
+  chunk: { index: number; count: number };
+  merged: { id: string; kind: MergeKind }[];
+  failed: { id: string; kind: MergeKind; error: string }[];
+  not_attempted: { id: string; kind: MergeKind; reason: string }[];
+  error: string | null;
+  // Absent from the history listing, which leaves the journal payload unread.
+  people?: RunPerson[];
+  started_at: string;
+  finished_at: string | null;
+}

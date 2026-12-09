@@ -1,0 +1,253 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        // Python language group.
+        // Every command-executing task is `type: process`, as in the .NET snippet.
+        // The aggregators are dependsOn-only.
+        // The command runs directly rather than through a shell, which avoids `&&` and `;` chaining.
+        // That chaining is not portable, since Windows PowerShell 5.1 rejects `&&` and is still the default
+        // VS Code task shell on many setups.
+        // Sequencing is expressed with `dependsOrder: sequence` and `dependsOn`, never shell operators.
+        //
+        // The first tasks are the Python clean-compile set, per the python-codestyle Skill "Local development loop":
+        // `ruff format`, then `ruff check`, then the type checker.
+        // A repo whose CI type checker is mypy, with pyright editor-only, swaps "Python Types" to
+        // `uv run mypy`.
+        // A pyright-strict repo keeps `uv run pyright`.
+        // A subdirectory listed in CI's `python-directories` input adapts "Python Types" to a command.
+        // That command is the one the hub's `validate-task.yml` "Type check Python step" runs for that directory, at the commit this repository's caller workflow pins.
+        // A build-profile directory in its pip form, a `requirements*.txt` with no `uv.lock`, keeps every task here, "Python Test" included.
+        // It runs no `uv sync` and no project-scoped `uv run`, since either writes a `uv.lock`.
+        // It replaces "uv Sync" with a `dependsOrder: sequence` aggregator whose first step is `uv venv --clear`.
+        // The aggregator then runs one `uv pip install --python .venv/bin/python` (`.venv\Scripts\python.exe` on Windows) taking every `requirements*.txt` as a `-r` argument.
+        // It ends with `uv pip install --python .venv/bin/python -e .` where the directory's pyproject.toml has a [project] table.
+        // The directory also adapts or drops "uv Upgrade", which runs `uv sync` too.
+        // A pip-form directory declared in the validator's `python-directories` input runs ruff as `.venv/bin/python -m ruff` (`.venv\Scripts\python.exe` on Windows) where its environment installs ruff, matching CI.
+        // Any other pip-form directory runs ruff as `uvx ruff@latest`.
+        // Every ruff form keeps `--extend-exclude ./hub_fetch_run.py --force-exclude`, per the pre-commit snippet's README.
+        // Every pip-form directory runs pytest as `.venv/bin/python -m pytest` (`.venv\Scripts\python.exe` on Windows), and the type checker against `.venv`, per the python-codestyle Skill "Local development loop".
+        // A lint-only Scripts-profile subtree, with no [project], no [build-system], no `uv.lock`, and no `requirements*.txt`, runs every tool via `uvx <tool>` rather than `uv run <tool>`.
+        // The type-checker swap composes with it: `uvx mypy@latest` for a mypy repo, `uvx pyright@latest` otherwise.
+        // It omits "uv Sync" and "uv Upgrade", and "Python Test" runs the unittest command the repository's OPERATIONS.md gives rather than pytest, per the python-codestyle Skill "Two profiles".
+        // A `python-directories` input naming several trees takes these tasks per tree, sequenced under "Python Format" and "Python Test".
+        // Each tree's ruff and test tasks set `options.cwd` to the tree, and its "Python Types" to the directory that CI command runs in.
+        {
+            "label": "ruff format",
+            "type": "process",
+            "command": "uv",
+            "args": [
+                "run",
+                "ruff",
+                "format",
+                "--extend-exclude",
+                "./hub_fetch_run.py",
+                "--force-exclude"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "ruff check",
+            "type": "process",
+            "command": "uv",
+            "args": [
+                "run",
+                "ruff",
+                "check",
+                "--extend-exclude",
+                "./hub_fetch_run.py",
+                "--force-exclude"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Python Types",
+            "type": "process",
+            "command": "uv",
+            "args": [
+                "run",
+                "pyright"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            // The clean-compile aggregator formats in place, then lints, then type-checks, in order.
+            // No shell chaining is involved.
+            // It is named "Format" rather than "Verify" because it mutates, like the sibling ".NET Format".
+            "label": "Python Format",
+            "dependsOrder": "sequence",
+            "dependsOn": [
+                "ruff format",
+                "ruff check",
+                "Python Types"
+            ],
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": []
+        },
+        {
+            "label": "Python Test",
+            "type": "process",
+            "command": "uv",
+            "args": [
+                "run",
+                "pytest"
+            ],
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        // Convenience / project-specific tasks (adapt or drop per repo).
+        {
+            "label": "uv Sync",
+            "type": "process",
+            "command": "uv",
+            "args": [
+                "sync"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "uv Upgrade",
+            "type": "process",
+            "command": "uv",
+            "args": [
+                "sync",
+                "--upgrade"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        // Lint group, run on demand.
+        // The EditorConfig, Workflows, Markdown, Spelling, ShellCheck, and shfmt tasks go through the hub's scripts/docker_lint.py, fetched by hub_fetch_run.py.
+        // Each container therefore sees a read-only snapshot of the tracked and unignored files, with no network.
+        // A carrier holding PowerShell adds a "Lint: PSScriptAnalyzer" task the same way, with `--linter PSScriptAnalyzer`.
+        // Broad live spell-checking is the cspell extension's job.
+        // A pre-commit hook that carries the doc gates already runs the prose gate diff-scoped and the EOL configuration check.
+        // Lint: Prose below adds the prose gate in whole-repo mode, and Lint: EOL runs the EOL configuration check on demand.
+        // Every Lint task is the same check as in the .NET snippet's Lint group.
+        {
+            "label": "Lint: EditorConfig",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", "scripts/docker_lint.py", "--linter", "editorconfig-checker" ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: Workflows",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", "scripts/docker_lint.py", "--linter", "actionlint" ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: Markdown",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", "scripts/docker_lint.py", "--linter", "markdownlint" ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: Spelling",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", "scripts/docker_lint.py", "--linter", "cspell" ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: ShellCheck",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", "scripts/docker_lint.py", "--linter", "shellcheck" ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: shfmt",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", "scripts/docker_lint.py", "--linter", "shfmt" ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: Prose",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", ".github/actions/prose-gate/prose_lint.py", "." ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: EOL",
+            "type": "process",
+            "command": "uv",
+            "args": [ "run", "--no-project", "python", "${workspaceFolder}/hub_fetch_run.py", ".github/actions/repo-gate/repo_gate.py", "--check", "eol" ],
+            "problemMatcher": [],
+            "presentation": {
+                "showReuseMessage": false,
+                "clear": false
+            }
+        },
+        {
+            "label": "Lint: All",
+            "dependsOrder": "sequence",
+            "dependsOn": [
+                "Lint: EditorConfig",
+                "Lint: Workflows",
+                "Lint: Markdown",
+                "Lint: Spelling",
+                "Lint: ShellCheck",
+                "Lint: shfmt",
+                "Lint: EOL",
+                "Lint: Prose"
+            ],
+            "problemMatcher": []
+        }
+    ]
+}

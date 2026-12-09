@@ -1,0 +1,143 @@
+"""The only module that contains SQL: the required Immich schema and the status counts."""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import LiteralString
+
+import psycopg
+
+# Verified against Immich 3.4.2.
+# Person has no id column, since it is keyed by personGroupId and ownerId.
+REQUIRED: dict[str, list[str]] = {
+    "face_search": ["faceId", "embedding"],
+    "asset_face": [
+        "id",
+        "assetId",
+        "personGroupId",
+        "imageWidth",
+        "imageHeight",
+        "boundingBoxX1",
+        "boundingBoxY1",
+        "boundingBoxX2",
+        "boundingBoxY2",
+        "sourceType",
+        "deletedAt",
+        "isVisible",
+        "ownerId",
+    ],
+    "person": ["ownerId", "personGroupId", "name", "faceAssetId", "isHidden", "thumbnailPath"],
+    "asset": ["id", "ownerId", "localDateTime", "deletedAt", "visibility", "width", "height", "isEdited"],
+    "system_metadata": ["key", "value"],
+}
+
+COLUMNS_SQL = (
+    "SELECT table_name, column_name FROM information_schema.columns "
+    "WHERE table_schema = current_schema() AND table_name = ANY(%s)"
+)
+
+# The filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
+_FACE_JOIN: LiteralString = 'FROM asset_face JOIN asset ON asset.id = asset_face."assetId"'
+_VISIBLE_WHERE: LiteralString = (
+    'WHERE asset_face."deletedAt" IS NULL AND asset_face."isVisible" IS TRUE '
+    "AND asset.visibility = 'timeline' AND asset.\"deletedAt\" IS NULL"
+)
+VISIBLE_FACES: LiteralString = _FACE_JOIN + " " + _VISIBLE_WHERE
+
+# The faces the store holds: the visible faces of one owner that have an embedding.
+# A face with no `face_search` row, such as one read from EXIF, is not in the store.
+# The owner is the only parameter.
+STORE_FACES: LiteralString = (
+    _FACE_JOIN
+    + ' JOIN face_search ON face_search."faceId" = asset_face.id '
+    + _VISIBLE_WHERE
+    + ' AND asset_face."ownerId" = %s'
+)
+
+_FACE_COLUMNS: LiteralString = (
+    'asset_face.id::text, asset_face."assetId"::text, '
+    'asset_face."boundingBoxX1"::integer, asset_face."boundingBoxY1"::integer, '
+    'asset_face."boundingBoxX2"::integer, asset_face."boundingBoxY2"::integer, '
+    'asset_face."imageWidth"::integer, asset_face."imageHeight"::integer, '
+    'asset."localDateTime"::timestamp, face_search.embedding::real[]'
+)
+
+# One binary COPY row per face, in the field order `parse_face_row` reads.
+# The session time zone is UTC, so the `timestamp` cast of Immich's local date time keeps the wall clock Immich stores.
+FACES_COPY_SQL: LiteralString = "COPY (SELECT " + _FACE_COLUMNS + " " + STORE_FACES + ") TO STDOUT (FORMAT BINARY)"
+FACES_BY_ID_COPY_SQL: LiteralString = (
+    "COPY (SELECT " + _FACE_COLUMNS + " " + STORE_FACES + " AND asset_face.id = ANY(%s::uuid[])) "
+    "TO STDOUT (FORMAT BINARY)"
+)
+FACES_COUNT_SQL: LiteralString = "SELECT count(*) " + STORE_FACES
+
+# Every store-eligible face with its person's group id, or null for a loose face.
+# The person row is matched on both the group id and the owner.
+# So another owner's person sharing a group id never answers.
+ASSIGNMENTS_SQL: LiteralString = (
+    'SELECT asset_face.id::text, person."personGroupId"::text '
+    + _FACE_JOIN
+    + ' JOIN face_search ON face_search."faceId" = asset_face.id'
+    ' LEFT JOIN person ON person."personGroupId" = asset_face."personGroupId"'
+    ' AND person."ownerId" = asset_face."ownerId" ' + _VISIBLE_WHERE + ' AND asset_face."ownerId" = %s'
+)
+PEOPLE_SQL: LiteralString = (
+    'SELECT "personGroupId"::text, name, "isHidden", "faceAssetId"::text FROM person WHERE "ownerId" = %s'
+)
+
+COUNTS_SQL: dict[str, LiteralString] = {
+    "faces": "SELECT count(*) " + VISIBLE_FACES,
+    "people": "SELECT count(*) FROM person",
+    "named_people": "SELECT count(*) FROM person WHERE coalesce(name, '') <> ''",
+    "loose_faces": "SELECT count(*) " + VISIBLE_FACES + ' AND asset_face."personGroupId" IS NULL',
+}
+
+
+@dataclass
+class DatabaseStatus:
+    """Outcome of one database status check."""
+
+    reachable: bool = False
+    schema_ok: bool = False
+    missing: list[str] = field(default_factory=lambda: [])
+    counts: dict[str, int] = field(default_factory=lambda: {})
+    error: str | None = None
+
+
+def find_missing(listing: Iterable[tuple[str, str]]) -> list[str]:
+    """Return every required table or column absent from a (table, column) listing, by name."""
+    present: dict[str, set[str]] = {}
+    for table, column in listing:
+        present.setdefault(table, set()).add(column)
+    missing: list[str] = []
+    for table, columns in REQUIRED.items():
+        if table not in present:
+            missing.append(table)
+            continue
+        missing.extend(f"{table}.{column}" for column in columns if column not in present[table])
+    return missing
+
+
+def check_database(url: str | None) -> DatabaseStatus:
+    """Connect read-only, verify the schema, and count rows when the schema is complete."""
+    status = DatabaseStatus()
+    if not url:
+        status.error = "No database URL is configured"
+        return status
+    try:
+        with psycopg.connect(url, connect_timeout=5) as conn:
+            status.reachable = True
+            with conn.cursor() as cur:
+                cur.execute(COLUMNS_SQL, (list(REQUIRED),))
+                status.missing = find_missing((str(row[0]), str(row[1])) for row in cur.fetchall())
+                status.schema_ok = not status.missing
+                if status.schema_ok:
+                    for name, sql in COUNTS_SQL.items():
+                        cur.execute(sql)
+                        row = cur.fetchone()
+                        status.counts[name] = int(row[0]) if row else 0
+    except psycopg.Error as error:
+        status.error = f"Database check failed: {type(error).__name__}"
+    return status
+
+
+CheckFn = Callable[[str | None], DatabaseStatus]

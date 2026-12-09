@@ -1,0 +1,94 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import App, { pageFromHash } from "./App";
+import type { Status } from "./types";
+
+const status: Status = {
+  tool: { version: "1.2.3", config_dir: "/config", settings_error: null },
+  settings: {
+    schema_version: 1,
+    default_distance_cap: 0.6,
+    merge_chunk_size: 50,
+    dry_run: true,
+    theme: "dark",
+    allow_immich_config_writes: false,
+  },
+  immich: {
+    url: "http://immich-server.example.invalid:2283",
+    external_url: null,
+    reachable: true,
+    version: "3.4.2",
+    error: null,
+  },
+  key: { present: true, permissions: ["person.merge", "person.read"], error: null },
+  admin_key: { present: false, permissions: null, error: null },
+  modes: { merge_enabled: false, settings_readable: false, settings_writable: false },
+  version_check: { tested_lowest: "3.4.2", tested_highest: "4.0.0", in_range: true, override: false, merge_allowed: true },
+  database: {
+    reachable: true,
+    schema_ok: false,
+    missing: ["asset_face.personGroupId"],
+    counts: { faces: 1234567 },
+    error: null,
+  },
+};
+
+afterEach(() => {
+  cleanup();
+  window.location.hash = "";
+  vi.unstubAllGlobals();
+});
+
+describe("Status page", () => {
+  it("renders cards from the status endpoint", async () => {
+    window.location.hash = "#/status";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(status) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("3.4.2")).toBeTruthy());
+    expect(screen.getByText("person.merge")).toBeTruthy();
+    expect(screen.getByText("1,234,567")).toBeTruthy();
+    expect(screen.getByText("asset_face.personGroupId")).toBeTruthy();
+    expect(screen.getByText("Settings unavailable")).toBeTruthy();
+    expect(screen.getAllByText("Dry-run").length).toBeGreaterThan(0);
+  });
+
+  it("shows an error banner when the request fails", async () => {
+    window.location.hash = "#/status";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("HTTP 502"));
+  });
+});
+
+describe("Routing", () => {
+  it("maps hashes to pages and defaults to the workbench", () => {
+    expect(pageFromHash("")).toBe("workbench");
+    expect(pageFromHash("#/")).toBe("workbench");
+    expect(pageFromHash("#/?anchor=abc")).toBe("workbench");
+    expect(pageFromHash("#/status")).toBe("status");
+    expect(pageFromHash("#/settings")).toBe("settings");
+  });
+
+  it("shows the workbench at the root and applies the theme from the settings", async () => {
+    const light = { ...status, settings: { ...status.settings, theme: "light" as const } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve(
+              url === "/api/store"
+                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 }
+                : light,
+            ),
+        }),
+      ),
+    );
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("The face store is not configured")).toBeTruthy());
+    expect(screen.getByText("No face source")).toBeTruthy();
+    await waitFor(() => expect(document.documentElement.classList.contains("dark")).toBe(false));
+  });
+});

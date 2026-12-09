@@ -1,0 +1,258 @@
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MERGE_POLL_MS, useCandidates, useMergePolling, usePeople, useStore } from "./hooks";
+import { DEFAULT_PEOPLE_QUERY, PEOPLE_PAGE } from "./people";
+import type { CandidatesResponse, PeopleQuery, Person } from "./types";
+
+function response(anchor: string): CandidatesResponse {
+  return { anchor_id: anchor, cap: 0.6, method: "exact", anchor_faces: 1, candidate_faces: 0, survivors: 0, seconds: 0, assignment_generation: 0, candidates: [] };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("useCandidates", () => {
+  it("applies a late answer for an earlier anchor to nothing, even when the request ignores its abort", async () => {
+    const pending = new Map<string, (value: unknown) => void>();
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requests.push(url);
+        return new Promise((resolve) => pending.set(url, resolve));
+      }),
+    );
+    const answer = (anchor: string) =>
+      pending.get(`/api/candidates?anchor=${anchor}`)?.({ ok: true, status: 200, json: () => Promise.resolve(response(anchor)) });
+
+    const { result, rerender } = renderHook(({ anchor }) => useCandidates(anchor), { initialProps: { anchor: "a" } });
+    rerender({ anchor: "b" });
+    expect(requests).toEqual(["/api/candidates?anchor=a", "/api/candidates?anchor=b"]);
+    await act(async () => answer("b"));
+    await waitFor(() => expect(result.current.data?.anchor_id).toBe("b"));
+    await act(async () => answer("a"));
+    expect(result.current.data?.anchor_id).toBe("b");
+  });
+
+  it("keeps the previous result while the next anchor loads and makes one request per anchor", async () => {
+    const fetchMock = vi.fn((url: string) => {
+      const anchor = new URL(url, "http://x").searchParams.get("anchor") ?? "";
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(response(anchor)) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { result, rerender } = renderHook(({ anchor }) => useCandidates(anchor), { initialProps: { anchor: "a" } });
+    await waitFor(() => expect(result.current.data?.anchor_id).toBe("a"));
+    rerender({ anchor: "b" });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.data?.anchor_id).toBe("a");
+    await waitFor(() => expect(result.current.data?.anchor_id).toBe("b"));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports a failure and retries", async () => {
+    let fail = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve(fail ? { ok: false, status: 500, json: () => Promise.resolve({}) } : { ok: true, status: 200, json: () => Promise.resolve(response("a")) }),
+      ),
+    );
+    const { result } = renderHook(() => useCandidates("a"));
+    await waitFor(() => expect(result.current.error).toContain("HTTP 500"));
+    fail = false;
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.data?.anchor_id).toBe("a"));
+    expect(result.current.error).toBeNull();
+  });
+});
+
+describe("useJson after a cache clear", () => {
+  it("fetches again in a child whose parent clears the cache in its effect", async () => {
+    const { clearJsonCache, useJson } = await import("./hooks");
+    const { useEffect } = await import("react");
+    const { render, screen } = await import("@testing-library/react");
+    const fetchMock = vi.fn(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ name: "x" }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    // Warm the cache so the child's first effect finds an answer and skips its fetch.
+    const warm = renderHook(() => useJson<{ name: string }>("/api/warm"));
+    await waitFor(() => expect(warm.result.current.data?.name).toBe("x"));
+    warm.unmount();
+    fetchMock.mockClear();
+
+    function Child() {
+      const state = useJson<{ name: string }>("/api/warm");
+      return <p>{state.loading ? "loading" : (state.data?.name ?? "none")}</p>;
+    }
+    function Parent() {
+      useEffect(() => clearJsonCache(), []);
+      return <Child />;
+    }
+    render(<Parent />);
+    await waitFor(() => expect(screen.getByText("x")).toBeTruthy());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+function peoplePage(total: number, offset: number): { total: number; people: Person[] } {
+  const count = Math.max(0, Math.min(PEOPLE_PAGE, total - offset));
+  return {
+    total,
+    people: Array.from({ length: count }, (_, i) => ({ id: `p${offset + i}`, name: null, is_hidden: false, face_count: 1, thumbnail_face_id: `f${offset + i}` })),
+  };
+}
+
+describe("usePeople", () => {
+  const listFetch = (total: (url: URL) => number) =>
+    vi.fn((url: string) => {
+      const parsed = new URL(url, "http://x");
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(peoplePage(total(parsed), Number(parsed.searchParams.get("offset")))) });
+    });
+
+  it("loads the first page for the total and the others only when asked, each once", async () => {
+    const fetchMock = listFetch(() => 350);
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(({ query }) => usePeople(query), { initialProps: { query: DEFAULT_PEOPLE_QUERY } });
+    await waitFor(() => expect(result.current.total).toBe(350));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    act(() => result.current.ensure(210, 230));
+    act(() => result.current.ensure(210, 230));
+    await waitFor(() => expect(result.current.pages.has(2)).toBe(true));
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url, "http://x").searchParams.get("offset"))).toEqual(["0", "200"]);
+    act(() => result.current.ensure(0, 5, 400));
+    await waitFor(() => expect(result.current.pages.size).toBe(4));
+    expect([...result.current.pages.keys()].sort()).toEqual([0, 1, 2, 3]);
+  });
+
+  it("starts over when the query changes and drops what the earlier query loaded", async () => {
+    vi.stubGlobal("fetch", listFetch((url) => (url.searchParams.get("named") === "named" ? 7 : 350)));
+    const { result, rerender } = renderHook(({ query }) => usePeople(query), { initialProps: { query: DEFAULT_PEOPLE_QUERY } });
+    await waitFor(() => expect(result.current.total).toBe(350));
+    const named: PeopleQuery = { ...DEFAULT_PEOPLE_QUERY, named: "named" };
+    rerender({ query: named });
+    expect(result.current.total).toBeNull();
+    expect(result.current.pages.size).toBe(0);
+    await waitFor(() => expect(result.current.total).toBe(7));
+    expect(result.current.pages.size).toBe(1);
+  });
+
+  it("ignores a late answer for a query that is no longer current", async () => {
+    const pending = new Map<string, (value: unknown) => void>();
+    vi.stubGlobal("fetch", vi.fn((url: string) => new Promise((resolve) => pending.set(new URL(url, "http://x").searchParams.get("q") ?? "", resolve))));
+    const answer = (q: string, total: number) => pending.get(q)?.({ ok: true, status: 200, json: () => Promise.resolve(peoplePage(total, 0)) });
+    const { result, rerender } = renderHook(({ query }) => usePeople(query), { initialProps: { query: { ...DEFAULT_PEOPLE_QUERY, q: "a" } } });
+    rerender({ query: { ...DEFAULT_PEOPLE_QUERY, q: "b" } });
+    await act(async () => answer("b", 5));
+    await waitFor(() => expect(result.current.total).toBe(5));
+    await act(async () => answer("a", 99));
+    expect(result.current.total).toBe(5);
+  });
+
+  it("reports a failed first page", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) })));
+    const { result } = renderHook(() => usePeople(DEFAULT_PEOPLE_QUERY));
+    await waitFor(() => expect(result.current.error).toContain("HTTP 500"));
+    expect(result.current.total).toBeNull();
+  });
+});
+
+const storeBody = (state: string) => ({ state, error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 });
+
+describe("useStore cancel and refresh", () => {
+  it("posts an empty JSON object to cancel and waits for the store to report cancelled", async () => {
+    let state = "loading";
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/store/cancel") {
+        state = "cancelled";
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(storeBody("loading")) });
+      }
+      void init;
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(storeBody(state)) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => useStore());
+    await waitFor(() => expect(result.current.data?.state).toBe("loading"));
+    expect(result.current.cancelling).toBe(false);
+    act(() => result.current.cancelLoad());
+    expect(result.current.cancelling).toBe(true);
+    const call = fetchMock.mock.calls.find(([url]) => url === "/api/store/cancel");
+    expect(call?.[1]).toMatchObject({ method: "POST", body: "{}", headers: { "Content-Type": "application/json" } });
+    await waitFor(() => expect(result.current.data?.state).toBe("cancelled"), { timeout: 4000 });
+    expect(result.current.cancelling).toBe(false);
+  });
+
+  it("aborts a refresh that is waiting and stops showing it as in progress", async () => {
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/refresh") {
+          signal = init?.signal ?? undefined;
+          return new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(storeBody("cancelled")) });
+      }),
+    );
+    const { result } = renderHook(() => useStore());
+    await waitFor(() => expect(result.current.data?.state).toBe("cancelled"));
+    act(() => result.current.refresh());
+    expect(result.current.refreshing).toBe(true);
+    act(() => result.current.cancelRefresh());
+    expect(signal?.aborted).toBe(true);
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+});
+
+describe("useMergePolling", () => {
+  const doc = (state: "running" | "done") => ({ run_id: "7", state });
+
+  it("polls until the run is done and then stops", async () => {
+    vi.useFakeTimers();
+    let answers = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        answers += 1;
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(doc(answers >= 3 ? "done" : "running")) });
+      }),
+    );
+    const seen: string[] = [];
+    renderHook(() => useMergePolling("7", (run) => seen.push(run.state)));
+    for (let tick = 0; tick < 6; tick += 1) await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS));
+    expect(seen).toEqual(["running", "running", "done"]);
+    expect(answers).toBe(3);
+    vi.useRealTimers();
+  });
+
+  it("stops polling when the component unmounts", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(doc("running")) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { unmount } = renderHook(() => useMergePolling("7", () => undefined));
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS * 2));
+    const before = fetchMock.mock.calls.length;
+    expect(before).toBeGreaterThan(0);
+    unmount();
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS * 5));
+    expect(fetchMock.mock.calls.length).toBe(before);
+    vi.useRealTimers();
+  });
+
+  it("reports a failed poll and keeps polling", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(fail ? { ok: false, status: 500, json: () => Promise.resolve({}) } : { ok: true, status: 200, json: () => Promise.resolve(doc("running")) })),
+    );
+    const { result } = renderHook(() => useMergePolling("7", () => undefined));
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS));
+    expect(result.current).toContain("HTTP 500");
+    fail = false;
+    await act(() => vi.advanceTimersByTimeAsync(MERGE_POLL_MS));
+    expect(result.current).toBeNull();
+    vi.useRealTimers();
+  });
+});

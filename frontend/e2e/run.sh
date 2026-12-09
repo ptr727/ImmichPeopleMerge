@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Runs the browser tests against the synthetic stub, entirely inside containers on a private network.
+#
+# The stub and Playwright each run in a container on a network created for this run and removed after it.
+# Nothing is published to the host and no existing network is joined.
+#
+# Four stubs can run, each in its own container with its own library.
+# A spec that merges therefore never changes another's data.
+# The small stub is the default stub in dry run, for the specs that change nothing (E2E_SMALL_URL).
+# The large stub serves the large corpus for the scale test and the screenshots (E2E_LARGE_URL).
+# The merge stub runs --live with --merge-delay 1, for the merge specs that start real runs (E2E_MERGE_URL).
+# The mergefail stub runs --live with --merge-fail-positions 2,4, so the second and fourth people of the first anchor fail (E2E_MERGE_FAIL_URL).
+set -Eeuo pipefail
+
+usage() {
+    cat <<'USAGE'
+Usage: frontend/e2e/run.sh [options] [-- playwright args]
+
+Options:
+  --out DIR        where screenshots and traces go, made absolute (default: frontend/test-results)
+  --grep PATTERN   run only the tests whose title matches
+  --no-large       skip the large corpus, and with it the scale test, the screenshots, and the specs that need its volume
+  --no-merge       skip the two live stubs, and with them the merge specs
+  --timeout SECS   upper bound for the whole run: build, containers, and tests together (default 1500).
+                   The run is stopped and cleaned up when it is exceeded, and the exit status is 124.
+  --no-build       reuse frontend/dist instead of building it first
+  --help           show this text
+USAGE
+}
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+out="$root/frontend/test-results"
+grep_pattern=""
+use_large=1
+use_merge=1
+limit=1500
+build=1
+extra=()
+
+value_of() {
+    if (($# < 2)) || [[ "$2" == --* ]]; then
+        echo "run.sh: $1 needs a value" >&2
+        exit 2
+    fi
+}
+
+# Bounding the whole script from outside covers every step, and the trap below still cleans up on the signal.
+args_copy=("$@")
+for argument in "${args_copy[@]}"; do
+    if [[ "$argument" == --help || "$argument" == -h ]]; then
+        usage
+        exit 0
+    fi
+done
+
+while (($#)); do
+    case "$1" in
+    --out)
+        value_of "$@"
+        out="$(realpath -m -- "$2")"
+        shift 2
+        ;;
+    --grep)
+        value_of "$@"
+        grep_pattern="$2"
+        shift 2
+        ;;
+    --no-large)
+        use_large=0
+        shift
+        ;;
+    --no-merge)
+        use_merge=0
+        shift
+        ;;
+    --timeout)
+        value_of "$@"
+        limit="$2"
+        shift 2
+        ;;
+    --no-build)
+        build=0
+        shift
+        ;;
+    --help | -h)
+        usage
+        exit 0
+        ;;
+    --)
+        shift
+        extra=("$@")
+        break
+        ;;
+    *)
+        echo "run.sh: unknown argument: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+done
+
+if [[ -z "${E2E_RUN_BOUNDED:-}" ]]; then
+    E2E_RUN_BOUNDED=1 exec timeout "$limit" "${BASH_SOURCE[0]}" "${args_copy[@]}"
+fi
+
+version="$(node -p "require('$root/frontend/package.json').devDependencies['@playwright/test']")"
+playwright_image="mcr.microsoft.com/playwright:v${version}-noble"
+python_image="python:3.14-slim"
+uv_version="0.13.13"
+name="ipm-e2e-$(date +%s)-$$"
+containers=()
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    local container
+    for container in "${containers[@]}"; do
+        if docker container inspect "$container" >/dev/null 2>&1; then
+            docker rm -f "$container"
+        fi
+    done
+    if docker network inspect "$name" >/dev/null 2>&1; then
+        docker network rm "$name"
+    fi
+    echo "--- left over after the run (both lists must be empty)"
+    docker ps -a --filter "network=$name" --format '{{.Names}}'
+    docker network ls --filter "name=$name" --format '{{.Name}}'
+    exit "$status"
+}
+trap cleanup EXIT INT TERM
+
+# Starts a stub container named after its label, as start_stub LABEL CORPUS MEMORY [stub_server.py options].
+start_stub() {
+    local label="$1" corpus="$2" memory="$3"
+    shift 3
+    local container="$name-$label"
+    containers+=("$container")
+    docker run -d --name "$container" --network "$name" \
+        --user "$(id -u):$(id -g)" --memory "$memory" --pids-limit 512 \
+        --tmpfs /tmp:exec,size=1g --tmpfs /venv:exec,size=2g --tmpfs /tool:exec,size=512m \
+        -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv -e UV_LINK_MODE=copy -e UV_PROJECT_ENVIRONMENT=/venv \
+        -e PIP_DISABLE_PIP_VERSION_CHECK=1 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/work/src:/work/tests \
+        -v "$root:/work:ro" -w /work "$python_image" \
+        sh -c "python -m venv /tool && /tool/bin/pip install -q uv==$uv_version \
+      && /tool/bin/uv sync -q --frozen --no-dev --no-install-project --python /usr/local/bin/python \
+      && exec /venv/bin/python tests/stub_server.py --corpus $corpus --host 0.0.0.0 --stub-port 2283 --app-port 8080 \
+        --static-dir frontend/dist $*" >/dev/null
+}
+
+wait_listening() {
+    local container="$1" waited=0
+    while ((waited < 240)); do
+        if ! docker ps --filter "name=^$container\$" --format '{{.Names}}' | grep -q .; then
+            echo "run.sh: $container exited early:" >&2
+            docker logs "$container" >&2 || true
+            return 1
+        fi
+        if docker logs "$container" 2>&1 | grep -q '^app: '; then
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo "run.sh: $container did not start listening within 240 s" >&2
+    return 1
+}
+
+if ((build)); then
+    (cd "$root/frontend" && npm run build)
+fi
+mkdir -p "$out"
+
+docker network create "$name" >/dev/null
+start_stub small small 6g
+((use_large)) && start_stub large large 16g
+((use_merge)) && start_stub merge small 6g --live --merge-delay 1
+((use_merge)) && start_stub mergefail small 6g --live --merge-fail-positions 2,4
+wait_listening "$name-small"
+((use_large)) && wait_listening "$name-large"
+((use_merge)) && wait_listening "$name-merge"
+((use_merge)) && wait_listening "$name-mergefail"
+
+args=(npx playwright test)
+[[ -n "$grep_pattern" ]] && args+=(--grep "$grep_pattern")
+args+=("${extra[@]}")
+
+env_args=(-e "E2E_SMALL_URL=http://$name-small:8080" -e E2E_OUT=/out)
+((use_large)) && env_args+=(-e "E2E_LARGE_URL=http://$name-large:8080")
+if ((use_merge)); then
+    env_args+=(-e "E2E_MERGE_URL=http://$name-merge:8080" -e "E2E_MERGE_FAIL_URL=http://$name-mergefail:8080")
+fi
+
+containers+=("$name-playwright")
+docker run --rm --name "$name-playwright" --network "$name" \
+    --user "$(id -u):$(id -g)" --shm-size 1g --memory 8g --pids-limit 2048 \
+    --tmpfs /tmp:exec,size=1g -e HOME=/tmp "${env_args[@]}" \
+    -v "$root/frontend:/work/frontend:ro" -v "$out:/out" -w /work/frontend \
+    "$playwright_image" "${args[@]}"

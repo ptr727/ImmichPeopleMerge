@@ -1,0 +1,141 @@
+"""Fixtures for the Tier 2 suite, which runs against a real Immich prepared by scripts/tier2.py.
+
+Every test here is marked `tier2` and is skipped unless the driver's environment is present. An ordinary
+`pytest` run therefore stays fast and never needs Docker. The driver passes everything by environment:
+
+- PEOPLEMERGE_TEST_IMMICH_URL: the server's base URL
+- PEOPLEMERGE_TEST_API_KEY: the key holding the permissions the tool needs
+- PEOPLEMERGE_TEST_DATABASE_URL: the stack's Postgres, which the Postgres source reads
+- PEOPLEMERGE_TEST_IMMICH_VERSION: the major.minor.patch the server must report
+- PEOPLEMERGE_TEST_MIN_FACES: the minimum recognized faces the library was recognized with
+- PEOPLEMERGE_TEST_CORPUS_STATE: a JSON file naming the assets and the person named for each identity
+"""
+
+import json
+import os
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import psycopg
+import pytest
+
+from immich_people_merge.immich_client import ImmichClient
+
+HERE = Path(__file__).parent
+REQUIRED = (
+    "PEOPLEMERGE_TEST_IMMICH_URL",
+    "PEOPLEMERGE_TEST_API_KEY",
+    "PEOPLEMERGE_TEST_DATABASE_URL",
+    "PEOPLEMERGE_TEST_IMMICH_VERSION",
+    "PEOPLEMERGE_TEST_MIN_FACES",
+    "PEOPLEMERGE_TEST_CORPUS_STATE",
+)
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Mark every test in this directory tier2, and skip them all when the driver's environment is absent."""
+    missing = [name for name in REQUIRED if not os.environ.get(name)]
+    skip = pytest.mark.skip(
+        reason=f"Tier 2 needs a prepared Immich; run scripts/tier2.py (unset: {', '.join(missing)})"
+    )
+    for item in items:
+        if HERE not in Path(str(item.fspath)).parents:
+            continue
+        item.add_marker(pytest.mark.tier2)
+        if missing:
+            item.add_marker(skip)
+
+
+@dataclass(frozen=True)
+class Tier2:
+    """What the driver prepared."""
+
+    url: str
+    api_key: str
+    database_url: str
+    version: str
+    min_faces: int
+    state: dict[str, Any]
+
+    @property
+    def assets(self) -> dict[str, str]:
+        return cast("dict[str, str]", self.state["assets"])
+
+    @property
+    def identities(self) -> dict[str, dict[str, Any]]:
+        return cast("dict[str, dict[str, Any]]", self.state["identities"])
+
+    @property
+    def owner_id(self) -> str:
+        """The admin's user id, the owner the Postgres source reads for."""
+        return str(self.state["owner_id"])
+
+    @property
+    def portraits(self) -> dict[str, str]:
+        """Each single-person portrait's image key, mapped to the identity it shows."""
+        return cast("dict[str, str]", self.state["portraits"])
+
+    @property
+    def key_permissions(self) -> list[str]:
+        return cast("list[str]", self.state["key_permissions"])
+
+
+@pytest.fixture(scope="session")
+def tier2() -> Tier2:
+    state = json.loads(Path(os.environ["PEOPLEMERGE_TEST_CORPUS_STATE"]).read_text(encoding="utf-8"))
+    return Tier2(
+        url=os.environ["PEOPLEMERGE_TEST_IMMICH_URL"],
+        api_key=os.environ["PEOPLEMERGE_TEST_API_KEY"],
+        database_url=os.environ["PEOPLEMERGE_TEST_DATABASE_URL"],
+        version=os.environ["PEOPLEMERGE_TEST_IMMICH_VERSION"],
+        min_faces=int(os.environ["PEOPLEMERGE_TEST_MIN_FACES"]),
+        state=state,
+    )
+
+
+@pytest.fixture(scope="session")
+def database_url(tier2: Tier2) -> str:
+    """The stack's Postgres URL, for the schema check and for the Postgres source."""
+    return tier2.database_url
+
+
+@pytest.fixture(scope="session")
+def api_key(tier2: Tier2) -> str:
+    """The key holding the permissions the tool needs; the admin's own session is never exposed."""
+    return tier2.api_key
+
+
+@pytest.fixture
+def client(tier2: Tier2) -> Iterator[ImmichClient]:
+    immich = ImmichClient(tier2.url, tier2.api_key)
+    yield immich
+    immich.close()
+
+
+@pytest.fixture
+def db(tier2: Tier2) -> Iterator[psycopg.Connection[Any]]:
+    with psycopg.connect(tier2.database_url, autocommit=True) as conn:
+        yield conn
+
+
+def portrait_people(db: psycopg.Connection[Any], tier2: Tier2) -> dict[str, set[str]]:
+    """Each identity's people that hold faces from its single-person portraits and from no other photo."""
+    key_of = {asset: key for key, asset in tier2.assets.items()}
+    with db.cursor() as cur:
+        cur.execute(
+            'SELECT "assetId"::text, "personGroupId"::text FROM asset_face '
+            'WHERE "deletedAt" IS NULL AND "personGroupId" IS NOT NULL'
+        )
+        rows = cur.fetchall()
+    owners: dict[str, set[str | None]] = defaultdict(set)
+    for asset_id, person_id in rows:
+        owners[str(person_id)].add(tier2.portraits.get(key_of[str(asset_id)]))
+    pure: dict[str, set[str]] = defaultdict(set)
+    for person_id, identities in owners.items():
+        if len(identities) == 1 and None not in identities:
+            (identity,) = identities
+            pure[str(identity)].add(person_id)
+    return pure
