@@ -137,9 +137,9 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: playwright-test-results-step
+          name: playwright-test-results
           path: frontend/test-results
-          retention-days: 7
+          retention-days: 1
 
   # Treats a skipped smoke-build or frontend job (an unchanged target) as pass, and blocks on failure or cancelled (D1.5, D7.4).
   # Only a pull_request run takes the ruleset-bound name.
