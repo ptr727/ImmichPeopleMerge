@@ -6,6 +6,7 @@ with numpy, never one Python float per value.
 """
 
 import struct
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -226,12 +227,84 @@ def read_faces(
     return builder.build()
 
 
-class PostgresSource:
-    """Reads the faces, people, and assignments of one owner from Immich's database over a read-only session."""
+# The owner lookup retries a connection error, a timeout, or a 5xx for this long in total, backing off from the first
+# delay and doubling to the cap. Compose starts the tool when the Immich container starts, not when it is healthy.
+OWNER_LOOKUP_BOUND = 180.0
+OWNER_LOOKUP_FIRST_DELAY = 2.0
+OWNER_LOOKUP_MAX_DELAY = 30.0
+# A backoff sleeps in slices this long, so a cancel is noticed within one slice.
+OWNER_LOOKUP_SLICE = 0.5
 
-    def __init__(self, url: str, owner_id: str) -> None:
+
+class OwnerLookupError(Exception):
+    """The owner could not be resolved. `retryable` is true for a failure that a later attempt may not repeat."""
+
+    def __init__(self, message: str, *, retryable: bool) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class PostgresSource:
+    """Reads the faces, people, and assignments of one owner from Immich's database over a read-only session.
+
+    The owner is a UUID, or a resolver that returns it. A resolver runs at the start of the first read, retrying a
+    retryable `OwnerLookupError` with backoff, and its answer is kept for every later read.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        owner: str | Callable[[], str],
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._url = url
-        self._owner = check_uuid(owner_id, "the owner id")
+        self._owner: str | None = None
+        self._resolver: Callable[[], str] | None = None
+        if callable(owner):
+            self._resolver = owner
+        else:
+            self._owner = check_uuid(owner, "the owner id")
+        self._sleep = sleep
+        self._clock = clock
+
+    def _owner_id(self, checkpoint: Callable[[], None]) -> str:
+        """The owner, resolved on first use. `checkpoint` runs between attempts, and a cancel raised there ends it."""
+        if self._owner is not None:
+            return self._owner
+        assert self._resolver is not None
+        started = self._clock()
+        delay = OWNER_LOOKUP_FIRST_DELAY
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                owner = check_uuid(self._resolver(), "the owner id")
+            except ValueError as error:
+                raise OwnerLookupError(
+                    f"The API key cannot read its user (the key needs user.read): {error}", retryable=False
+                ) from error
+            except OwnerLookupError as error:
+                if not error.retryable:
+                    raise
+                if self._clock() - started + delay > OWNER_LOOKUP_BOUND:
+                    raise OwnerLookupError(
+                        f"The API key's user could not be looked up after {attempts} attempts: {error}",
+                        retryable=True,
+                    ) from error
+                self._back_off(delay, checkpoint)
+                delay = min(delay * 2, OWNER_LOOKUP_MAX_DELAY)
+                continue
+            self._owner = owner
+            return owner
+
+    def _back_off(self, seconds: float, checkpoint: Callable[[], None]) -> None:
+        checkpoint()
+        end = self._clock() + seconds
+        while (remaining := end - self._clock()) > 0:
+            self._sleep(min(OWNER_LOOKUP_SLICE, remaining))
+            checkpoint()
 
     def _connect(self) -> psycopg.Connection:
         conn = psycopg.connect(self._url, connect_timeout=5)
@@ -243,27 +316,32 @@ class PostgresSource:
 
     def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
         """Every store face, in a matrix with spare rows after them."""
+        return self._read_faces(self._owner_id(checkpoint), checkpoint)
+
+    def _read_faces(self, owner: str, checkpoint: Callable[[], None]) -> FaceSnapshot:
         with self._connect() as conn:
-            row = conn.execute(FACES_COUNT_SQL, (self._owner,)).fetchone()
+            row = conn.execute(FACES_COUNT_SQL, (owner,)).fetchone()
             count = int(row[0]) if row else 0
-            with conn.cursor() as cur, cur.copy(FACES_COPY_SQL, (self._owner,)) as copy:
+            with conn.cursor() as cur, cur.copy(FACES_COPY_SQL, (owner,)) as copy:
                 return read_faces(copy, count + spare_capacity(count), checkpoint)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         """The named faces that are still store faces, with no spare rows."""
         ids = [check_uuid(face_id, "a face id") for face_id in face_ids]
-        with self._connect() as conn, conn.cursor() as cur, cur.copy(FACES_BY_ID_COPY_SQL, (self._owner, ids)) as copy:
+        owner = self._owner_id(lambda: None)
+        with self._connect() as conn, conn.cursor() as cur, cur.copy(FACES_BY_ID_COPY_SQL, (owner, ids)) as copy:
             return read_faces(copy, len(ids), lambda: None)
 
     def load_assignments(self) -> AssignmentSnapshot:
         """The owner's people, and the person of every store face, None for a loose one."""
+        owner = self._owner_id(lambda: None)
         with self._connect() as conn:
             people = [
                 PersonRecord(str(group), name or None, bool(hidden), None if feature is None else str(feature))
-                for group, name, hidden, feature in conn.execute(PEOPLE_SQL, (self._owner,)).fetchall()
+                for group, name, hidden, feature in conn.execute(PEOPLE_SQL, (owner,)).fetchall()
             ]
             face_person = {
                 str(face): None if group is None else str(group)
-                for face, group in conn.execute(ASSIGNMENTS_SQL, (self._owner,)).fetchall()
+                for face, group in conn.execute(ASSIGNMENTS_SQL, (owner,)).fetchall()
             }
         return AssignmentSnapshot(people=people, face_person=face_person)

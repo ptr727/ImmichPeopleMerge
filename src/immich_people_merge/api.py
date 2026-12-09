@@ -27,7 +27,7 @@ from immich_people_merge.immich_client import (
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
 from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
-from immich_people_merge.postgres_source import PostgresSource
+from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.workbench import (
     NamedFilter,
@@ -42,7 +42,9 @@ from immich_people_merge.workbench import (
 
 NO_DATABASE_URL = "No database URL is configured, so there is no face source"
 NO_OWNER_KEY = "No Immich API key is configured, so the owner of the faces cannot be resolved"
-OWNER_LOOKUP_FAILED = "The API key's user could not be looked up, so the owner of the faces is unknown"
+KEY_CANNOT_READ_USER = (
+    "The API key cannot read its user, so the owner of the faces is unknown (the key needs user.read)"
+)
 FACE_SIZES = (160, 320)
 # Only raster types a browser displays safely are relayed, so a proxied image can never carry script.
 DISPLAYABLE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/avif", "image/gif")
@@ -695,8 +697,9 @@ def _person_json(person: PersonRow) -> dict[str, Any]:
 def default_app_dependencies(env: Environment, client_factory: ClientFactory = _default_client) -> Dependencies:
     """Wire the production dependencies.
 
-    The face source reads Postgres for the API key's owner, so it needs the database URL and a key whose current user
-    resolves. Without them the workbench stays unconfigured and says which is missing.
+    The face source reads Postgres for the API key's owner, so it needs the database URL and an API key. Without them
+    the workbench stays unconfigured and says which is missing. The owner is looked up when the load runs, so an
+    Immich that is down at startup delays the load and never leaves the workbench unconfigured.
     """
     return Dependencies(
         env=env,
@@ -711,13 +714,29 @@ def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workben
         return Workbench(None, unconfigured_reason=NO_DATABASE_URL)
     if env.api_key is None or env.immich_url is None:
         return Workbench(None, unconfigured_reason=NO_OWNER_KEY)
-    client = client_factory(env.immich_url, env.api_key)
-    try:
-        owner_id = client.my_user().get("id")
+    return Workbench(PostgresSource(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory)))
+
+
+def _owner_resolver(url: str, key: str, client_factory: ClientFactory) -> Callable[[], str]:
+    """A resolver for the key's user id, classifying each failure as one a later attempt may fix or not."""
+
+    def resolve() -> str:
+        client = client_factory(url, key)
+        try:
+            owner_id = client.my_user().get("id")
+        except ImmichError as error:
+            # Unreachable (no status), a timeout, or a 5xx may pass once Immich is up. Any answer that names the key,
+            # or any other 4xx, will not.
+            retryable = error.status is None or error.status >= 500
+            if error.status in (401, 403):
+                raise OwnerLookupError(f"{KEY_CANNOT_READ_USER}: {error}", retryable=False) from error
+            raise OwnerLookupError(
+                f"The API key's user could not be looked up: {error}", retryable=retryable
+            ) from error
+        finally:
+            client.close()
         if not isinstance(owner_id, str):
-            raise ImmichError("the user has no id")
-        return Workbench(PostgresSource(env.database_url, owner_id))
-    except (ImmichError, ValueError) as error:
-        return Workbench(None, unconfigured_reason=f"{OWNER_LOOKUP_FAILED}: {error}"[:500])
-    finally:
-        client.close()
+            raise OwnerLookupError(f"{KEY_CANNOT_READ_USER}: the user has no id", retryable=False)
+        return owner_id
+
+    return resolve

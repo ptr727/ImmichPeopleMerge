@@ -433,26 +433,27 @@ def test_production_wiring_without_a_key_stays_unconfigured(tmp_path: Path, corp
 def test_production_wiring_reads_postgres_for_the_key_owner(
     tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    built: list[tuple[str, str]] = []
+    built: list[tuple[str, Callable[[], str]]] = []
 
     class Recording:
-        def __init__(self, url: str, owner_id: str) -> None:
-            built.append((url, owner_id))
+        def __init__(self, url: str, owner: Callable[[], str]) -> None:
+            built.append((url, owner))
 
     monkeypatch.setattr("immich_people_merge.api.PostgresSource", Recording)
     deps = production_deps(tmp_path, library_stub(corpus), database_url="postgresql://db.invalid/x")
-    assert built == [("postgresql://db.invalid/x", STUB_USER_ID)]
+    assert [url for url, _ in built] == ["postgresql://db.invalid/x"]
+    assert built[0][1]() == STUB_USER_ID
     assert deps.workbench._source is not None  # pyright: ignore[reportPrivateUsage]
 
 
-def test_production_wiring_names_a_failed_user_lookup(tmp_path: Path, corpus: Corpus) -> None:
+def test_production_wiring_names_a_key_that_cannot_read_its_user(tmp_path: Path, corpus: Corpus) -> None:
     deps = production_deps(
         tmp_path, library_stub(corpus), database_url="postgresql://db.invalid/x", api_key="a-key-immich-refuses"
     )
-    status = deps.workbench.status()
-    assert status.state == "unconfigured"
+    status = deps.workbench.load()
+    assert status.state == "error"
     assert status.error is not None
-    assert "could not be looked up" in status.error
+    assert "user.read" in status.error
 
 
 def test_production_wiring_refuses_an_owner_id_that_is_not_a_uuid(
@@ -460,12 +461,13 @@ def test_production_wiring_refuses_an_owner_id_that_is_not_a_uuid(
 ) -> None:
     stub = library_stub(corpus)
     monkeypatch.setattr(ImmichClient, "my_user", lambda _self: {"id": "user-1"})
-    status = production_deps(tmp_path, stub, database_url="postgresql://db.invalid/x").workbench.status()
-    assert status.state == "unconfigured"
+    status = production_deps(tmp_path, stub, database_url="postgresql://db.invalid/x").workbench.load()
+    assert status.state == "error"
     assert status.error is not None
+    assert "user.read" in status.error
     assert "owner id is not a UUID" in status.error
     monkeypatch.setattr(ImmichClient, "my_user", lambda _self: {})
-    status = production_deps(tmp_path, stub, database_url="postgresql://db.invalid/x").workbench.status()
+    status = production_deps(tmp_path, stub, database_url="postgresql://db.invalid/x").workbench.load()
     assert status.error is not None
     assert "user has no id" in status.error
 

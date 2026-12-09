@@ -254,7 +254,7 @@ One container, one process.
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has a `FixtureSource` for tests and the Postgres source below, so most tests need no database. The store adopts a float32 C-contiguous matrix as it is, with spare rows after the used ones. New faces are appended into the spare rows, and vanished faces are swap-removed: the last used row moves into the gap across every per-row array. |
-| `postgres_source` | exists | `PostgresSource(url, owner_id)`, the production `FaceSource`. It holds the binary `COPY` reader and the preallocated matrix the faces land in, and it runs the queries in `immich_schema` over a read-only session. |
+| `postgres_source` | exists | `PostgresSource(url, owner)`, where the owner is a UUID or a resolver that runs inside the load, the production `FaceSource`. It holds the binary `COPY` reader and the preallocated matrix the faces land in, and it runs the queries in `immich_schema` over a read-only session. |
 | `candidates` | exists | The candidate engine (below) |
 | `merge` | exists | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, `MergeManager` (validation, classification, one run at a time), and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
@@ -364,10 +364,16 @@ A face is read when `asset_face."deletedAt"` is null, `asset_face."isVisible"` i
 The status counts are faces, people, named people, and loose faces.
 
 Every query is scoped to one owner, the owner of the API key.
-The app resolves that owner at startup from the key's current user and passes it to `PostgresSource`.
+The app passes `PostgresSource` a resolver that looks up the key's current user, and the source calls it at the start of the first load.
+The owner it returns is kept, so later reads and `load_faces_by_id` reuse it.
+A connection error, a timeout, or a 5xx from Immich retries with a backoff that starts at 2 seconds and doubles to 30 seconds, for about 3 minutes in total.
+The load's checkpoint runs between attempts, so Cancel stops the wait.
+A 401, a 403, or an answer with no valid UUID id fails at once, and the error says the key cannot read its user and needs `user.read`.
+A load that gives up ends in the `error` state, and Refresh starts it again.
 Faces are filtered on `asset_face."ownerId"` and people on `person."ownerId"`, and a face's person is the `person` row that matches on both `"personGroupId"` and `"ownerId"`.
 Another owner's faces and people are never read, even where their person shares a `"personGroupId"` with one of the key owner's.
-Where no key is configured or the user lookup fails, the face source is not built and the workbench stays unconfigured with the reason.
+The workbench is unconfigured only where configuration is missing, meaning no database URL or no API key.
+A failed user lookup is never unconfigured, since Immich may simply be starting.
 
 A face is in the store only if it also has a `face_search` row, which an inner join enforces.
 A face with no embedding, such as one whose source is EXIF, is not in the store.
