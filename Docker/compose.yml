@@ -45,6 +45,6 @@ services:
 # The database URL file holds a postgresql:// URL for a role with SELECT only on the tables the README lists.
 secrets:
   immich_api_key:
-    file: ./secrets/immich_api_key
+    file: ./.secrets/immich_api_key
   immich_database_url:
-    file: ./secrets/immich_database_url
+    file: ./.secrets/immich_database_url

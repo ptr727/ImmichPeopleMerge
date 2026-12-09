@@ -34,3 +34,8 @@ coverage.xml
 htmlcov/
 
 frontend/test-results/
+
+# Runtime credentials for the example compose file, never tracked.
+**/.secrets/*
+!**/.secrets/*.example
+!**/.secrets/README.md
