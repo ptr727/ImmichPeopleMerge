@@ -242,7 +242,7 @@ def test_error_paths_and_empty_anchor() -> None:
             engine.search(corpus.largest_person[0], bad)
     with pytest.raises(ValueError, match="at least 1"):
         CandidateEngine(store, max_exemplars=0)
-    emptied = AssignmentSnapshot(store.people, {})
+    emptied = AssignmentSnapshot(store.people, dict.fromkeys(store.face_ids))
     store.apply_assignments(emptied)
     result = engine.search(corpus.largest_person[0], 0.5)
     assert result.candidates == ()

@@ -11,16 +11,19 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import httpx
 import numpy as np
 
-from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, PersonRecord
+from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, FixtureSource, PersonRecord
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import render_asset
+
+# The key owner's id, a UUID as Immich's are.
+STUB_USER_ID = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
 
 # Long edge in pixels per thumbnail size; fullsize is the original size and is served through a redirect.
 THUMBNAIL_EDGES = {"thumbnail": 250, "preview": 1440}
@@ -107,9 +110,14 @@ class _LibrarySource:
     def __init__(self, stub: StubImmich, library: Library) -> None:
         self._stub = stub
         self._library = library
+        # The stub's face set never changes, so a fixture over the corpus supplies the embeddings, as copies.
+        self._faces = FixtureSource(library.corpus.faces, library.corpus.assignments)
 
-    def load_faces(self) -> FaceSnapshot:
-        return self._library.corpus.faces
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        return self._faces.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self._faces.load_faces_by_id(face_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         with self._stub.lock:
@@ -195,7 +203,7 @@ class StubImmich:
                 dict(zip(("major", "minor", "patch"), self.version, strict=True))
             ),
             ("GET", "/api/server/features"): lambda: _ok({"configFile": self.config_file, "facialRecognition": True}),
-            ("GET", "/api/users/me"): lambda: _ok({"id": "user-1", "isAdmin": record.admin}),
+            ("GET", "/api/users/me"): lambda: _ok({"id": STUB_USER_ID, "isAdmin": record.admin}),
             ("GET", "/api/api-keys/me"): lambda: self._key_info(record),
             ("GET", "/api/admin/config"): lambda: self._admin(record, "adminConfig.read", lambda: _ok(self.config)),
             ("GET", "/api/admin/config/defaults"): lambda: self._admin(

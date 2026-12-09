@@ -1,0 +1,345 @@
+"""The binary COPY reader on constructed bytes, and `PostgresSource` against a scratch schema when a database is set."""
+
+import os
+import struct
+import uuid
+from collections.abc import Iterator, Sequence
+from datetime import datetime
+
+import numpy as np
+import psycopg
+import pytest
+from psycopg import conninfo, sql
+
+from immich_people_merge import postgres_source
+from immich_people_merge.face_store import AssignmentSnapshot, FaceStore
+from immich_people_merge.postgres_source import (
+    BinaryCopyReader,
+    CopyFormatError,
+    FaceFields,
+    PostgresSource,
+    float4_array_values,
+    parse_face_row,
+    read_faces,
+    spare_capacity,
+)
+
+HEADER = postgres_source.COPY_SIGNATURE + struct.pack(">ii", 0, 0)
+TRAILER = struct.pack(">h", -1)
+ASSET_A = "11111111-1111-4111-8111-111111111111"
+ASSET_B = "22222222-2222-4222-8222-222222222222"
+
+
+def field(payload: bytes | None) -> bytes:
+    return struct.pack(">i", -1) if payload is None else struct.pack(">i", len(payload)) + payload
+
+
+def real_array(values: Sequence[float]) -> bytes:
+    body = b"".join(struct.pack(">i", 4) + struct.pack(">f", value) for value in values)
+    return struct.pack(">iii", 1, 0, 700) + struct.pack(">ii", len(values), 1) + body
+
+
+def face_fields(face_id: str, asset_id: str, embedding: Sequence[float], micros: int = 0) -> list[bytes | None]:
+    box = struct.pack(">4i", 1, 2, 3, 4)
+    return [
+        face_id.encode(),
+        asset_id.encode(),
+        *(box[i : i + 4] for i in range(0, 16, 4)),
+        struct.pack(">i", 640),
+        struct.pack(">i", 480),
+        struct.pack(">q", micros),
+        real_array(embedding),
+    ]
+
+
+def tuple_bytes(fields: Sequence[bytes | None]) -> bytes:
+    return struct.pack(">h", len(fields)) + b"".join(field(payload) for payload in fields)
+
+
+def stream(rows: Sequence[Sequence[bytes | None]], trailer: bool = True) -> bytes:
+    return HEADER + b"".join(tuple_bytes(row) for row in rows) + (TRAILER if trailer else b"")
+
+
+def face_id(n: int) -> str:
+    return str(uuid.UUID(int=n))
+
+
+def test_reader_returns_each_row_whatever_the_chunking() -> None:
+    data = stream([face_fields(face_id(1), ASSET_A, [3.0, 4.0]), face_fields(face_id(2), ASSET_B, [1.0, 0.0])])
+    whole = BinaryCopyReader().feed(data)
+    reader = BinaryCopyReader()
+    pieces = [row for i in range(len(data)) for row in reader.feed(data[i : i + 1])]
+    assert len(whole) == 2
+    assert pieces == whole
+    assert reader.finished
+
+
+def test_reader_skips_a_header_extension_and_reads_nulls() -> None:
+    data = postgres_source.COPY_SIGNATURE + struct.pack(">ii", 0, 3) + b"xyz" + tuple_bytes([b"a", None]) + TRAILER
+    assert BinaryCopyReader().feed(data) == [[b"a", None]]
+
+
+def test_reader_rejects_a_stream_without_the_signature() -> None:
+    with pytest.raises(CopyFormatError, match="signature"):
+        BinaryCopyReader().feed(b"not a copy stream at all")
+
+
+def test_reader_waits_for_a_complete_header() -> None:
+    reader = BinaryCopyReader()
+    assert reader.feed(HEADER[:5]) == []
+    assert reader.feed(HEADER[5:]) == []
+    extended = BinaryCopyReader()
+    assert extended.feed(postgres_source.COPY_SIGNATURE + struct.pack(">ii", 0, 9) + b"x") == []
+
+
+def test_float4_array_values_and_rejections() -> None:
+    assert float4_array_values(real_array([1.5, -2.0]))["value"].tolist() == [1.5, -2.0]
+    with pytest.raises(CopyFormatError, match="too short"):
+        float4_array_values(b"abc")
+    with pytest.raises(CopyFormatError, match="too short"):
+        float4_array_values(struct.pack(">iii", 1, 0, 700))
+    with pytest.raises(CopyFormatError, match="one-dimensional"):
+        float4_array_values(struct.pack(">iii", 2, 0, 700) + bytes(16))
+    with pytest.raises(CopyFormatError, match="one-dimensional"):
+        float4_array_values(struct.pack(">iii", 1, 1, 700) + struct.pack(">ii", 1, 1) + bytes(8))
+    with pytest.raises(CopyFormatError, match="one-dimensional"):
+        float4_array_values(struct.pack(">iii", 1, 0, 701) + struct.pack(">ii", 1, 1) + bytes(8))
+    with pytest.raises(CopyFormatError, match="does not match"):
+        float4_array_values(real_array([1.0, 2.0])[:-1])
+    with pytest.raises(CopyFormatError, match="does not match"):
+        float4_array_values(struct.pack(">iii", 1, 0, 700) + struct.pack(">ii", 0, 1))
+    null_element = struct.pack(">iii", 1, 0, 700) + struct.pack(">ii", 1, 1) + struct.pack(">i", -1) + bytes(4)
+    with pytest.raises(CopyFormatError, match="null element"):
+        float4_array_values(null_element)
+
+
+def test_parse_face_row_decodes_every_field() -> None:
+    parsed = parse_face_row(face_fields(face_id(7), ASSET_A, [1.0, 2.0], micros=86_400_000_000 + 5))
+    assert parsed.face_id == face_id(7)
+    assert parsed.asset_id == ASSET_A
+    assert parsed.box == (1, 2, 3, 4)
+    assert parsed.image_size == (640, 480)
+    assert parsed.local_datetime == datetime(2000, 1, 2, 0, 0, 0, 5)
+    assert float4_array_values(parsed.embedding).shape == (2,)
+
+
+@pytest.mark.parametrize("fields", [[b"x"] * 9, [*face_fields(face_id(1), ASSET_A, [1.0])[:9], None]])
+def test_parse_face_row_rejects_a_short_or_null_row(fields: list[bytes | None]) -> None:
+    with pytest.raises(CopyFormatError, match="non-null"):
+        parse_face_row(fields)
+
+
+def test_read_faces_fills_one_matrix_with_spare_rows_and_dedups_assets() -> None:
+    data = stream(
+        [
+            face_fields(face_id(1), ASSET_A, [3.0, 4.0], micros=1),
+            face_fields(face_id(2), ASSET_A, [1.0, 0.0], micros=999),
+            face_fields(face_id(3), ASSET_B, [0.0, 2.0], micros=2),
+        ]
+    )
+    snapshot = read_faces([data[:40], data[40:]], capacity=6, checkpoint=lambda: None)
+    assert list(snapshot.face_ids) == [face_id(1), face_id(2), face_id(3)]
+    assert snapshot.embeddings.shape == (6, 2)
+    assert snapshot.embeddings.dtype == np.float32
+    assert snapshot.embeddings[:3].tolist() == [[3.0, 4.0], [1.0, 0.0], [0.0, 2.0]]
+    assert not snapshot.embeddings[3:].any()
+    assert [asset.id for asset in snapshot.assets] == [ASSET_A, ASSET_B]
+    assert snapshot.assets[0].local_datetime == datetime(2000, 1, 1, 0, 0, 0, 1)
+    assert snapshot.face_asset.tolist() == [0, 0, 1]
+    assert snapshot.boxes.shape == (3, 4)
+    assert snapshot.image_sizes.tolist() == [[640, 480]] * 3
+    store = FaceStore(snapshot, postgres_assignments([face_id(1), face_id(2), face_id(3)]))
+    assert store.spare_rows == 3
+    assert store.embeddings.base is snapshot.embeddings
+
+
+def postgres_assignments(face_ids: Sequence[str]) -> AssignmentSnapshot:
+    return AssignmentSnapshot([], dict.fromkeys(face_ids))
+
+
+def test_read_faces_names_the_dimensions_when_they_differ() -> None:
+    data = stream([face_fields(face_id(1), ASSET_A, [1.0, 2.0]), face_fields(face_id(2), ASSET_A, [1.0, 2.0, 3.0])])
+    with pytest.raises(ValueError, match=r"do not share one dimension: found 2 and 3"):
+        read_faces([data], 4, lambda: None)
+
+
+def test_read_faces_fails_when_more_rows_arrive_than_were_counted() -> None:
+    data = stream([face_fields(face_id(n), ASSET_A, [1.0]) for n in range(3)])
+    with pytest.raises(RuntimeError, match="added while the load ran"):
+        read_faces([data], 2, lambda: None)
+
+
+def test_read_faces_needs_the_trailer_and_allows_no_rows() -> None:
+    with pytest.raises(CopyFormatError, match="trailer"):
+        read_faces([stream([face_fields(face_id(1), ASSET_A, [1.0])], trailer=False)], 2, lambda: None)
+    empty = read_faces([stream([])], 1024, lambda: None)
+    assert list(empty.face_ids) == []
+    assert empty.embeddings.shape == (1024, 0)
+
+
+def test_read_faces_calls_the_checkpoint_every_few_thousand_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(postgres_source, "CHECKPOINT_ROWS", 2)
+    calls: list[int] = []
+    rows = [face_fields(face_id(n), ASSET_A, [1.0]) for n in range(5)]
+    reader_chunks = [tuple_bytes(row) for row in rows]
+    chunks = [HEADER, *reader_chunks, TRAILER]
+    read_faces(chunks, 5, lambda: calls.append(1))
+    assert len(calls) == 3
+
+
+def test_a_checkpoint_that_raises_stops_the_read() -> None:
+    class StopLoadError(Exception):
+        pass
+
+    def checkpoint() -> None:
+        raise StopLoadError
+
+    with pytest.raises(StopLoadError):
+        read_faces([stream([face_fields(face_id(1), ASSET_A, [1.0])])], 2, checkpoint)
+
+
+def test_spare_capacity_is_a_percent_with_a_floor() -> None:
+    assert spare_capacity(0) == 1024
+    assert spare_capacity(10_000) == 1024
+    assert spare_capacity(350_000) == 3500
+
+
+def test_the_owner_must_be_a_uuid() -> None:
+    with pytest.raises(ValueError, match="owner id"):
+        PostgresSource("postgresql://unused", "not-a-uuid")
+
+
+def test_face_fields_is_a_value() -> None:
+    assert FaceFields(face_id(1), ASSET_A, (0, 0, 1, 1), (1, 1), datetime(2000, 1, 1), b"") == FaceFields(
+        face_id(1), ASSET_A, (0, 0, 1, 1), (1, 1), datetime(2000, 1, 1), b""
+    )
+
+
+DATABASE_URL = os.environ.get("PEOPLEMERGE_TEST_DATABASE_URL")
+needs_database = pytest.mark.skipif(DATABASE_URL is None, reason="PEOPLEMERGE_TEST_DATABASE_URL is not set")
+
+SCHEMA_SQL = sql.SQL(
+    """
+CREATE SCHEMA {schema};
+CREATE TABLE {schema}.asset (id uuid PRIMARY KEY, "ownerId" uuid, "localDateTime" timestamptz,
+    "deletedAt" timestamptz, visibility text);
+CREATE TABLE {schema}.asset_face (id uuid PRIMARY KEY, "assetId" uuid, "personGroupId" uuid, "ownerId" uuid,
+    "imageWidth" integer, "imageHeight" integer, "boundingBoxX1" integer, "boundingBoxY1" integer,
+    "boundingBoxX2" integer, "boundingBoxY2" integer, "deletedAt" timestamptz, "isVisible" boolean);
+CREATE TABLE {schema}.person ("ownerId" uuid, "personGroupId" uuid, name text, "faceAssetId" uuid,
+    "isHidden" boolean, PRIMARY KEY ("ownerId", "personGroupId"));
+CREATE TABLE {schema}.face_search ("faceId" uuid PRIMARY KEY, embedding real[]);
+"""
+)
+DROP_SQL = sql.SQL("DROP SCHEMA {schema} CASCADE")
+INSERT_ASSET = sql.SQL(
+    "INSERT INTO {schema}.asset VALUES (%s, %s, '2020-05-06 07:08:09+00', NULL, 'timeline') ON CONFLICT DO NOTHING"
+)
+INSERT_FACE = sql.SQL("INSERT INTO {schema}.asset_face VALUES (%s, %s, %s, %s, 640, 480, 1, 2, 3, 4, NULL, true)")
+INSERT_EMBEDDING = sql.SQL("INSERT INTO {schema}.face_search VALUES (%s, %s::real[])")
+INSERT_PERSON = sql.SQL("INSERT INTO {schema}.person VALUES (%s, %s, %s, %s, false)")
+ARCHIVE_ASSET = sql.SQL("UPDATE {schema}.asset SET visibility = 'archive' WHERE id = %s")
+
+MINE, OTHER = face_id(900), face_id(901)
+SHARED_GROUP = face_id(800)
+
+
+class Scratch:
+    """A scratch schema holding a small library of two owners, read through sources that search only that schema."""
+
+    def __init__(self, url: str) -> None:
+        self.schema = f"peoplemerge_test_{uuid.uuid4().hex[:12]}"
+        self.url = url
+        self.options = conninfo.make_conninfo(url, options=f"-c search_path={self.schema}")
+
+    def run(self, template: sql.SQL, params: Sequence[object] | None = None) -> None:
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(template.format(schema=sql.Identifier(self.schema)), params)
+
+    def add_face(
+        self, n: int, owner: str, group: str | None, asset: str, embedding: Sequence[float] | None = (3.0, 4.0)
+    ) -> None:
+        self.run(INSERT_ASSET, (asset, owner))
+        self.run(INSERT_FACE, (face_id(n), asset, group, owner))
+        if embedding is not None:
+            self.run(INSERT_EMBEDDING, (face_id(n), list(embedding)))
+
+    def add_person(self, owner: str, group: str, name: str, feature: str | None = None) -> None:
+        self.run(INSERT_PERSON, (owner, group, name, feature))
+
+
+@pytest.fixture
+def scratch() -> Iterator[Scratch]:
+    assert DATABASE_URL is not None
+    lab = Scratch(DATABASE_URL)
+    lab.run(SCHEMA_SQL)
+    try:
+        yield lab
+    finally:
+        lab.run(DROP_SQL)
+
+
+@needs_database
+def test_another_owners_faces_and_people_never_enter_the_store(scratch: Scratch) -> None:
+    # Owner MINE has a person on SHARED_GROUP. Owner OTHER has a different person on the same group id.
+    scratch.add_person(MINE, SHARED_GROUP, "Mine", face_id(1))
+    scratch.add_person(OTHER, SHARED_GROUP, "Theirs", face_id(3))
+    scratch.add_face(1, MINE, SHARED_GROUP, ASSET_A)
+    scratch.add_face(2, MINE, None, ASSET_A, (1.0, 0.0))
+    scratch.add_face(3, OTHER, SHARED_GROUP, ASSET_B, (0.0, 1.0))
+    scratch.add_face(4, OTHER, None, ASSET_B, (0.0, 2.0))
+    source = PostgresSource(scratch.options, MINE)
+    faces = source.load_faces(lambda: None)
+    assert sorted(faces.face_ids) == [face_id(1), face_id(2)]
+    assert [asset.id for asset in faces.assets] == [ASSET_A]
+    assignments = source.load_assignments()
+    assert assignments.face_person == {face_id(1): SHARED_GROUP, face_id(2): None}
+    assert [(person.id, person.name) for person in assignments.people] == [(SHARED_GROUP, "Mine")]
+    assert sorted(source.load_faces_by_id([face_id(1), face_id(3), face_id(4)]).face_ids) == [face_id(1)]
+    # Every face of OTHER is invisible to MINE, and the reverse holds for the other owner.
+    theirs = PostgresSource(scratch.options, OTHER)
+    assert sorted(theirs.load_faces(lambda: None).face_ids) == [face_id(3), face_id(4)]
+    assert [person.name for person in theirs.load_assignments().people] == ["Theirs"]
+
+
+@needs_database
+def test_a_face_without_an_embedding_or_a_visible_asset_is_not_in_the_store(scratch: Scratch) -> None:
+    scratch.add_face(1, MINE, None, ASSET_A)
+    scratch.add_face(2, MINE, None, ASSET_A, embedding=None)
+    scratch.add_face(3, MINE, None, ASSET_B)
+    scratch.run(ARCHIVE_ASSET, (ASSET_B,))
+    source = PostgresSource(scratch.options, MINE)
+    assert list(source.load_faces(lambda: None).face_ids) == [face_id(1)]
+    assert list(source.load_assignments().face_person) == [face_id(1)]
+
+
+@needs_database
+def test_a_person_row_of_another_owner_does_not_name_my_face(scratch: Scratch) -> None:
+    scratch.add_person(OTHER, SHARED_GROUP, "Theirs")
+    scratch.add_face(1, MINE, SHARED_GROUP, ASSET_A)
+    assignments = PostgresSource(scratch.options, MINE).load_assignments()
+    assert assignments.face_person == {face_id(1): None}
+    assert assignments.people == []
+
+
+@needs_database
+def test_load_faces_sizes_the_matrix_with_spare_rows_and_checks_the_dimension(scratch: Scratch) -> None:
+    for n in range(1, 4):
+        scratch.add_face(n, MINE, None, ASSET_A, (float(n), 1.0, 0.0))
+    source = PostgresSource(scratch.options, MINE)
+    faces = source.load_faces(lambda: None)
+    assert faces.embeddings.shape == (3 + 1024, 3)
+    assert faces.embeddings.dtype == np.float32
+    assert sorted(faces.embeddings[:3, 0].tolist()) == [1.0, 2.0, 3.0]
+    assert faces.assets[0].local_datetime == datetime(2020, 5, 6, 7, 8, 9)
+    scratch.add_face(4, MINE, None, ASSET_A, (1.0, 1.0))
+    with pytest.raises(ValueError, match="do not share one dimension"):
+        source.load_faces(lambda: None)
+
+
+@needs_database
+def test_the_session_is_read_only_and_utc(scratch: Scratch) -> None:
+    conn = PostgresSource(scratch.options, MINE)._connect()  # pyright: ignore[reportPrivateUsage]
+    with conn:
+        assert conn.execute("SHOW transaction_read_only").fetchone() == ("on",)
+        assert conn.execute("SHOW TimeZone").fetchone() == ("UTC",)

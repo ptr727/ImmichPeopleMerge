@@ -1,0 +1,269 @@
+"""The production `FaceSource`: faces and assignments read from Immich's Postgres, read-only, for one owner.
+
+The SQL lives in `immich_schema`. This module owns the binary COPY wire format and the matrix the faces land in.
+Embeddings are selected as `real[]`, so the payload is a core Postgres array and each one is copied into the matrix
+with numpy, never one Python float per value.
+"""
+
+import struct
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import numpy as np
+import psycopg
+from numpy.typing import NDArray
+
+from immich_people_merge.face_store import (
+    CHECKPOINT_ROWS,
+    AssetRecord,
+    AssignmentSnapshot,
+    FaceSnapshot,
+    PersonRecord,
+)
+from immich_people_merge.immich_client import check_uuid
+from immich_people_merge.immich_schema import (
+    ASSIGNMENTS_SQL,
+    FACES_BY_ID_COPY_SQL,
+    FACES_COPY_SQL,
+    FACES_COUNT_SQL,
+    PEOPLE_SQL,
+)
+
+COPY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
+FLOAT4_OID = 700
+# Postgres counts timestamps in microseconds from 2000-01-01.
+PG_EPOCH = datetime(2000, 1, 1)
+# One element of a one-dimensional `real[]`: a 4 byte length (4, or -1 for null) and the big-endian float.
+_ELEMENT = np.dtype([("length", ">i4"), ("value", ">f4")])
+_ARRAY_HEADER = struct.Struct(">iii")
+_DIMENSION = struct.Struct(">ii")
+FACE_FIELD_COUNT = 10
+
+
+def spare_capacity(count: int) -> int:
+    """Rows kept free after the faces for ones that appear later."""
+    return max(1024, count // 100)
+
+
+class CopyFormatError(ValueError):
+    """The COPY payload is not the binary format this reader expects."""
+
+
+class BinaryCopyReader:
+    """Incremental reader of a `COPY ... (FORMAT BINARY)` stream, whatever the chunk boundaries are.
+
+    `feed` returns the rows completed by the chunk, each a list of field payloads, with None for a null field.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._started = False
+        self.finished = False
+
+    def feed(self, chunk: bytes | bytearray | memoryview) -> list[list[bytes | None]]:
+        self._buffer += chunk
+        buffer = self._buffer
+        position = 0
+        rows: list[list[bytes | None]] = []
+        if not self._started:
+            if len(buffer) < 19:
+                return rows
+            if bytes(buffer[:11]) != COPY_SIGNATURE:
+                raise CopyFormatError("the stream does not start with the binary COPY signature")
+            (extension,) = struct.unpack_from(">i", buffer, 15)
+            if len(buffer) < 19 + extension:
+                return rows
+            position = 19 + extension
+            self._started = True
+        while not self.finished and len(buffer) - position >= 2:
+            (count,) = struct.unpack_from(">h", buffer, position)
+            if count == -1:
+                self.finished = True
+                position += 2
+                break
+            row = self._row(buffer, position + 2, count)
+            if row is None:
+                break
+            fields, position = row
+            rows.append(fields)
+        del buffer[:position]
+        return rows
+
+    @staticmethod
+    def _row(buffer: bytearray, position: int, count: int) -> tuple[list[bytes | None], int] | None:
+        fields: list[bytes | None] = []
+        for _ in range(count):
+            if len(buffer) - position < 4:
+                return None
+            (length,) = struct.unpack_from(">i", buffer, position)
+            position += 4
+            if length < 0:
+                fields.append(None)
+                continue
+            if len(buffer) - position < length:
+                return None
+            fields.append(bytes(buffer[position : position + length]))
+            position += length
+        return fields, position
+
+
+def float4_array_values(payload: bytes) -> NDArray[np.void]:
+    """The elements of a binary one-dimensional `real[]`, as records whose `value` field is the big-endian float."""
+    if len(payload) < _ARRAY_HEADER.size:
+        raise CopyFormatError("an embedding is too short to be an array")
+    dimensions, has_null, element_type = _ARRAY_HEADER.unpack_from(payload)
+    if dimensions != 1 or has_null or element_type != FLOAT4_OID:
+        raise CopyFormatError("an embedding is not a one-dimensional real[] without nulls")
+    offset = _ARRAY_HEADER.size + _DIMENSION.size
+    if len(payload) < offset:
+        raise CopyFormatError("an embedding is too short to be an array")
+    (size, _lower) = _DIMENSION.unpack_from(payload, _ARRAY_HEADER.size)
+    if size < 1 or len(payload) != offset + size * _ELEMENT.itemsize:
+        raise CopyFormatError("an embedding's length does not match its dimension")
+    values = np.frombuffer(payload, dtype=_ELEMENT, count=size, offset=offset)
+    if not (values["length"] == 4).all():
+        raise CopyFormatError("an embedding holds a null element")
+    return values
+
+
+@dataclass(frozen=True)
+class FaceFields:
+    """One face row as the faces COPY returns it, with the embedding still in its wire form."""
+
+    face_id: str
+    asset_id: str
+    box: tuple[int, int, int, int]
+    image_size: tuple[int, int]
+    local_datetime: datetime
+    embedding: bytes
+
+
+def parse_face_row(fields: Sequence[bytes | None]) -> FaceFields:
+    """Decode the ten fields of `FACES_COPY_SQL`, in its order."""
+    if len(fields) != FACE_FIELD_COUNT or any(field is None for field in fields):
+        raise CopyFormatError(f"a face row needs {FACE_FIELD_COUNT} non-null fields")
+    values = [field for field in fields if field is not None]
+    ints = struct.unpack(">6i", b"".join(values[2:8]))
+    (microseconds,) = struct.unpack(">q", values[8])
+    return FaceFields(
+        face_id=values[0].decode("ascii"),
+        asset_id=values[1].decode("ascii"),
+        box=(ints[0], ints[1], ints[2], ints[3]),
+        image_size=(ints[4], ints[5]),
+        local_datetime=PG_EPOCH + timedelta(microseconds=microseconds),
+        embedding=values[9],
+    )
+
+
+class FaceMatrixBuilder:
+    """Collects parsed face rows into a preallocated float32 matrix with `capacity` rows."""
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._matrix: NDArray[np.float32] | None = None
+        self._boxes = np.zeros((capacity, 4), dtype=np.int32)
+        self._sizes = np.zeros((capacity, 2), dtype=np.int32)
+        self._asset_of_face = np.zeros(capacity, dtype=np.int32)
+        self._face_ids: list[str] = []
+        self._assets: list[AssetRecord] = []
+        self._asset_row: dict[str, int] = {}
+
+    @property
+    def rows(self) -> int:
+        return len(self._face_ids)
+
+    def add(self, fields: FaceFields) -> None:
+        row = len(self._face_ids)
+        if row >= self._capacity:
+            raise RuntimeError("Faces were added while the load ran, so the load stops. Try again.")
+        values = float4_array_values(fields.embedding)
+        dimension = int(values.shape[0])
+        if self._matrix is None:
+            # Zero pages cost no memory until a row lands on them, so the spare rows are free until used.
+            self._matrix = np.zeros((self._capacity, dimension), dtype=np.float32)
+        elif dimension != self._matrix.shape[1]:
+            raise ValueError(f"Embeddings do not share one dimension: found {self._matrix.shape[1]} and {dimension}")
+        self._matrix[row] = values["value"]
+        self._boxes[row] = fields.box
+        self._sizes[row] = fields.image_size
+        asset = self._asset_row.get(fields.asset_id)
+        if asset is None:
+            asset = self._asset_row[fields.asset_id] = len(self._assets)
+            self._assets.append(AssetRecord(fields.asset_id, fields.local_datetime))
+        self._asset_of_face[row] = asset
+        self._face_ids.append(fields.face_id)
+
+    def build(self) -> FaceSnapshot:
+        count = self.rows
+        matrix = self._matrix if self._matrix is not None else np.zeros((self._capacity, 0), dtype=np.float32)
+        return FaceSnapshot(
+            face_ids=self._face_ids,
+            embeddings=matrix,
+            face_asset=self._asset_of_face[:count],
+            boxes=self._boxes[:count],
+            image_sizes=self._sizes[:count],
+            assets=self._assets,
+        )
+
+
+def read_faces(
+    chunks: Iterable[bytes | bytearray | memoryview], capacity: int, checkpoint: Callable[[], None]
+) -> FaceSnapshot:
+    """Build a snapshot from the chunks of a faces COPY, calling `checkpoint` every few thousand rows."""
+    reader = BinaryCopyReader()
+    builder = FaceMatrixBuilder(capacity)
+    next_checkpoint = CHECKPOINT_ROWS
+    for chunk in chunks:
+        for fields in reader.feed(chunk):
+            builder.add(parse_face_row(fields))
+        if builder.rows >= next_checkpoint:
+            checkpoint()
+            next_checkpoint = builder.rows + CHECKPOINT_ROWS
+    checkpoint()
+    if not reader.finished:
+        raise CopyFormatError("the COPY stream ended before its trailer")
+    return builder.build()
+
+
+class PostgresSource:
+    """Reads the faces, people, and assignments of one owner from Immich's database over a read-only session."""
+
+    def __init__(self, url: str, owner_id: str) -> None:
+        self._url = url
+        self._owner = check_uuid(owner_id, "the owner id")
+
+    def _connect(self) -> psycopg.Connection:
+        conn = psycopg.connect(self._url, connect_timeout=5)
+        # One snapshot for every statement of a load, and no write can run in the session.
+        conn.read_only = True
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        conn.execute("SET TIME ZONE 'UTC'")
+        return conn
+
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        """Every store face, in a matrix with spare rows after them."""
+        with self._connect() as conn:
+            row = conn.execute(FACES_COUNT_SQL, (self._owner,)).fetchone()
+            count = int(row[0]) if row else 0
+            with conn.cursor() as cur, cur.copy(FACES_COPY_SQL, (self._owner,)) as copy:
+                return read_faces(copy, count + spare_capacity(count), checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        """The named faces that are still store faces, with no spare rows."""
+        ids = [check_uuid(face_id, "a face id") for face_id in face_ids]
+        with self._connect() as conn, conn.cursor() as cur, cur.copy(FACES_BY_ID_COPY_SQL, (self._owner, ids)) as copy:
+            return read_faces(copy, len(ids), lambda: None)
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        """The owner's people, and the person of every store face, None for a loose one."""
+        with self._connect() as conn:
+            people = [
+                PersonRecord(str(group), name or None, bool(hidden), None if feature is None else str(feature))
+                for group, name, hidden, feature in conn.execute(PEOPLE_SQL, (self._owner,)).fetchall()
+            ]
+            face_person = {
+                str(face): None if group is None else str(group)
+                for face, group in conn.execute(ASSIGNMENTS_SQL, (self._owner,)).fetchall()
+            }
+        return AssignmentSnapshot(people=people, face_person=face_person)

@@ -245,7 +245,9 @@ def test_bad_request_bodies(corpus: Corpus) -> None:
 def test_face_source_reflects_a_merge(corpus: Corpus) -> None:
     stub = library_stub(corpus)
     source = stub.face_source()
-    assert source.load_faces() is corpus.faces
+    loaded = source.load_faces(lambda: None)
+    assert list(loaded.face_ids) == list(corpus.faces.face_ids)
+    assert loaded.embeddings is not corpus.faces.embeddings
     target, absorbed = unnamed(stub, 2)
     before = source.load_assignments()
     assert absorbed in {person.id for person in before.people}

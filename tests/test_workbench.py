@@ -1,9 +1,12 @@
 import itertools
 import threading
 import time
+import weakref
 from collections import Counter
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 
+import numpy as np
 import pytest
 from support import KEY, URL, library_stub
 
@@ -11,6 +14,7 @@ from immich_people_merge.face_store import (
     AssignmentSnapshot,
     FaceSnapshot,
     FaceSource,
+    FaceStore,
     FixtureSource,
     PersonRecord,
 )
@@ -26,8 +30,11 @@ def loaded(corpus: Corpus) -> Workbench:
 
 
 class FailingSource:
-    def load_faces(self) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
         raise RuntimeError("database is gone")
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        raise AssertionError("not reached")
 
     def load_assignments(self) -> AssignmentSnapshot:
         raise AssertionError("not reached")
@@ -37,9 +44,12 @@ class SlowSource:
     def __init__(self, inner: FaceSource, release: threading.Event) -> None:
         self.inner, self.release = inner, release
 
-    def load_faces(self) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
         self.release.wait(5)
-        return self.inner.load_faces()
+        return self.inner.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()
@@ -114,11 +124,14 @@ class FlakySource:
     def __init__(self, inner: FaceSource) -> None:
         self.inner, self.failures = inner, 1
 
-    def load_faces(self) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
         if self.failures:
             self.failures -= 1
             raise RuntimeError("database is gone")
-        return self.inner.load_faces()
+        return self.inner.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()
@@ -314,8 +327,11 @@ class RecordingSource:
         self.inner = inner
         self.seen: list[AssignmentSnapshot] = []
 
-    def load_faces(self) -> FaceSnapshot:
-        return self.inner.load_faces()
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        return self.inner.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         snapshot = self.inner.load_assignments()
@@ -448,10 +464,13 @@ class StepSource:
         self.inner, self.release, self.calls = inner, release, []
         self.calls: list[str] = []
 
-    def load_faces(self) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
         self.calls.append("faces")
         self.release.wait(5)
-        return self.inner.load_faces()
+        return self.inner.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         self.calls.append("assignments")
@@ -498,3 +517,225 @@ def test_cancel_when_not_loading_is_refused(corpus: Corpus) -> None:
         with pytest.raises(NotLoading) as caught:
             bench.cancel()
         assert caught.value.state == state
+
+
+def without(snapshot: AssignmentSnapshot, face_ids: set[str]) -> AssignmentSnapshot:
+    return AssignmentSnapshot(
+        snapshot.people, {face: person for face, person in snapshot.face_person.items() if face not in face_ids}
+    )
+
+
+def assert_store_matches_source(bench: Workbench, source: FixtureSource) -> None:
+    """Every face the source lists is in the store, with its own embedding and person, and no other face is."""
+    store = bench._store  # pyright: ignore[reportPrivateUsage]
+    assert store is not None
+    listed = source.load_assignments()
+    assert sorted(store.face_ids) == sorted(listed.face_person)
+    assert store.face_index == {face_id: row for row, face_id in enumerate(store.face_ids)}
+    database = {face_id: row for row, face_id in enumerate(source.faces.face_ids)}
+    for face_id, row in store.face_index.items():
+        raw = source.faces.embeddings[database[face_id]]
+        assert np.allclose(store.embeddings[row], raw / np.linalg.norm(raw), atol=1e-6)
+        person = listed.face_person[face_id]
+        assert (store.people[int(store.face_person[row])].id if store.face_person[row] >= 0 else None) == person
+        asset = source.faces.assets[int(source.faces.face_asset[database[face_id]])]
+        assert store.assets[int(store.face_asset[row])] == asset
+        assert store.boxes[row].tolist() == source.faces.boxes[database[face_id]].tolist()
+    assert bench.status().faces == len(store.face_ids)
+    assert bench._asset_index == {asset.id: row for row, asset in enumerate(store.assets)}  # pyright: ignore[reportPrivateUsage]
+
+
+def churn_bench(corpus: Corpus, held_back: set[str], spare: int) -> tuple[Workbench, FixtureSource]:
+    source = FixtureSource(corpus.faces, without(corpus.assignments, held_back), spare_rows=spare)
+    bench = Workbench(source)
+    assert bench.load().state == "ready"
+    return bench, source
+
+
+def test_a_refresh_appends_new_faces_into_spare_rows(corpus: Corpus) -> None:
+    held_back = set(corpus.faces.face_ids[-3:])
+    bench, source = churn_bench(corpus, held_back, spare=3)
+    before = bench.status()
+    anchor = corpus.largest_person[0]
+    first = bench.search(anchor, 0.5)
+    source.assignments = corpus.assignments
+    status = bench.refresh()
+    assert status.faces == before.faces + 3
+    assert status.assignment_generation > before.assignment_generation
+    assert_store_matches_source(bench, source)
+    for face_id in held_back:
+        assert bench.face(face_id).id == face_id
+        assert bench.has_asset(bench.face(face_id).asset_id)
+    again = bench.search(anchor, 0.5)
+    assert again.assignment_generation > first.assignment_generation
+    assert again.result is not first.result
+
+
+def test_a_refresh_drops_vanished_faces_by_swap_remove(corpus: Corpus) -> None:
+    bench, source = churn_bench(corpus, set(), spare=0)
+    before = bench.status()
+    gone = {corpus.faces.face_ids[0], corpus.faces.face_ids[5], corpus.faces.face_ids[-1]}
+    assets_before = len(bench._store.assets)  # type: ignore[union-attr]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+    source.assignments = without(corpus.assignments, gone)
+    status = bench.refresh()
+    assert status.faces == before.faces - 3
+    assert status.assignment_generation > before.assignment_generation
+    assert_store_matches_source(bench, source)
+    for face_id in gone:
+        with pytest.raises(UnknownIdError):
+            bench.face(face_id)
+    # An asset left with no faces stays in the asset list.
+    assert len(bench._store.assets) == assets_before  # type: ignore[union-attr]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+
+
+def test_new_and_vanished_faces_in_one_refresh(corpus: Corpus) -> None:
+    ids = list(corpus.faces.face_ids)
+    held_back = set(ids[-2:])
+    bench, source = churn_bench(corpus, held_back, spare=2)
+    source.assignments = without(corpus.assignments, set(ids[:3]))
+    bench.refresh()
+    assert_store_matches_source(bench, source)
+    assert bench.face(ids[-1]).id == ids[-1]
+    with pytest.raises(UnknownIdError):
+        bench.face(ids[0])
+    people = bench.people(limit=5)
+    assert people.total > 0
+
+
+def test_a_face_that_vanishes_between_the_two_reads_is_left_out(corpus: Corpus) -> None:
+    ids = list(corpus.faces.face_ids)
+    bench, source = churn_bench(corpus, {ids[-1]}, spare=1)
+
+    class Racing:
+        """Lists a face in the assignments but no longer has it when the face is fetched by id."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(source, name)
+
+        def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+            return source.load_faces_by_id([face_id for face_id in face_ids if face_id != ids[-1]])
+
+    racing = Racing()
+    bench._source = racing  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    source.assignments = corpus.assignments
+    bench.refresh()
+    with pytest.raises(UnknownIdError):
+        bench.face(ids[-1])
+    assert bench.status().state == "ready"
+
+
+class ReleasedFirst:
+    """Checks, as the reload reads its faces, that the previous store is already gone."""
+
+    def __init__(self, inner: FixtureSource) -> None:
+        self.inner = inner
+        self.previous: weakref.ref[FaceStore] | None = None
+        self.freed: bool | None = None
+
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        if self.previous is not None:
+            self.freed = self.previous() is None
+        return self.inner.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        return self.inner.load_assignments()
+
+
+def test_exhausted_capacity_releases_the_store_and_reloads(corpus: Corpus) -> None:
+    held_back = set(corpus.faces.face_ids[-4:])
+    inner = FixtureSource(corpus.faces, without(corpus.assignments, held_back), spare_rows=1)
+    source = ReleasedFirst(inner)
+    bench = Workbench(source)
+    assert bench.load().state == "ready"
+    store = bench._store  # pyright: ignore[reportPrivateUsage]
+    assert store is not None
+    source.previous = weakref.ref(store)
+    del store
+    inner.assignments = corpus.assignments
+    inner.spare_rows = 2
+    status = bench.refresh()
+    assert status.state == "loading"
+    with pytest.raises(NotReady) as caught:
+        bench.people()
+    assert caught.value.state == "loading"
+    assert bench.wait(10)
+    assert source.freed is True
+    assert bench.status().state == "ready"
+    assert bench.status().faces == len(corpus.faces.face_ids)
+    assert_store_matches_source(bench, inner)
+    assert bench._store.spare_rows == 2  # type: ignore[union-attr]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+
+
+def test_exhausted_capacity_on_a_search_answers_not_ready(corpus: Corpus) -> None:
+    ids = list(corpus.faces.face_ids)
+    bench, source = churn_bench(corpus, set(ids[-2:]), spare=0)
+    source.assignments = corpus.assignments
+    with pytest.raises(NotReady) as caught:
+        bench.search(corpus.largest_person[0], 0.5)
+    assert caught.value.state == "loading"
+    assert bench.wait(10)
+    assert bench.status().state == "ready"
+    assert bench.status().faces == len(ids)
+
+
+def test_an_empty_store_reloads_when_faces_appear(corpus: Corpus) -> None:
+    source = FixtureSource(corpus.faces, AssignmentSnapshot([], {}), spare_rows=10)
+    bench = Workbench(source)
+    assert bench.load().state == "ready"
+    assert bench.status().faces == 0
+    source.assignments = corpus.assignments
+    assert bench.refresh().state == "loading"
+    assert bench.wait(10)
+    assert bench.status().faces == len(corpus.faces.face_ids)
+
+
+class CheckpointSource:
+    """A face load that calls its checkpoint in a loop until released, as a long COPY does."""
+
+    def __init__(self, inner: FixtureSource) -> None:
+        self.inner = inner
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.checkpoints = 0
+
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        self.entered.set()
+        deadline = time.monotonic() + 5
+        while not self.release.is_set() and time.monotonic() < deadline:
+            checkpoint()
+            self.checkpoints += 1
+            time.sleep(0.005)
+        return self.inner.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        raise AssertionError("a cancelled load never reaches the assignments")
+
+
+def test_cancel_stops_a_load_inside_the_faces_read(corpus: Corpus) -> None:
+    source = CheckpointSource(FixtureSource(corpus.faces, corpus.assignments))
+    bench = Workbench(source)
+    bench.start()
+    assert source.entered.wait(5)
+    bench.cancel()
+    assert bench.wait(5)
+    assert bench.status().state == "cancelled"
+    assert source.checkpoints > 0
+    with pytest.raises(NotReady):
+        bench.people()
+
+
+def test_exhausted_capacity_on_a_merge_view_answers_not_ready(corpus: Corpus) -> None:
+    ids = list(corpus.faces.face_ids)
+    bench, source = churn_bench(corpus, {ids[-1]}, spare=0)
+    source.assignments = corpus.assignments
+    with pytest.raises(NotReady) as caught:
+        bench.merge_view([corpus.largest_person[0]], [ids[0]])
+    assert caught.value.state == "loading"
+    assert bench.wait(10)
+    assert bench.merge_view([], [ids[-1]]).faces[ids[-1]].id == ids[-1]

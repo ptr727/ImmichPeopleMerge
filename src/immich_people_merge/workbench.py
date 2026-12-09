@@ -14,7 +14,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 from immich_people_merge.candidates import CandidateEngine, SearchResult
-from immich_people_merge.face_store import LOOSE, AssetRecord, FaceSource, FaceStore, PersonRecord
+from immich_people_merge.face_store import (
+    LOOSE,
+    AssetRecord,
+    AssignmentSnapshot,
+    FaceSource,
+    FaceStore,
+    PersonRecord,
+)
 
 State = Literal["unconfigured", "loading", "ready", "error", "cancelled"]
 NamedFilter = Literal["named", "unnamed", "all"]
@@ -212,6 +219,9 @@ class Workbench:
         """Load on a background thread. Without a source, or while loading, this does nothing."""
         if self._source is None or self._state in ("loading", "ready"):
             return
+        self._begin_background_load()
+
+    def _begin_background_load(self) -> None:
         self._set_state("loading", None)
         self._settled.clear()
         self._cancel = threading.Event()
@@ -255,36 +265,25 @@ class Workbench:
             if cancel.is_set():
                 raise _Cancelled
 
+        # A reload begins while the caller that released the store still holds the lock. Waiting for the lock
+        # here means the old matrix is freed before the new one is allocated.
+        with self._lock:
+            pass
         try:
-            faces = self._source.load_faces()
+            faces = self._source.load_faces(checkpoint)
             checkpoint()
             assignments = self._source.load_assignments()
             checkpoint()
             store = FaceStore(faces, assignments)
+            del faces
             checkpoint()
             engine = CandidateEngine(store)
             with self._lock:
                 checkpoint()
                 self._store, self._engine = store, engine
-                self._asset_index = {asset.id: row for row, asset in enumerate(store.assets)}
-                self._asset_us = np.array(
-                    [np.datetime64(asset.local_datetime, "us") for asset in store.assets], dtype="datetime64[us]"
-                ).astype(np.int64)
-                self._asset_order = np.argsort(store.face_asset, kind="stable")
-                self._asset_starts = np.searchsorted(
-                    store.face_asset[self._asset_order], np.arange(len(store.assets) + 1)
-                ).astype(np.intp)
                 self._derived_generation = -1
+                self._index_faces(store)
                 self._publish(store)
-                self._lookup = _Lookup(
-                    store.face_index,
-                    store.face_ids,
-                    store.face_asset,
-                    store.boxes,
-                    store.image_sizes,
-                    store.assets,
-                    self._asset_index,
-                )
         except _Cancelled:
             self._set_state("cancelled", None)
         except Exception as error:  # any load failure is shown to the user as the error state
@@ -312,11 +311,76 @@ class Workbench:
             raise NotReady(self._state, self._error)
         return self._store, self._engine
 
-    def _reread(self, store: FaceStore) -> None:
+    def _index_faces(self, store: FaceStore) -> None:
+        """Build the indexes derived from the face set: assets, per-asset face order, and the lock-free lookup.
+
+        Caller holds the lock, or the store is not yet shared.
+        """
+        self._asset_index = {asset.id: row for row, asset in enumerate(store.assets)}
+        self._asset_us = np.array(
+            [np.datetime64(asset.local_datetime, "us") for asset in store.assets], dtype="datetime64[us]"
+        ).astype(np.int64)
+        self._asset_order = np.argsort(store.face_asset, kind="stable")
+        self._asset_starts = np.searchsorted(
+            store.face_asset[self._asset_order], np.arange(len(store.assets) + 1)
+        ).astype(np.intp)
+        self._derived_generation = -1
+        self._lookup = _Lookup(
+            store.face_index,
+            store.face_ids,
+            store.face_asset,
+            store.boxes,
+            store.image_sizes,
+            store.assets,
+            self._asset_index,
+        )
+
+    def _release(self) -> None:
+        """Drop the store, the engine, and everything derived from them. Caller holds the lock."""
+        self._store = self._engine = self._lookup = None
+        self._asset_index = {}
+        self._asset_us = np.empty(0, dtype=np.int64)
+        self._asset_order = np.empty(0, dtype=np.intp)
+        self._asset_starts = np.empty(0, dtype=np.intp)
+        self._name_order = np.empty(0, dtype=np.intp)
+        self._faces_order = np.empty(0, dtype=np.intp)
+        self._first_face = np.empty(0, dtype=np.intp)
+        self._is_named = np.empty(0, dtype=np.bool_)
+        self._is_hidden = np.empty(0, dtype=np.bool_)
+
+    def _reread(self, store: FaceStore) -> bool:
+        """Re-read the assignments and bring the face set up to date. Caller holds the lock.
+
+        New faces are fetched by id and appended, vanished faces are swap-removed, and then the assignments are
+        applied. Where the new faces exceed the spare rows, the store is released and a background reload starts,
+        so two full matrices never coexist; the result is then True and the caller must not use the store.
+        """
         assert self._source is not None
-        store.apply_assignments(self._source.load_assignments())
+        assignments = self._source.load_assignments()
+        new_ids = store.new_face_ids(assignments)
+        # A store that holds no face has no embedding dimension to adopt new faces into, so it reloads too.
+        if new_ids and (len(new_ids) > store.spare_rows or not store.face_ids):
+            self._release()
+            self._begin_background_load()
+            return True
+        gone = store.vanished_face_ids(assignments)
+        if new_ids:
+            store.add_faces(self._source.load_faces_by_id(new_ids))
+            # A face that vanished between the two reads is not loaded, so it is left out of the mapping too.
+            missing = [face_id for face_id in new_ids if face_id not in store.face_index]
+            if missing:
+                dropped = set(missing)
+                assignments = AssignmentSnapshot(
+                    assignments.people, {k: v for k, v in assignments.face_person.items() if k not in dropped}
+                )
+        if gone:
+            store.remove_faces(gone)
+        if new_ids or gone:
+            self._index_faces(store)
+        store.apply_assignments(assignments)
         if store.assignment_generation != self._status.assignment_generation:
             self._publish(store)
+        return False
 
     def refresh(self) -> StoreStatus:
         """Re-read the person assignments, which change whenever Immich merges people.
@@ -329,13 +393,16 @@ class Workbench:
         with self._lock:
             store, _ = self._ready()
             self._reread(store)
+            del store
             return self._status
 
     def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str]) -> MergeView:
         """Re-read assignments, then report the requested people and faces that still exist, as one step."""
         with self._lock:
             store, _ = self._ready()
-            self._reread(store)
+            if self._reread(store):
+                del store
+                raise NotReady(self._state, self._error)
             rows = {pid: store.person_index[pid] for pid in person_ids if pid in store.person_index}
             faces_of: dict[int, list[str]] = {row: [] for row in rows.values()}
             if rows:
@@ -362,7 +429,9 @@ class Workbench:
         """Re-read assignments and search, as one step, so the answer matches Immich as of this call."""
         with self._lock:
             store, engine = self._ready()
-            self._reread(store)
+            if self._reread(store):
+                del store, engine
+                raise NotReady(self._state, self._error)
             try:
                 return Searched(engine.search(anchor_id, cap), store.assignment_generation)
             except KeyError as error:

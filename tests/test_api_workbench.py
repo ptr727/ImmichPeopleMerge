@@ -1,7 +1,7 @@
 import asyncio
 import io
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -11,9 +11,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from stub_immich import StubImmich
+from stub_immich import STUB_USER_ID, StubImmich
 from support import KEY, URL, library_stub, make_app
 
+from immich_people_merge.api import Dependencies
 from immich_people_merge.candidates import CandidateEngine
 from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
@@ -72,11 +73,14 @@ def test_refresh_after_a_failed_load_restarts_it(tmp_path: Path, corpus: Corpus)
     state = {"fail": True}
 
     class Flaky:
-        def load_faces(self) -> FaceSnapshot:
+        def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
             if state["fail"]:
                 state["fail"] = False
                 raise RuntimeError("database is gone")
-            return source.load_faces()
+            return source.load_faces(checkpoint)
+
+        def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+            return source.load_faces_by_id(face_ids)
 
         def load_assignments(self) -> AssignmentSnapshot:
             return source.load_assignments()
@@ -401,15 +405,69 @@ def test_every_workbench_route_uses_the_main_key(tmp_path: Path, corpus: Corpus)
     assert keys == {KEY}
 
 
-def test_production_wiring_has_no_face_source_yet(tmp_path: Path) -> None:
+def production_deps(tmp_path: Path, stub: StubImmich, **env: object) -> Dependencies:
     from support import make_env
 
     from immich_people_merge.api import default_app_dependencies
 
-    deps = default_app_dependencies(make_env(tmp_path))
+    def factory(url: str, key: str | None) -> ImmichClient:
+        return ImmichClient(url, key, transport=stub.transport())
+
+    return default_app_dependencies(make_env(tmp_path, **env), factory)
+
+
+def test_production_wiring_without_a_database_stays_unconfigured(tmp_path: Path, corpus: Corpus) -> None:
+    status = production_deps(tmp_path, library_stub(corpus)).workbench.status()
+    assert status.state == "unconfigured"
+    assert status.error == "No database URL is configured, so there is no face source"
+
+
+def test_production_wiring_without_a_key_stays_unconfigured(tmp_path: Path, corpus: Corpus) -> None:
+    deps = production_deps(tmp_path, library_stub(corpus), database_url="postgresql://db.invalid/x", api_key=None)
     status = deps.workbench.status()
     assert status.state == "unconfigured"
-    assert status.error == "Reading faces from Postgres is not built yet (phase 6)"
+    assert status.error is not None
+    assert "No Immich API key" in status.error
+
+
+def test_production_wiring_reads_postgres_for_the_key_owner(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[tuple[str, str]] = []
+
+    class Recording:
+        def __init__(self, url: str, owner_id: str) -> None:
+            built.append((url, owner_id))
+
+    monkeypatch.setattr("immich_people_merge.api.PostgresSource", Recording)
+    deps = production_deps(tmp_path, library_stub(corpus), database_url="postgresql://db.invalid/x")
+    assert built == [("postgresql://db.invalid/x", STUB_USER_ID)]
+    assert deps.workbench._source is not None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_production_wiring_names_a_failed_user_lookup(tmp_path: Path, corpus: Corpus) -> None:
+    deps = production_deps(
+        tmp_path, library_stub(corpus), database_url="postgresql://db.invalid/x", api_key="a-key-immich-refuses"
+    )
+    status = deps.workbench.status()
+    assert status.state == "unconfigured"
+    assert status.error is not None
+    assert "could not be looked up" in status.error
+
+
+def test_production_wiring_refuses_an_owner_id_that_is_not_a_uuid(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = library_stub(corpus)
+    monkeypatch.setattr(ImmichClient, "my_user", lambda _self: {"id": "user-1"})
+    status = production_deps(tmp_path, stub, database_url="postgresql://db.invalid/x").workbench.status()
+    assert status.state == "unconfigured"
+    assert status.error is not None
+    assert "owner id is not a UUID" in status.error
+    monkeypatch.setattr(ImmichClient, "my_user", lambda _self: {})
+    status = production_deps(tmp_path, stub, database_url="postgresql://db.invalid/x").workbench.status()
+    assert status.error is not None
+    assert "user has no id" in status.error
 
 
 def test_candidates_report_the_generation_their_search_used(
@@ -656,9 +714,12 @@ class GatedSource:
     def __init__(self, inner: FaceSource, release: threading.Event) -> None:
         self.inner, self.release = inner, release
 
-    def load_faces(self) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
         self.release.wait(5)
-        return self.inner.load_faces()
+        return self.inner.load_faces(checkpoint)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()

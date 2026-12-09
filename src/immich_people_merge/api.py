@@ -27,6 +27,7 @@ from immich_people_merge.immich_client import (
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
 from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
+from immich_people_merge.postgres_source import PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.workbench import (
     NamedFilter,
@@ -39,7 +40,9 @@ from immich_people_merge.workbench import (
     Workbench,
 )
 
-NO_FACE_SOURCE = "Reading faces from Postgres is not built yet (phase 6)"
+NO_DATABASE_URL = "No database URL is configured, so there is no face source"
+NO_OWNER_KEY = "No Immich API key is configured, so the owner of the faces cannot be resolved"
+OWNER_LOOKUP_FAILED = "The API key's user could not be looked up, so the owner of the faces is unknown"
 FACE_SIZES = (160, 320)
 # Only raster types a browser displays safely are relayed, so a proxied image can never carry script.
 DISPLAYABLE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/avif", "image/gif")
@@ -52,6 +55,10 @@ class ImmichApi(SettingsClient, Protocol):
 
     def server_version(self) -> str:
         """Return the server version."""
+        ...
+
+    def my_user(self) -> dict[str, Any]:
+        """Return the user that owns the API key."""
         ...
 
     def api_key_info(self) -> KeyInfo:
@@ -685,8 +692,32 @@ def _person_json(person: PersonRow) -> dict[str, Any]:
     }
 
 
-def default_app_dependencies(env: Environment) -> Dependencies:
-    """Wire the production dependencies. There is no face source until PostgresSource exists (phase 6)."""
+def default_app_dependencies(env: Environment, client_factory: ClientFactory = _default_client) -> Dependencies:
+    """Wire the production dependencies.
+
+    The face source reads Postgres for the API key's owner, so it needs the database URL and a key whose current user
+    resolves. Without them the workbench stays unconfigured and says which is missing.
+    """
     return Dependencies(
-        env=env, settings=SettingsStore(env.config_dir), workbench=Workbench(None, unconfigured_reason=NO_FACE_SOURCE)
+        env=env,
+        settings=SettingsStore(env.config_dir),
+        client_factory=client_factory,
+        workbench=_build_workbench(env, client_factory),
     )
+
+
+def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workbench:
+    if env.database_url is None:
+        return Workbench(None, unconfigured_reason=NO_DATABASE_URL)
+    if env.api_key is None or env.immich_url is None:
+        return Workbench(None, unconfigured_reason=NO_OWNER_KEY)
+    client = client_factory(env.immich_url, env.api_key)
+    try:
+        owner_id = client.my_user().get("id")
+        if not isinstance(owner_id, str):
+            raise ImmichError("the user has no id")
+        return Workbench(PostgresSource(env.database_url, owner_id))
+    except (ImmichError, ValueError) as error:
+        return Workbench(None, unconfigured_reason=f"{OWNER_LOOKUP_FAILED}: {error}"[:500])
+    finally:
+        client.close()

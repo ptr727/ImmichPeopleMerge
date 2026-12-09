@@ -36,10 +36,50 @@ COLUMNS_SQL = (
 )
 
 # The filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
-VISIBLE_FACES: LiteralString = (
-    'FROM asset_face JOIN asset ON asset.id = asset_face."assetId" '
+_FACE_JOIN: LiteralString = 'FROM asset_face JOIN asset ON asset.id = asset_face."assetId"'
+_VISIBLE_WHERE: LiteralString = (
     'WHERE asset_face."deletedAt" IS NULL AND asset_face."isVisible" IS TRUE '
     "AND asset.visibility = 'timeline' AND asset.\"deletedAt\" IS NULL"
+)
+VISIBLE_FACES: LiteralString = _FACE_JOIN + " " + _VISIBLE_WHERE
+
+# The faces the store holds: the visible faces of one owner that have an embedding. A face with no `face_search` row,
+# such as one read from EXIF, is not in the store. The owner is the only parameter.
+STORE_FACES: LiteralString = (
+    _FACE_JOIN
+    + ' JOIN face_search ON face_search."faceId" = asset_face.id '
+    + _VISIBLE_WHERE
+    + ' AND asset_face."ownerId" = %s'
+)
+
+_FACE_COLUMNS: LiteralString = (
+    'asset_face.id::text, asset_face."assetId"::text, '
+    'asset_face."boundingBoxX1"::integer, asset_face."boundingBoxY1"::integer, '
+    'asset_face."boundingBoxX2"::integer, asset_face."boundingBoxY2"::integer, '
+    'asset_face."imageWidth"::integer, asset_face."imageHeight"::integer, '
+    'asset."localDateTime"::timestamp, face_search.embedding::real[]'
+)
+
+# One binary COPY row per face, in the field order `parse_face_row` reads. The session time zone is UTC, so the
+# `timestamp` cast of Immich's local date time keeps the wall clock Immich stores.
+FACES_COPY_SQL: LiteralString = "COPY (SELECT " + _FACE_COLUMNS + " " + STORE_FACES + ") TO STDOUT (FORMAT BINARY)"
+FACES_BY_ID_COPY_SQL: LiteralString = (
+    "COPY (SELECT " + _FACE_COLUMNS + " " + STORE_FACES + " AND asset_face.id = ANY(%s::uuid[])) "
+    "TO STDOUT (FORMAT BINARY)"
+)
+FACES_COUNT_SQL: LiteralString = "SELECT count(*) " + STORE_FACES
+
+# Every store-eligible face with its person's group id, or null for a loose face. The person row is matched on both
+# the group id and the owner, so another owner's person sharing a group id never answers.
+ASSIGNMENTS_SQL: LiteralString = (
+    'SELECT asset_face.id::text, person."personGroupId"::text '
+    + _FACE_JOIN
+    + ' JOIN face_search ON face_search."faceId" = asset_face.id'
+    ' LEFT JOIN person ON person."personGroupId" = asset_face."personGroupId"'
+    ' AND person."ownerId" = asset_face."ownerId" ' + _VISIBLE_WHERE + ' AND asset_face."ownerId" = %s'
+)
+PEOPLE_SQL: LiteralString = (
+    'SELECT "personGroupId"::text, name, "isHidden", "faceAssetId"::text FROM person WHERE "ownerId" = %s'
 )
 
 COUNTS_SQL: dict[str, LiteralString] = {
