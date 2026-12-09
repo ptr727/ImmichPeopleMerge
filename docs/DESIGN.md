@@ -249,14 +249,15 @@ One container, one process.
 | --- | --- | --- |
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
-| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. It also holds the face, count, assignment, and people queries that `postgres_source` runs, all scoped to one owner. |
 | `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Every id put in a path is checked as a UUID first. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
-| `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has a `FixtureSource` implementation today and a `PostgresSource` planned for phase 6, so most tests need no database. |
+| `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today) indexed by face id, plus per-face asset id, person id, and box. A `FaceSource` protocol has a `FixtureSource` for tests and the Postgres source below, so most tests need no database. The store adopts a float32 C-contiguous matrix as it is, with spare rows after the used ones. New faces are appended into the spare rows, and vanished faces are swap-removed: the last used row moves into the gap across every per-row array. |
+| `postgres_source` | exists | `PostgresSource(url, owner_id)`, the production `FaceSource`. It holds the binary `COPY` reader and the preallocated matrix the faces land in, and it runs the queries in `immich_schema` over a read-only session. |
 | `candidates` | exists | The candidate engine (below) |
 | `merge` | exists | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`, `MergeManager` (validation, classification, one run at a time), and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
-| `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. |
+| `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
 | `synthetic_images` | exists | Procedurally drawn photos for the synthetic corpus, used by the stub Immich |
 
@@ -362,10 +363,35 @@ A face is read when `asset_face."deletedAt"` is null, `asset_face."isVisible"` i
 
 The status counts are faces, people, named people, and loose faces.
 
+Every query is scoped to one owner, the owner of the API key.
+The app resolves that owner at startup from the key's current user and passes it to `PostgresSource`.
+Faces are filtered on `asset_face."ownerId"` and people on `person."ownerId"`, and a face's person is the `person` row that matches on both `"personGroupId"` and `"ownerId"`.
+Another owner's faces and people are never read, even where their person shares a `"personGroupId"` with one of the key owner's.
+Where no key is configured or the user lookup fails, the face source is not built and the workbench stays unconfigured with the reason.
+
+A face is in the store only if it also has a `face_search` row, which an inner join enforces.
+A face with no embedding, such as one whose source is EXIF, is not in the store.
+The status counts on the Status page stay Immich's own counts, so they can exceed the number of faces the store holds.
+
 Embeddings load once at startup through a binary `COPY` of `embedding::real[]`.
-That takes about 715 MB in memory for the test library, so the container is sized at 1.5 GB.
+`PostgresSource` sets the session read-only and counts the store faces first.
+It allocates one float32 matrix of `count + max(1024, count // 100)` rows, and the extra rows are spare capacity.
+The reader parses the array's binary wire format and copies each embedding into its row with numpy, never one Python float per value.
+Every embedding must have the same dimension, or the load fails naming the two dimensions found.
+The load calls a checkpoint every few thousand rows, so the UI's Cancel stops a long `COPY`.
+The store adopts the matrix without copying it and normalizes it in place, so no second full-size copy exists in steady state.
+A test library of 343,587 store faces at 512 dimensions loads in 28.8 s with a peak resident size of 787 MB for the process after the faces are read.
+The peak is 944 MB once the assignments (147,691 people) are read and the store is built over the matrix.
+
 A face's embedding never changes, so a refresh only adds new face ids and drops vanished ones.
 Person assignments are re-read with one query whenever an anchor is selected and after every merge chunk.
+The query returns every store face with its person, and a face mapped to none is loose.
+A store face the query no longer returns has vanished, and a face it returns that the store lacks is new.
+The re-read loads the assignments, diffs the face ids, and fetches the new faces by id into spare rows with their assets appended deduplicated by asset id.
+Then it swap-removes the vanished faces, and only then applies the assignments.
+An asset left with no faces stays in the asset list.
+Any change of the face set moves the assignment generation, so the engine's caches invalidate.
+Where the new faces exceed the spare rows, the workbench releases the store and reloads it in the background with the loading state, so two full matrices never coexist.
 The UI shows load progress while the store is not ready.
 
 ### Candidate Engine
@@ -1062,7 +1088,7 @@ No `v4.0.0` tag existed yet.
 
 - **Immich 4.0 final against the release candidate.**
   Re-diff the four schema files, the person and face controllers, and the permission enum at the `v4.0.0` tag, and read what #33591 removed.
-- **The `vector` to `real[]` cast** on both database images, and its load time for 350,000 rows.
+- **The `vector` to `real[]` cast on the 4.0 database image.** It is confirmed on the test database image, with the load time in section 5.
 - **Box scaling onto real images** in Tier 2, on `preview` and `fullsize`, including rotated and edited assets.
 - **`fullsize` availability** for formats a browser cannot display from `original`.
 - **Immich's known merge race reports** (issues #31871, #29587, #31507) before choosing the chunk size.
