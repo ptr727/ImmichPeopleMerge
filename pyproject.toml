@@ -49,3 +49,4 @@ strict = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers --cov=immich_people_merge --cov-report=term-missing"
+markers = ["tier2: needs a real Immich prepared by scripts/tier2.py, and is skipped without one"]

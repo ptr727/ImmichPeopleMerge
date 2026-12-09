@@ -1,0 +1,53 @@
+name: Test Immich Tier 2 action
+
+# Runs the Tier 2 suite against a disposable real Immich, once per supported version.
+# scripts/tier2.py starts a Compose project of its own for each version and minimum-faces setting and removes it afterwards.
+# The runner is discarded after the run, so the driver's own teardown is the only cleanup this workflow needs.
+# It never runs on push or pull request, since each run downloads the machine learning models and takes minutes.
+# docs/DESIGN.md section 8 "Tier 2" describes the procedure and the version matrix.
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly (Mon 04:00 UTC), so a new Immich image or a removed corpus link is found within a week.
+    - cron: '0 4 * * MON'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+
+  # One job per Immich version, so a failing version does not hide the other.
+  # Add a version here and to tests/tier2/versions.json together.
+  tier2:
+    name: Tier 2 Immich ${{ matrix.immich }} job
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        immich: ['3.4.2', '4.0.0-rc.0']
+    steps:
+      - name: Checkout code step
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup uv step
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # The cache path is where scripts/tier2_corpus.py keeps verified images, so a hit skips the downloads.
+      - name: Cache corpus step
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/immich-people-merge/tier2-corpus
+          key: tier2-corpus-${{ hashFiles('tests/tier2/corpus.json') }}
+      - name: Run Tier 2 suite step
+        env:
+          IMMICH_VERSION: ${{ matrix.immich }}
+        run: |
+          set -Eeuo pipefail
+          uv sync --locked
+          uv run python scripts/tier2.py --version "$IMMICH_VERSION"
