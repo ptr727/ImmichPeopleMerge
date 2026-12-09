@@ -33,7 +33,7 @@ The design is sized against a large test library with these measured facts.
 
 | Fact | Value |
 | --- | --- |
-| Immich version | 3.4.2 is the latest release, `v4.0.0-rc.0` is tagged, and 4.0.0 is expected soon |
+| Immich version | 3.4.2 is the latest release, `v4.0.0-rc.1` is tagged, and 4.0.0 is expected soon |
 | Live faces / embeddings | 349,421 / 349,406 |
 | People | 147,691, one library owner |
 | Named people | 284 |
@@ -343,8 +343,9 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    Each release carries the range of Immich versions its Tier 2 suite passed on, in `tested_versions.py`.
    The range is the inclusive span between the lowest and highest `reported` value in `tests/tier2/versions.json`, compared as major, minor, and patch integers.
    A test fails when the packaged range and the matrix disagree.
-   The suite has passed on 3.4.2 and `v4.0.0-rc.0`, each at minimum recognized faces 1 and 3.
-   A 4.0.0 release candidate reports `4.0.0`, the same as the final release, so the two cannot be told apart at runtime and the range does not try to.
+   The suite has passed on 3.4.2 and `v4.0.0-rc.1`, each at minimum recognized faces 1 and 3.
+   `v4.0.0-rc.1` reports `4.0.0`.
+   A 4.0.0 release candidate reports `4.0.0`, the same as the final release, so the two cannot be told apart at runtime (`v4.0.0-rc.0` and `v4.0.0-rc.1` both report it) and the range does not try to.
    On a version outside that range, browsing still works if the schema check passes.
    A live merge request is refused with 403 before anything is journaled, and the detail names the version, the tested range, and `PEOPLEMERGE_ALLOW_UNTESTED_VERSION`.
    A server version that cannot be read is treated the same way.
@@ -353,7 +354,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    The version is read from Immich at the start of each run, never once at startup, so a stack restart that brings Immich up after this tool cannot leave the tool stuck.
    `/api/status` reports the tested range, whether the current version is inside it, and whether the override is set, as `version_check`.
    The merge confirmation dialog shows the reason and disables the live merge button.
-7. **Tier 2 runs against every supported version** (section 8), starting with 3.4.2 and `v4.0.0-rc.0`.
+7. **Tier 2 runs against every supported version** (section 8), starting with 3.4.2 and `v4.0.0-rc.1`.
 
 ### Database Reads (read-only)
 
@@ -972,7 +973,7 @@ It is torn down after the run.
   The run then covers both single-face people and loose faces, including the real loose-face assignment call.
 - **Covers:** the schema check and SQL against a real Immich schema, and ranking quality against the labels.
   It also covers real merges through the real API, key-permission handling, the journal, and the settings write flow against a real config.
-- **Version matrix:** the same run against each supported Immich version, starting with 3.4.2 and `v4.0.0-rc.0` (then 4.0.0).
+- **Version matrix:** the same run against each supported Immich version, starting with 3.4.2 and `v4.0.0-rc.1` (then 4.0.0).
   Each run uses the database image that version's Compose file names.
   This catches schema drift and removed endpoints, and it sets the tested range the startup check enforces.
 
@@ -1000,10 +1001,13 @@ It is torn down after the run.
   After the merge, a `Workbench` refresh shows the merged people gone and their faces on the anchor.
   The driver also runs the database-gated tests of the ordinary suite against the stack, since they read `PEOPLEMERGE_TEST_DATABASE_URL`.
 - The ranking test searches from each named person at the default cap of 0.6 and measures how many of the identity's other people it finds.
-  Measured on both versions, at minimum faces 1 the recall is 0.73 to 0.75 and the precision is 1.0 over 9 identities, with no person of another identity ranked above one of the same identity.
+  Measured on 3.4.2 and `v4.0.0-rc.0`, at minimum faces 1 the recall is 0.73 to 0.75 and the precision is 1.0 over 9 identities, with no person of another identity ranked above one of the same identity.
+  On `v4.0.0-rc.1` at minimum faces 1 the recall is 0.671 and the precision is 1.0 over 8 identities, with no inversions.
+  At minimum faces 3 on `v4.0.0-rc.1` the measurement covers one identity, with recall 1.0 and precision 1.0.
   At minimum faces 3 few identities keep a second person holding only their own portraits, so the measurement covers one identity.
   The test asserts only that recall and precision exceed 0.5.
 - A full run of both versions at both settings takes about five minutes on a warm cache, including the server's own start.
+  `v4.0.0-rc.1` took 268 seconds at minimum faces 1, with its images pulled, and 71 seconds at minimum faces 3.
 - `.github/workflows/test-immich-tier2.yml` runs one job per version on `workflow_dispatch` and weekly.
 
 ### Tier 3: A Disposable Copy of a Real Library, Dry-Run
@@ -1082,7 +1086,7 @@ No other operating system is required.
 | P3 | Stub Immich, `immich_client` growth, media endpoints, HTTP API | Done. The API tests pass against the stub, which serves people, faces, merge, and images and runs over HTTP through `tests/stub_server.py`. |
 | P4 | Workbench frontend: anchor picker, grid, slider with histogram, inspector, lightbox, keyboard | Done. The section 9 screenshots are reviewed in both themes, and the Playwright assertions pass against the stub. The confirmation, progress, and partial-failure screenshots and the 120-person chunk assertion move to P5. |
 | P5 | Merge flow: both executors, journal, confirmation, progress, verification, report | Done. The 120-person stub merge in three chunks (`tests/test_merge.py`), the injected-failure tests, and the browser specs for the confirmation, a live merge, a dry run, Stop, a reload during a run, and a partial failure pass. The confirmation, progress, partial-report, and banner screenshots are reviewed. |
-| P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Done. Tier 2 passes against Immich 3.4.2 and `v4.0.0-rc.0` at minimum recognized faces 1 and 3, and the tool runs on the test Immich reading its Postgres. 4.0.0 joins the matrix once it is tagged. |
+| P6 | `PostgresSource`, Tier 2 public-domain stack and corpus, and CI workflows. `PostgresSource` brings the refresh: a face the re-read no longer returns (trashed or deleted) is dropped from the store rather than treated as loose, and a new face is loaded with its embedding before any assignment that names it is applied. Its load path reads the `COPY` output straight into the store's matrix. | Done. Tier 2 passes against Immich 3.4.2 and `v4.0.0-rc.1` at minimum recognized faces 1 and 3, and the tool runs on the test Immich reading its Postgres. 4.0.0 joins the matrix once it is tagged. |
 | P7 | Beta and first public release, with develop prereleases and develop-tagged images | A beta build is published and its image runs |
 | P8 | Trial on a real library in dry-run, using a disposable copy | The maintainer accepts the workflow on the real library |
 | P9 | Enable merges, first release, README with synthetic screenshots | First real merges verified in Immich |
@@ -1146,6 +1150,8 @@ No `v4.0.0` tag existed yet.
 
 - **Immich 4.0 final against the release candidate.**
   Re-diff the four schema files, the person and face controllers, and the permission enum at the `v4.0.0` tag, and read what #33591 removed.
+  Between `v4.0.0-rc.0` and `v4.0.0-rc.1` the four schema files, the permission enum, and `docker/docker-compose.yml` are unchanged.
+  The person and API-key controllers swap which verb is the documented update route (`PATCH` becomes the default and `PUT` is excluded from the schema), and the tool calls neither route.
 - **The `vector` to `real[]` cast on the 4.0 database image.** It is confirmed on the test database image, with the load time in section 5.
 - **Box scaling onto real images** in Tier 2, on `preview` and `fullsize`, including rotated and edited assets.
 - **`fullsize` availability** for formats a browser cannot display from `original`.
