@@ -47,7 +47,7 @@ jobs:
 
   validate:
     name: Validate sources job
-    uses: ptr727/ProjectTemplate/.github/workflows/validate-task.yml@5e21428b3a96941b4be0d73dc0739fa6faa8c803 # 2.0.1676
+    uses: ptr727/ProjectTemplate/.github/workflows/validate-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
     permissions:
       contents: read
       pull-requests: read
@@ -65,7 +65,7 @@ jobs:
     name: Smoke build job
     needs: [changes]
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.release == 'true'
-    uses: ptr727/ProjectTemplate/.github/workflows/build-release-task.yml@5e21428b3a96941b4be0d73dc0739fa6faa8c803 # 2.0.1676
+    uses: ptr727/ProjectTemplate/.github/workflows/build-release-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
     permissions:
       contents: read
     secrets:
@@ -86,13 +86,51 @@ jobs:
       # The logical branch therefore reads base_ref first and falls back to ref_name only on a non-PR trigger.
       branch: ${{ github.base_ref || github.ref_name }}
 
-  # Treats a skipped smoke-build (an unchanged target) as pass, and blocks on failure or cancelled (D1.5, D7.4).
+  # The frontend's own gates, which no hub task runs: lint, type check, the vitest suite, and the Playwright specs.
+  # The browser specs run through frontend/e2e/run.sh against the small synthetic stub and the two merge stubs, all in containers.
+  # The large corpus is skipped, since its scale test and screenshots are judged by eye rather than gated.
+  frontend:
+    name: Frontend tests job
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code step
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node step
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The major the Dockerfile's frontend stage builds with.
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies step
+        working-directory: frontend
+        run: npm ci
+      - name: Lint frontend step
+        working-directory: frontend
+        run: npm run lint
+      - name: Type check frontend step
+        working-directory: frontend
+        run: npm run typecheck
+      - name: Run vitest step
+        working-directory: frontend
+        run: npm test -- --run
+      - name: Run Playwright step
+        run: frontend/e2e/run.sh --no-large --timeout 1800
+
+  # Treats a skipped smoke-build or frontend job (an unchanged target) as pass, and blocks on failure or cancelled (D1.5, D7.4).
   # Only a pull_request run takes the ruleset-bound name.
   # So a dispatch on a pull request's head cannot post the required check without that pull request's gates.
   check-workflow-status:
     name: ${{ github.event_name == 'pull_request' && 'Check pull request workflow status job' || 'Check workflow status job' }}
     runs-on: ubuntu-latest
-    needs: [changes, validate, smoke-build]
+    needs: [changes, validate, smoke-build, frontend]
     if: always()
     steps:
       - name: Check workflow results step
@@ -108,5 +146,9 @@ jobs:
           done
           if [[ "${{ needs.smoke-build.result }}" != "success" && "${{ needs.smoke-build.result }}" != "skipped" ]]; then
             echo "::error::Job 'smoke-build' did not succeed (${{ needs.smoke-build.result }})."
+            exit 1
+          fi
+          if [[ "${{ needs.frontend.result }}" != "success" && "${{ needs.frontend.result }}" != "skipped" ]]; then
+            echo "::error::Job 'frontend' did not succeed (${{ needs.frontend.result }})."
             exit 1
           fi
