@@ -63,6 +63,7 @@ MAX_DISTANCE = 0.3
 # Features the run does not need and would only slow down on a CPU.
 DISABLED_FEATURES = (("machineLearning", "clip"), ("machineLearning", "ocr"), ("machineLearning", "duplicateDetection"))
 IDLE_POLLS = 4
+DATABASE_TESTS = ("tests/test_postgres_source.py",)
 FACE_QUEUES = ("faceDetection", "facialRecognition")
 UPLOAD_WORKERS = 4
 
@@ -234,6 +235,7 @@ class Library:
     assets: dict[str, str] = field(default_factory=lambda: {})
     identities: dict[str, dict[str, Any]] = field(default_factory=lambda: {})
     portraits: dict[str, str] = field(default_factory=lambda: {})
+    owner_id: str = ""
 
 
 class Immich:
@@ -416,6 +418,7 @@ def run_suite(library: Library, pytest_args: list[str], state_path: Path, timeou
                 "min_faces": library.min_faces,
                 "assets": library.assets,
                 "portraits": library.portraits,
+                "owner_id": library.owner_id,
                 "key_permissions": TOOL_KEY_PERMISSIONS,
                 "identities": library.identities,
             },
@@ -445,7 +448,13 @@ def run_suite(library: Library, pytest_args: list[str], state_path: Path, timeou
         *pytest_args,
     ]
     log(f"pytest: {' '.join(command[3:])}")
-    return subprocess.run(command, cwd=ROOT, env=env, timeout=timeout, check=False).returncode
+    code = subprocess.run(command, cwd=ROOT, env=env, timeout=timeout, check=False).returncode
+    # The database-gated tests of the ordinary suite create and drop a schema of their own in this database.
+    # They read only their own schema, so the Tier 2 tests that changed the library do not affect them.
+    gated = [sys.executable, "-m", "pytest", *DATABASE_TESTS, "--no-cov", "-p", "no:cacheprovider", *pytest_args]
+    log(f"pytest: {' '.join(gated[3:])}")
+    gated_code = subprocess.run(gated, cwd=ROOT, env=env, timeout=timeout, check=False).returncode
+    return code or gated_code
 
 
 @dataclass
@@ -493,6 +502,7 @@ def one_run(
         if reported != spec.reported:
             raise HarnessError(f"the server reports {reported}, not {spec.reported}")
         library = Library(spec, min_faces, immich_url, database_url, create_tool_key(immich))
+        library.owner_id = str(immich.get("/api/users/me")["id"])
         library.assets = upload_corpus(immich, corpus, paths)
         log(f"uploaded {len(library.assets)} images")
         drain = Drain(immich, connect, len(library.assets))

@@ -4,27 +4,31 @@ These tests change the library, so they run after the read-only ones (pytest ord
 """
 
 import time
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import pytest
-from conftest import Tier2
-from sql_source import SqlFaceSource
+from conftest import Tier2, portrait_people
 
 from immich_people_merge import state
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager
+from immich_people_merge.postgres_source import PostgresSource
 from immich_people_merge.workbench import Workbench
 
 WAIT_SECONDS = 120.0
 
 
 @pytest.fixture
-def manager(tier2: Tier2, tmp_path: Path) -> MergeManager:
-    workbench = Workbench(SqlFaceSource(tier2.database_url))
-    assert workbench.load().state == "ready"
+def workbench(tier2: Tier2) -> Workbench:
+    loaded = Workbench(PostgresSource(tier2.database_url, tier2.owner_id))
+    assert loaded.load().state == "ready"
+    return loaded
+
+
+@pytest.fixture
+def manager(tier2: Tier2, tmp_path: Path, workbench: Workbench) -> MergeManager:
     permissions = tier2.key_permissions
     return MergeManager(
         workbench,
@@ -51,28 +55,8 @@ def finished(manager: MergeManager, run_id: str) -> dict[str, Any]:
     pytest.fail(f"the run did not finish within {WAIT_SECONDS:.0f}s: {document}")
 
 
-def portrait_people(db: psycopg.Connection[Any], tier2: Tier2) -> dict[str, set[str]]:
-    """Each identity's people that hold faces from its single-person portraits and from no other photo."""
-    key_of = {asset: key for key, asset in tier2.assets.items()}
-    with db.cursor() as cur:
-        cur.execute(
-            'SELECT "assetId"::text, "personGroupId"::text FROM asset_face '
-            'WHERE "deletedAt" IS NULL AND "personGroupId" IS NOT NULL'
-        )
-        rows = cur.fetchall()
-    owners: dict[str, set[str | None]] = defaultdict(set)
-    for asset_id, person_id in rows:
-        owners[str(person_id)].add(tier2.portraits.get(key_of[str(asset_id)]))
-    pure: dict[str, set[str]] = defaultdict(set)
-    for person_id, identities in owners.items():
-        if len(identities) == 1 and None not in identities:
-            (identity,) = identities
-            pure[str(identity)].add(person_id)
-    return pure
-
-
 def test_a_real_merge_moves_every_face_and_writes_the_journal(
-    manager: MergeManager, db: psycopg.Connection[Any], tier2: Tier2, tmp_path: Path
+    manager: MergeManager, workbench: Workbench, db: psycopg.Connection[Any], tier2: Tier2, tmp_path: Path
 ) -> None:
     pure = portrait_people(db, tier2)
     candidates = [
@@ -96,6 +80,11 @@ def test_a_real_merge_moves_every_face_and_writes_the_journal(
     assert row is not None
     assert (row["outcome"], row["mode"], row["anchor_id"]) == ("completed", "live", anchor)
     assert sorted(item["id"] for item in row["results"]["merged"]) == sources
+    # The refresh a new Workbench read shows what the next real read of Immich shows.
+    workbench.refresh()
+    view = workbench.merge_view([anchor, *sources], [])
+    assert set(view.people) == {anchor}
+    assert len(view.people[anchor].face_ids) == expected_faces
     with db.cursor() as cur:
         cur.execute('SELECT count(*) FROM person WHERE "personGroupId" = ANY(%s::uuid[])', (sources,))
         assert cur.fetchone() == (0,), f"{label}: a merged person still exists"

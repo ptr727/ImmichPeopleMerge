@@ -13,6 +13,7 @@ Every test here is marked `tier2` and is skipped unless the driver's environment
 
 import json
 import os
+from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,6 +69,11 @@ class Tier2:
         return cast("dict[str, dict[str, Any]]", self.state["identities"])
 
     @property
+    def owner_id(self) -> str:
+        """The admin's user id, the owner the Postgres source reads for."""
+        return str(self.state["owner_id"])
+
+    @property
     def portraits(self) -> dict[str, str]:
         """Each single-person portrait's image key, mapped to the identity it shows."""
         return cast("dict[str, str]", self.state["portraits"])
@@ -113,3 +119,23 @@ def client(tier2: Tier2) -> Iterator[ImmichClient]:
 def db(tier2: Tier2) -> Iterator[psycopg.Connection[Any]]:
     with psycopg.connect(tier2.database_url, autocommit=True) as conn:
         yield conn
+
+
+def portrait_people(db: psycopg.Connection[Any], tier2: Tier2) -> dict[str, set[str]]:
+    """Each identity's people that hold faces from its single-person portraits and from no other photo."""
+    key_of = {asset: key for key, asset in tier2.assets.items()}
+    with db.cursor() as cur:
+        cur.execute(
+            'SELECT "assetId"::text, "personGroupId"::text FROM asset_face '
+            'WHERE "deletedAt" IS NULL AND "personGroupId" IS NOT NULL'
+        )
+        rows = cur.fetchall()
+    owners: dict[str, set[str | None]] = defaultdict(set)
+    for asset_id, person_id in rows:
+        owners[str(person_id)].add(tier2.portraits.get(key_of[str(asset_id)]))
+    pure: dict[str, set[str]] = defaultdict(set)
+    for person_id, identities in owners.items():
+        if len(identities) == 1 and None not in identities:
+            (identity,) = identities
+            pure[str(identity)].add(person_id)
+    return pure
