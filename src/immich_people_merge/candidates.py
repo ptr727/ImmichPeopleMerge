@@ -17,9 +17,11 @@ from immich_people_merge.face_store import LOOSE, FaceStore, PersonRecord
 
 IndexArray = NDArray[np.intp]
 
-# Absorbs float32 rounding in the exemplar filter. The distance slack is in Euclidean units. The dot slack is in
-# cosine units and is added to each radius as well as to the threshold: a dot rounds to 1.0 for faces about 2e-4
-# apart, and sqrt turns that lost 1e-7 into a radius of exactly 0 where the true value is not.
+# Absorbs float32 rounding in the exemplar filter.
+# The distance slack is in Euclidean units.
+# The dot slack is in cosine units and is added to each radius as well as to the threshold.
+# A dot rounds to 1.0 for faces about 2e-4 apart.
+# Then sqrt turns that lost 1e-7 into a radius of exactly 0 where the true value is not.
 EUCLIDEAN_EPSILON = 1e-4
 DOT_SLACK = 1e-5
 
@@ -55,7 +57,8 @@ class Candidate:
     in_cap_count: int
     photo_date: datetime
     co_occurrence: int
-    # Best distance of each in-cap face, ascending, rounded to 4 decimals. Its length is `in_cap_count`.
+    # Best distance of each in-cap face, ascending, rounded to 4 decimals.
+    # Its length is `in_cap_count`.
     in_cap_distances: tuple[float, ...]
     # Distinct named people, other than the anchor and the candidate, on any photo holding one of its faces.
     known_companions: int
@@ -146,10 +149,10 @@ class CandidateEngine:
     def _prune(self, anchor_rows: IndexArray, candidate_rows: IndexArray, euclidean_cap: float) -> IndexArray:
         """Keep every candidate face that could be within the cap of some anchor face.
 
-        By the triangle inequality a face c within the cap of anchor face a, where a is assigned to exemplar x,
-        satisfies e(c, x) <= e_cap + e(a, x) <= e_cap + r_x. So testing each candidate against the exemplars
-        and their radii never drops a face that is within the cap, and the exact pass over the survivors
-        makes the result exact.
+        Take a face c within the cap of anchor face a, where a is assigned to exemplar x.
+        By the triangle inequality, e(c, x) <= e_cap + e(a, x) <= e_cap + r_x. So testing each candidate
+        against the exemplars and their radii never drops a face that is within the cap.
+        The exact pass over the survivors then makes the result exact.
         """
         anchors = self._store.embeddings[anchor_rows]
         count = min(self._max_exemplars, anchors.shape[0])

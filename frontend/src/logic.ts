@@ -45,7 +45,8 @@ export function filterCandidates(candidates: readonly Candidate[], filters: Filt
   );
 }
 
-// How many of a candidate's in-cap faces lie at or below the slider value. The distances ascend, so a binary search finds it.
+// How many of a candidate's in-cap faces lie at or below the slider value.
+// The distances ascend, so a binary search finds it.
 export function matchingCount(candidate: Candidate, maxDistance: number): number {
   const distances = candidate.in_cap_distances;
   const limit = maxDistance + 1e-9;
@@ -59,7 +60,8 @@ export function matchingCount(candidate: Candidate, maxDistance: number): number
   return low;
 }
 
-// What a card's footer shows for the active sort: the value it orders by. Distance has its own badge, so it shows nothing.
+// What a card's footer shows for the active sort: the value it orders by.
+// Distance has its own badge, so it shows nothing.
 export function sortLabel(candidate: Candidate, sort: SortKey, maxDistance: number): string | null {
   if (sort === "matching") return `${matchingCount(candidate, maxDistance)} matching`;
   if (sort === "companions") return `${candidate.known_companions} known`;
@@ -69,7 +71,8 @@ export function sortLabel(candidate: Candidate, sort: SortKey, maxDistance: numb
 }
 
 // Ties break on best distance, then id, so the order is stable across renders.
-// Only the matching sort reads maxDistance. It sorts by counts computed once per call, so a slider step stays cheap.
+// Only the matching sort reads maxDistance.
+// It sorts by counts computed once per call, so a slider step stays cheap.
 export function sortCandidates(candidates: readonly Candidate[], sort: SortKey, maxDistance = Number.POSITIVE_INFINITY): Candidate[] {
   const byDistance = (a: Candidate, b: Candidate) => a.best_distance - b.best_distance;
   const finish = (a: Candidate, b: Candidate) => a.id.localeCompare(b.id);
@@ -134,7 +137,7 @@ export function stretchedSize(width: number, cardSize: number, gap: number, colu
 
 export type MoveKey = "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown";
 
-// Up and down keep the column and step over band headers into the neighbouring band, clamping at the ends.
+// Up and down keep the column and step over band headers into the neighboring band, clamping at the ends.
 export function moveFocus(rows: readonly Row[], count: number, index: number, key: MoveKey): number {
   if (count === 0) return -1;
   if (index < 0) return 0;
@@ -301,7 +304,7 @@ export function boxRect(box: readonly [number, number, number, number], imageWid
   };
 }
 
-// Scales so the face fills about 0.4 of the viewport's short side (at most 12x, at least 1x), and centres it.
+// Scales so the face fills about 0.4 of the viewport's short side (at most 12x, at least 1x), and centers it.
 export function zoomTransform(
   viewport: { width: number; height: number },
   shown: Rect,
@@ -313,7 +316,7 @@ export function zoomTransform(
   const cy = face.y + face.h / 2;
   const axis = (view: number, origin: number, length: number, centre: number) => {
     const scaled = length * scale;
-    // A photo larger than the viewport never leaves an empty margin, and a smaller one stays centred.
+    // A photo larger than the viewport never leaves an empty margin, and a smaller one stays centered.
     if (scaled <= view) return (view - scaled) / 2 - origin;
     const wanted = view / 2 - origin - (centre - origin) * scale;
     return Math.min(-origin, Math.max(view - scaled - origin, wanted));

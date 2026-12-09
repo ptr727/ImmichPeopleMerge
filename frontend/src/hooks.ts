@@ -74,7 +74,8 @@ export function useStore(): StoreState {
       });
   }, []);
 
-  // The server may already have the refresh. Cancelling only stops waiting for its answer, and the poll reports the state.
+  // The server may already have the refresh.
+  // Cancelling only stops waiting for its answer, and the poll reports the state.
   const cancelRefresh = useCallback(() => {
     refreshAbort.current?.abort();
     refreshAbort.current = null;
@@ -103,7 +104,8 @@ export interface CandidatesState {
   retry: () => void;
 }
 
-// One request per anchor, never refetched by the controls. The previous result stays until its replacement arrives.
+// One request per anchor, never refetched by the controls.
+// The previous result stays until its replacement arrives.
 export function useCandidates(anchor: string | null): CandidatesState {
   const [state, setState] = useState<{ data: CandidatesResponse | null; error: string | null; settled: string | null }>({
     data: null,
@@ -278,7 +280,8 @@ export interface PeopleListing {
   ensure: (first: number, last: number, ahead?: number) => void;
 }
 
-// A listing for one query, loaded page by page. A new query starts over, and its first page gives the total.
+// A listing for one query, loaded page by page.
+// A new query starts over, and its first page gives the total.
 export function usePeople(query: PeopleQuery, epoch = 0): PeopleListing {
   const key = `${queryKey(query)}#${epoch}`;
   const [state, setState] = useState<Listing>(() => emptyListing(""));
@@ -331,7 +334,8 @@ export function usePeople(query: PeopleQuery, epoch = 0): PeopleListing {
   return { total, pages, error: current.error, ensure };
 }
 
-// Polls a run's state until the caller passes null, and stops with the component. A failed poll is reported and retried.
+// Polls a run's state until the caller passes null, and stops with the component.
+// A failed poll is reported and retried.
 export function useMergePolling(runId: string | null, onState: (run: MergeRun) => void): string | null {
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {

@@ -180,7 +180,7 @@ def test_new_faces_are_appended_into_spare_rows_with_assets_deduplicated() -> No
     full = build_database(8)
     expected = full.embeddings[5] / np.linalg.norm(full.embeddings[5])
     assert np.allclose(store.embeddings[5], expected)
-    # f3 shares asset a1 with f2, and f4 and f5 share a2, so only a2 is new.
+    # Face f3 shares asset a1 with f2, and f4 and f5 share a2, so only a2 is new.
     assert [asset.id for asset in store.assets] == ["a0", "a1", "a2"]
     assert [store.assets[int(row)].id for row in store.face_asset] == ["a0", "a0", "a1", "a1", "a2", "a2"]
     assert store.boxes[4].tolist() == [4, 5, 6, 7]

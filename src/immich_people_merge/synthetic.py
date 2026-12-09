@@ -1,7 +1,7 @@
 """A deterministic synthetic face corpus with known ground truth.
 
 Vectors are built as v = normalize(sqrt(1 - t) * base + sqrt(t) * u) with u a fresh random unit vector. In high
-dimension u is nearly orthogonal to base, so d(v, base) is about 1 - sqrt(1 - t) and two vectors built from one base
+dimension u is nearly orthogonal to base. So d(v, base) is about 1 - sqrt(1 - t), and two vectors built from one base
 are about t apart. Identities are random unit centers, which sit about 1 apart. Each identity has several appearance
 modes around its center and faces around its modes. A look-alike identity reuses its partner's modes at a confusing
 distance.
@@ -38,7 +38,8 @@ class SyntheticConfig:
     dim: int = 256
     n_identities: int = 30
     total_faces: int = 600
-    # Sizes of the first identities, for a corpus that needs known big anchors. Each is one person plus strays.
+    # Sizes of the first identities, for a corpus that needs known big anchors.
+    # Each is one person plus strays.
     anchor_sizes: tuple[int, ...] = ()
     anchor_stray_fraction: float = 0.12
     min_identity_faces: int = 6
@@ -82,7 +83,7 @@ def large(seed: int = 0) -> Corpus:
     """About 350,000 faces shaped like a real library, for performance.
 
     It has two anchor identities of 40,000 and 2,200 faces, each one person of about 35,000 and 1,900 faces plus
-    strays, then a long tail of small identities split mostly into one-face people, and about 1,600 loose faces.
+    strays. Then comes a long tail of small identities split mostly into one-face people, and about 1,600 loose faces.
     """
     config = SyntheticConfig(
         seed=seed,

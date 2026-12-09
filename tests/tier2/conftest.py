@@ -1,7 +1,7 @@
 """Fixtures for the Tier 2 suite, which runs against a real Immich prepared by scripts/tier2.py.
 
-Every test here is marked `tier2` and is skipped unless the driver's environment is present, so an ordinary
-`pytest` run stays fast and never needs Docker. The driver passes everything by environment:
+Every test here is marked `tier2` and is skipped unless the driver's environment is present. An ordinary
+`pytest` run therefore stays fast and never needs Docker. The driver passes everything by environment:
 
 - PEOPLEMERGE_TEST_IMMICH_URL: the server's base URL
 - PEOPLEMERGE_TEST_API_KEY: the key holding the permissions the tool needs

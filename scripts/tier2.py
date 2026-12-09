@@ -1,8 +1,9 @@
 """Run the Tier 2 suite against a disposable real Immich.
 
 Run it as `uv run python scripts/tier2.py`. For each Immich version and each minimum-recognized-faces setting, it
-starts an isolated Compose project, prepares a library from the public-domain corpus, runs `pytest -m tier2`
-against it, and removes the project with `down -v`. A project name is unique per run and every Compose command
+starts an isolated Compose project and prepares a library from the public-domain corpus. It then runs
+`pytest -m tier2` against it and removes the project with `down -v`.
+A project name is unique per run and every Compose command
 names it, so no other container, network, or volume is ever touched.
 
 Every wait is bounded and ends in one of three outcomes: met, timed out, or the check itself failing.
@@ -91,8 +92,8 @@ def log(message: str) -> None:
 def wait_until(what: str, check: Callable[[], bool], timeout: float, interval: float = 2.0) -> None:
     """Poll a check until it holds, the bound passes, or it raises CheckFailed; report which, and raise unless met.
 
-    A connection that is not up yet counts as the condition not holding, so a check returns False or lets
-    httpx.TransportError and psycopg.OperationalError out for that. Any other failure reaches the caller as it is.
+    A connection that is not up yet counts as the condition not holding. A check returns False, or lets
+    httpx.TransportError and psycopg.OperationalError out, for that. Any other failure reaches the caller as it is.
     """
     started = time.monotonic()
     deadline = started + timeout

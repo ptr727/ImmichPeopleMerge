@@ -32,9 +32,11 @@ export interface MergeModeInfo {
   dryRun: boolean;
   // Why the run is a dry run, else null.
   reason: string | null;
-  // Whether a live run can assign loose faces. A dry run needs no permission.
+  // Whether a live run can assign loose faces.
+  // A dry run needs no permission.
   canAssignFaces: boolean;
-  // Why a live merge is refused, else null. A dry run is never blocked, since it sends nothing to Immich.
+  // Why a live merge is refused, else null.
+  // A dry run is never blocked, since it sends nothing to Immich.
   blocked: string | null;
 }
 
@@ -60,7 +62,8 @@ export function mergeMode(status: Status): MergeModeInfo {
   return { dryRun, reason, canAssignFaces: dryRun || permissions === null || grants(permissions, "face.update"), blocked };
 }
 
-// The button text. Loose faces the key cannot assign are not part of what it promises.
+// The button text.
+// Loose faces the key cannot assign are not part of what it promises.
 export function confirmLabel(mode: MergeModeInfo, chosen: readonly Candidate[]): string {
   if (mode.dryRun) return "Simulate merge";
   const { people, faces } = split(chosen);
@@ -231,7 +234,8 @@ export function bannerText(run: MergeRun, anchorName: string): string {
   return `${simulated ? "Simulated: " : ""}${lead}: ${progress} ${simulated ? "simulated" : "merged"}`;
 }
 
-// A live run moved ids, so the merged ones leave the selection. A dry run moved nothing and keeps it.
+// A live run moved ids, so the merged ones leave the selection.
+// A dry run moved nothing and keeps it.
 export function pruneMerged(selected: ReadonlySet<string>, run: MergeRun): Set<string> {
   const next = new Set(selected);
   if (run.mode !== "live") return next;
