@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 MIGRATIONS: list[str] = [
     """
@@ -178,3 +178,31 @@ def get_merge(config_dir: Path, journal_id: int) -> dict[str, Any] | None:
     with closing(open_state(config_dir)) as conn:
         row = conn.execute(f"SELECT {_MERGE_COLUMNS} FROM merge_journal WHERE id = ?", (journal_id,)).fetchone()
     return None if row is None else _merge_row(row)
+
+
+def get_merge_people(config_dir: Path, journal_id: int) -> list[dict[str, Any]]:
+    """Return the name and feature face id each person had when the run was confirmed, from the journal payload.
+
+    An absent row, a payload that is not JSON, or a payload with no people list answers an empty list.
+    """
+    with closing(open_state(config_dir)) as conn:
+        row = conn.execute("SELECT payload_json FROM merge_journal WHERE id = ?", (journal_id,)).fetchone()
+    if row is None or not row[0]:
+        return []
+    try:
+        payload: Any = json.loads(row[0])
+    except ValueError:
+        return []
+    listed: Any = cast("dict[str, Any]", payload).get("people") if isinstance(payload, dict) else None
+    if not isinstance(listed, list):
+        return []
+    found: list[dict[str, Any]] = []
+    for entry in listed:  # pyright: ignore[reportUnknownVariableType]
+        if not isinstance(entry, dict):
+            continue
+        item = cast("dict[str, Any]", entry)
+        if isinstance(item.get("id"), str):
+            found.append(
+                {"id": item["id"], "name": item.get("name") or None, "feature_face_id": item.get("feature_face_id")}
+            )
+    return found

@@ -210,6 +210,7 @@ class MergeRun:
             "outcome": outcome,
             "anchor_id": self._anchor_id,
             **self.results(),
+            "people": _people_summary(self._people),
             "started_at": self._started_at,
             "finished_at": finished,
         }
@@ -526,7 +527,7 @@ class MergeManager:
         if run is not None:
             return run.snapshot()
         row = state.get_merge(self._env.config_dir, journal_id)
-        return None if row is None else _journal_document(row)
+        return None if row is None else _journal_document(row, state.get_merge_people(self._env.config_dir, journal_id))
 
     def stop(self, run_id: str) -> dict[str, Any] | None:
         """Ask a running run to stop after its current chunk; answer its document, or None for an unknown id."""
@@ -542,10 +543,18 @@ class MergeManager:
 
     def history(self, limit: int) -> list[dict[str, Any]]:
         """Journal rows newest first, each as a state document."""
-        return [_journal_document(row) for row in state.list_merges(self._env.config_dir, limit)]
+        return [_journal_document(row, None) for row in state.list_merges(self._env.config_dir, limit)]
 
 
-def _journal_document(row: dict[str, Any]) -> dict[str, Any]:
+def _people_summary(people: Sequence[MergePerson]) -> list[dict[str, Any]]:
+    """The name and feature face of each person in a run, which a report reads once the person has merged away."""
+    return [
+        {"id": person.id, "name": person.name or None, "feature_face_id": person.feature_face_id} for person in people
+    ]
+
+
+def _journal_document(row: dict[str, Any], people: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """A journal row as a state document; `people` is None for a history listing, which leaves it out."""
     results: dict[str, Any] = row["results"]
     return {
         "run_id": str(row["journal_id"]),
@@ -563,6 +572,7 @@ def _journal_document(row: dict[str, Any]) -> dict[str, Any]:
         "error": results.get("error"),
         "started_at": row["created_at"],
         "finished_at": row["finished_at"],
+        **({} if people is None else {"people": people}),
     }
 
 

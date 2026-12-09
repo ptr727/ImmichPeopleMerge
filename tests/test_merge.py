@@ -18,7 +18,7 @@ from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.merge import ApiExecutor, DryRunExecutor, _unmerged
-from immich_people_merge.state import get_merge, interrupt_open_merges, list_merges, start_merge
+from immich_people_merge.state import finish_merge, get_merge, interrupt_open_merges, list_merges, start_merge
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
 
@@ -452,13 +452,51 @@ def test_an_older_run_is_served_from_the_journal(tmp_path: Path, corpus: Corpus)
     assert again.get(f"/api/merge/{document['run_id']}").json() == document
 
 
+def test_a_finished_run_serves_each_persons_name_and_feature_face_from_the_journal(
+    tmp_path: Path, corpus: Corpus
+) -> None:
+    config = tmp_path / "cfg"
+    named, unnamed, faceless = "n" * 8, "u" * 8, "f" * 8
+    payload = {
+        "people": [
+            {"id": named, "name": "Ada Example", "feature_face_id": "face-1", "face_ids": []},
+            {"id": unnamed, "name": "", "feature_face_id": "face-2", "face_ids": []},
+            {"id": faceless, "name": "Grace Example", "feature_face_id": None, "face_ids": []},
+        ]
+    }
+    merged = [{"id": item, "kind": "person"} for item in (named, unnamed, faceless)]
+    journal_id, _ = start_merge(config, "a" * 8, payload, "live", {})
+    finish_merge(config, journal_id, "complete", {"merged": merged})
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    document = client.get(f"/api/merge/{journal_id}").json()
+    assert document["people"] == [
+        {"id": named, "name": "Ada Example", "feature_face_id": "face-1"},
+        {"id": unnamed, "name": None, "feature_face_id": "face-2"},
+        {"id": faceless, "name": "Grace Example", "feature_face_id": None},
+    ]
+    assert all("people" not in row for row in client.get("/api/merges").json())
+
+
+def test_a_run_with_no_readable_payload_serves_no_people(tmp_path: Path, corpus: Corpus) -> None:
+    config = tmp_path / "cfg"
+    journal_id, _ = start_merge(config, "a" * 8, {}, "live", {})
+    finish_merge(config, journal_id, "complete", {})
+    client, _ = make_app(tmp_path, library_stub(corpus))
+    assert client.get(f"/api/merge/{journal_id}").json()["people"] == []
+
+
+def test_a_live_run_document_lists_the_people_it_merged(live: Live) -> None:
+    document = live.run(live.sources[:2])
+    assert [item["id"] for item in document["people"]] == live.sources[:2]
+
+
 def test_history_lists_newest_first_without_the_payload(live: Live) -> None:
     first = live.run(live.sources[:2])
     second = live.run(live.sources[2:4])
     rows = live.client.get("/api/merges").json()
     assert [row["run_id"] for row in rows] == [second["run_id"], first["run_id"]]
     assert all("payload" not in row and "payload_json" not in row for row in rows)
-    assert rows[0] == second
+    assert rows[0] == {key: value for key, value in second.items() if key != "people"}
     assert [row["run_id"] for row in live.client.get("/api/merges?limit=1").json()] == [second["run_id"]]
     assert live.client.get("/api/merges?limit=0").status_code == 422
 
