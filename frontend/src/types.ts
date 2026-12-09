@@ -218,6 +218,13 @@ export interface MergeRequest {
   face_ids: string[];
 }
 
+// A person of a run as captured when the run was confirmed, which outlives the person in Immich.
+export interface RunPerson {
+  id: string;
+  name: string | null;
+  feature_face_id: string | null;
+}
+
 // The state document of a merge run, from the live run or from the journal.
 export interface MergeRun {
   run_id: string;
@@ -233,6 +240,8 @@ export interface MergeRun {
   failed: { id: string; kind: MergeKind; error: string }[];
   not_attempted: { id: string; kind: MergeKind; reason: string }[];
   error: string | null;
+  // Absent from the history listing, which leaves the journal payload unread.
+  people?: RunPerson[];
   started_at: string;
   finished_at: string | null;
 }

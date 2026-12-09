@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
-import { MERGE, MERGE_FAIL, SMALL } from "./env";
-import { candidatesOf, cards, countMergePosts, firstPersonId, openWorkbench, people, putSetting, selectCards, setSlider } from "./helpers";
+import { MERGE, MERGE_FAIL, OUT, SMALL } from "./env";
+import { candidatesOf, cards, countMergePosts, firstPersonId, openWorkbench, people, putSetting, selectCards, setSlider, useTheme as routeTheme, type CandidateSummary } from "./helpers";
 
 const dialog = (page: Page) => page.getByTestId("merge-dialog");
 const mergeButton = (page: Page) => page.getByRole("button", { name: /^Merge( |$)/ });
@@ -105,6 +105,51 @@ test.describe("merge flow on the live stub", () => {
     await expect(page.getByTestId("merge-banner")).toContainText("Merged 3 people and 1 face into");
     await expect(page.getByTestId("selected-count")).toHaveText("0 selected");
     for (const id of ids) await expect(page.locator(`[data-candidate-id="${id}"]`)).toHaveCount(0);
+  });
+
+  test("a finished run opened from history shows each merged person's name and thumbnail", async ({ page }) => {
+    // An unnamed person's candidates include its named identity, so the first unnamed anchor with a named candidate serves.
+    let anchor = "";
+    let chosen: CandidateSummary[] = [];
+    for (const person of (await people(MERGE, 50)).filter((item) => !item.name).slice(0, 15)) {
+      const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person");
+      const named = found.filter((candidate) => candidate.name).slice(0, 2);
+      const unnamed = found.filter((candidate) => !candidate.name).slice(0, 1);
+      if (named.length > 0 && unnamed.length > 0) {
+        anchor = person.id;
+        chosen = [...named, ...unnamed];
+        break;
+      }
+    }
+    expect(anchor).not.toBe("");
+    // The run starts through the API, which is what the dialog sends, so the grid's filters cannot hide a chosen card.
+    const started = await fetch(`${MERGE}/api/merge`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ anchor_id: anchor, person_ids: chosen.map((candidate) => candidate.id), face_ids: [] }),
+    });
+    expect(started.status).toBe(202);
+    const { run_id: runId } = (await started.json()) as { run_id: string };
+    await expect
+      .poll(async () => ((await (await fetch(`${MERGE}/api/merge/${runId}`)).json()) as { state: string }).state, { timeout: 30_000 })
+      .toBe("done");
+
+    for (const theme of ["dark", "light"] as const) {
+      const history = await page.context().newPage();
+      await routeTheme(history, theme, { live: true });
+      await history.goto(`${MERGE}/#/status`);
+      await history.getByTestId("recent-merges").getByRole("button").first().click();
+      const report = history.getByTestId("report-merged");
+      await expect(report).toHaveAttribute("data-count", String(chosen.length));
+      for (const candidate of chosen) {
+        const row = report.locator(`[data-item-id="${candidate.id}"]`);
+        await expect(row).toContainText(candidate.name ? candidate.name : "Unnamed person");
+        await expect(row.locator("img")).toHaveAttribute("src", /^\/img\/face\//);
+        await expect.poll(() => row.locator("img").evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
+      }
+      await history.screenshot({ path: `${OUT}/history-report/${theme}.png` });
+      await history.close();
+    }
   });
 
   test("Stop during a slowed run ends it stopped, with the rest not attempted", async ({ page }) => {

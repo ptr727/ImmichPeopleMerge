@@ -11,6 +11,7 @@ import {
   progressText,
   pruneMerged,
   reasonText,
+  reportEntry,
   requestSummary,
   toneOf,
 } from "./merge";
@@ -231,5 +232,24 @@ describe("pruneMerged", () => {
   it("does not change the set it was given", () => {
     pruneMerged(selected, outcome);
     expect(selected.size).toBe(4);
+  });
+});
+
+describe("reportEntry", () => {
+  const recorded = [{ id: "p", name: "Ada Example", feature_face_id: "recorded-face" }];
+
+  it("prefers the grid's candidate, as a live report does", () => {
+    const found = new Map([["p", candidate("p", { name: "Grid Name" })]]);
+    expect(reportEntry("p", "person", found, recorded)).toEqual({ label: "Grid Name", face: "f-p" });
+  });
+
+  it("falls back to the recorded person, then to a bare person", () => {
+    expect(reportEntry("p", "person", new Map(), recorded)).toEqual({ label: "Ada Example", face: "recorded-face" });
+    expect(reportEntry("q", "person", new Map(), recorded)).toEqual({ label: "Person", face: null });
+    expect(reportEntry("p", "person", new Map(), [{ id: "p", name: null, feature_face_id: null }])).toEqual({ label: "Unnamed person", face: null });
+  });
+
+  it("shows a loose face by its own id", () => {
+    expect(reportEntry("f", "face", new Map(), undefined)).toEqual({ label: "Loose face", face: "f" });
   });
 });

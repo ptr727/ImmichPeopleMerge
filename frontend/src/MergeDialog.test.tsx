@@ -17,6 +17,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const person: Candidate = {
@@ -103,5 +104,65 @@ describe("MergeDialog", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" })));
     await waitFor(() => expect(screen.getByTestId("merge-refusal").textContent).toContain("A merge is already running"));
     expect(screen.getByRole("button", { name: "Show the running merge" })).toBeTruthy();
+  });
+
+  describe("a report opened from history", () => {
+    const finished: MergeRun = {
+      ...running,
+      state: "done",
+      outcome: "completed",
+      totals: { people: 3, faces: 0 },
+      done: { people_merged: 3, faces_assigned: 0 },
+      merged: [
+        { id: "aaaaaaaa-1", kind: "person" },
+        { id: "bbbbbbbb-2", kind: "person" },
+        { id: "cccccccc-3", kind: "person" },
+      ],
+      people: [
+        { id: "aaaaaaaa-1", name: "Ada Example", feature_face_id: "face-a" },
+        { id: "bbbbbbbb-2", name: null, feature_face_id: "face-b" },
+        { id: "cccccccc-3", name: "Grace Example", feature_face_id: null },
+      ],
+      finished_at: "2026-01-01T00:01:00+00:00",
+    };
+
+    // jsdom has no layout, so the virtual list sees a zero-height scroller unless the element reports a size.
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(220);
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(400);
+    });
+
+    const rows = () => screen.getAllByTestId("report-item");
+
+    it("shows each person's recorded name and thumbnail, and a placeholder for a person with no feature face", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      render(<MergeDialog confirm={null} initialRun={finished} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      const [ada, unnamed, grace] = rows();
+      expect(ada.textContent).toContain("Ada Example");
+      expect(ada.querySelector("img")?.getAttribute("src")).toBe("/img/face/face-a?s=160");
+      expect(unnamed.textContent).toContain("Unnamed person");
+      expect(unnamed.querySelector("img")?.getAttribute("src")).toBe("/img/face/face-b?s=160");
+      expect(grace.textContent).toContain("Grace Example");
+      expect(grace.querySelector("img")).toBeNull();
+      expect(grace.querySelector("[data-testid=report-placeholder]")).not.toBeNull();
+    });
+
+    it("swaps a thumbnail whose face no longer exists for the placeholder", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      render(<MergeDialog confirm={null} initialRun={finished} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      const image = rows()[0].querySelector("img");
+      expect(image).not.toBeNull();
+      fireEvent.error(image as HTMLImageElement);
+      expect(rows()[0].querySelector("img")).toBeNull();
+      expect(rows()[0].querySelector("[data-testid=report-placeholder]")).not.toBeNull();
+      expect(rows()[0].textContent).toContain("Ada Example");
+    });
+
+    it("keeps the id tail and a placeholder for a run that recorded no people", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      render(<MergeDialog confirm={null} initialRun={{ ...finished, people: undefined }} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      expect(rows()[0].textContent).toContain("Person");
+      expect(rows()[0].querySelector("img")).toBeNull();
+    });
   });
 });

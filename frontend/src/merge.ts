@@ -1,5 +1,5 @@
 import { isNamed } from "./logic";
-import type { Candidate, MergeRequest, MergeRun, Status } from "./types";
+import type { Candidate, MergeRequest, MergeRun, RunPerson, Status } from "./types";
 
 const number = new Intl.NumberFormat("en-US");
 const SHOWN_ITEMS = 5;
@@ -74,6 +74,22 @@ export function shortId(id: string): string {
 export function candidateLabel(candidate: Candidate): string {
   if (candidate.kind === "face") return "Loose face";
   return isNamed(candidate) ? (candidate.name ?? "") : "Unnamed person";
+}
+
+// What a report row shows for an id: the label and the face behind the thumbnail, or null for none.
+// The grid's candidate answers first, as in a live run; the person the run recorded answers when the grid has none.
+export function reportEntry(
+  id: string,
+  kind: "person" | "face",
+  lookup: ReadonlyMap<string, Candidate>,
+  recorded: readonly RunPerson[] | undefined,
+): { label: string; face: string | null } {
+  if (kind === "face") return { label: "Loose face", face: id };
+  const candidate = lookup.get(id);
+  if (candidate) return { label: candidateLabel(candidate), face: candidate.best_face.id };
+  const person = recorded?.find((item) => item.id === id);
+  if (person) return { label: person.name ? person.name : "Unnamed person", face: person.feature_face_id };
+  return { label: "Person", face: null };
 }
 
 export interface MergeWarning {

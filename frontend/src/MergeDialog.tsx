@@ -6,13 +6,13 @@ import { CheckIcon, WarnIcon } from "./icons";
 import { useJson, useMergePolling } from "./hooks";
 import {
   buildRequest,
-  candidateLabel,
   confirmLabel,
   headline,
   isRunning,
   mergeWarnings,
   progressFraction,
   progressText,
+  reportEntry,
   reasonText,
   requestSummary,
   shortId,
@@ -20,7 +20,7 @@ import {
   type MergeModeInfo,
 } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
-import type { Candidate, MergeRun, Person } from "./types";
+import type { Candidate, MergeRun, Person, RunPerson } from "./types";
 
 const number = new Intl.NumberFormat("en-US");
 const ROW = 44;
@@ -184,17 +184,18 @@ interface Item {
   detail: string | null;
 }
 
-function ItemRow({ item, lookup }: { item: Item; lookup: ReadonlyMap<string, Candidate> }) {
-  const candidate = lookup.get(item.id);
-  const face = item.kind === "face" ? item.id : (candidate?.best_face.id ?? null);
-  const label = item.kind === "face" ? "Loose face" : candidate ? candidateLabel(candidate) : "Person";
+function Thumbnail({ face }: { face: string | null }) {
+  const [broken, setBroken] = useState(false);
+  // A face that no longer exists answers 404, and the placeholder stands in for the broken image.
+  if (face === null || broken) return <span className="h-8 w-8 shrink-0 rounded bg-raised ring-1 ring-line" aria-hidden="true" data-testid="report-placeholder" />;
+  return <img src={faceUrl(face, 160)} alt="" width={32} height={32} onError={() => setBroken(true)} className="h-8 w-8 shrink-0 rounded object-cover ring-1 ring-line" />;
+}
+
+function ItemRow({ item, lookup, recorded }: { item: Item; lookup: ReadonlyMap<string, Candidate>; recorded: readonly RunPerson[] | undefined }) {
+  const { label, face } = reportEntry(item.id, item.kind, lookup, recorded);
   return (
     <div className="flex items-center gap-3 px-2" style={{ height: ROW }} data-testid="report-item" data-item-id={item.id}>
-      {face !== null ? (
-        <img src={faceUrl(face, 160)} alt="" width={32} height={32} className="h-8 w-8 shrink-0 rounded object-cover ring-1 ring-line" />
-      ) : (
-        <span className="h-8 w-8 shrink-0 rounded bg-raised ring-1 ring-line" aria-hidden="true" />
-      )}
+      <Thumbnail face={face} />
       <span className="min-w-0 flex-1 truncate">
         <span className="font-medium">{label}</span> <span className="text-xs text-muted">{shortId(item.id)}</span>
       </span>
@@ -203,7 +204,7 @@ function ItemRow({ item, lookup }: { item: Item; lookup: ReadonlyMap<string, Can
   );
 }
 
-function ItemList({ title, items, lookup, testId }: { title: string; items: Item[]; lookup: ReadonlyMap<string, Candidate>; testId: string }) {
+function ItemList({ title, items, lookup, recorded, testId }: { title: string; items: Item[]; lookup: ReadonlyMap<string, Candidate>; recorded: readonly RunPerson[] | undefined; testId: string }) {
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({ count: items.length, getScrollElement: () => scroller, estimateSize: () => ROW, overscan: 6 });
@@ -220,7 +221,7 @@ function ItemList({ title, items, lookup, testId }: { title: string; items: Item
           <div className="relative" style={{ height: virtualizer.getTotalSize() }}>
             {virtualizer.getVirtualItems().map((row) => (
               <div key={row.key} className="absolute inset-x-0" style={{ top: row.start }}>
-                <ItemRow item={items[row.index]} lookup={lookup} />
+                <ItemRow item={items[row.index]} lookup={lookup} recorded={recorded} />
               </div>
             ))}
           </div>
@@ -260,9 +261,9 @@ function Report({ run, lookup, onClose }: { run: MergeRun; lookup: ReadonlyMap<s
           {run.error}
         </p>
       )}
-      <ItemList title="Merged" items={merged} lookup={lookup} testId="report-merged" />
-      <ItemList title="Failed" items={failed} lookup={lookup} testId="report-failed" />
-      <ItemList title="Not attempted" items={notAttempted} lookup={lookup} testId="report-not-attempted" />
+      <ItemList title="Merged" items={merged} lookup={lookup} recorded={run.people} testId="report-merged" />
+      <ItemList title="Failed" items={failed} lookup={lookup} recorded={run.people} testId="report-failed" />
+      <ItemList title="Not attempted" items={notAttempted} lookup={lookup} recorded={run.people} testId="report-not-attempted" />
       <p className="text-xs text-muted" data-testid="report-journal">
         Journal entry {run.journal_id}
       </p>

@@ -466,7 +466,7 @@ def test_a_finished_run_serves_each_persons_name_and_feature_face_from_the_journ
     }
     merged = [{"id": item, "kind": "person"} for item in (named, unnamed, faceless)]
     journal_id, _ = start_merge(config, "a" * 8, payload, "live", {})
-    finish_merge(config, journal_id, "complete", {"merged": merged})
+    finish_merge(config, journal_id, "completed", {"merged": merged})
     client, _ = make_app(tmp_path, library_stub(corpus))
     document = client.get(f"/api/merge/{journal_id}").json()
     assert document["people"] == [
@@ -480,7 +480,7 @@ def test_a_finished_run_serves_each_persons_name_and_feature_face_from_the_journ
 def test_a_run_with_no_readable_payload_serves_no_people(tmp_path: Path, corpus: Corpus) -> None:
     config = tmp_path / "cfg"
     journal_id, _ = start_merge(config, "a" * 8, {}, "live", {})
-    finish_merge(config, journal_id, "complete", {})
+    finish_merge(config, journal_id, "completed", {})
     client, _ = make_app(tmp_path, library_stub(corpus))
     assert client.get(f"/api/merge/{journal_id}").json()["people"] == []
 

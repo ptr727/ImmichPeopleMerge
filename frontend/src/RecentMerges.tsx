@@ -25,6 +25,7 @@ export default function RecentMerges() {
   const [runs, setRuns] = useState<MergeRun[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<MergeRun | null>(null);
+  const [opening, setOpening] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -33,6 +34,22 @@ export default function RecentMerges() {
     });
     return () => controller.abort();
   }, []);
+
+  // The listing leaves out each person's recorded name and face, so the run is read whole before its report opens.
+  const show = (run: MergeRun) => {
+    setOpening(run.run_id);
+    setError(null);
+    getJson<MergeRun>(`/api/merge/${encodeURIComponent(run.run_id)}`).then(
+      (full) => {
+        setOpening(null);
+        setOpen(full);
+      },
+      (failure: unknown) => {
+        setOpening(null);
+        setError(messageOf(failure));
+      },
+    );
+  };
 
   return (
     <div className="md:col-span-2">
@@ -45,7 +62,8 @@ export default function RecentMerges() {
               <li key={run.run_id}>
                 <button
                   type="button"
-                  onClick={() => setOpen(run)}
+                  onClick={() => show(run)}
+                  disabled={opening !== null}
                   className="flex w-full flex-wrap items-center gap-x-4 gap-y-1 rounded px-2 py-2 text-left hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                 >
                   <time dateTime={run.started_at} className="w-44 shrink-0 tabular-nums">

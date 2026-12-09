@@ -871,7 +871,12 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    The not-attempted reasons are `gone`, `assigned_since`, `stopped`, `anchor_gone`, and `earlier_failure`.
    The report dialog opens with one headline per outcome in plain words, the same text for success in both modes with "Simulated" in front in a dry run, in the muted good or attention color with an icon.
    Below it are the three lists, each row with a thumbnail, the name or "Loose face", and a plain-word reason or the error, then the journal id and a Close button.
-   A person that has merged away has no record to read a thumbnail from, so a report opened without the grid that held it shows a blank thumbnail and the id.
+   A person that has merged away has no record in Immich to read a name or a thumbnail from.
+   The journal keeps each person's name and feature face id as captured at confirmation, and `GET /api/merge/{run_id}` returns them as `people`, a list of `{id, name, feature_face_id}` with `name` null for an unnamed person.
+   A live run's state document carries the same list, and the history listing at `GET /api/merges` leaves it out so that the listing reads no payloads.
+   A report row takes its label and thumbnail from the grid's candidate when the grid holds one, as a report of a run started here does, and from `people` otherwise.
+   A report opened from the Status page's history therefore shows the recorded name or "Unnamed person" and the feature face's thumbnail, with the id tail beside them.
+   A person with no feature face id, or whose face no longer exists in Immich, shows the plain placeholder in place of a broken image.
    Closing the report of a run started here refreshes the store, searches again for the anchor, and removes merged ids from the selection after a live run, which keeps failed and not-attempted ids selected.
    A dry run moved nothing, so it keeps the whole selection.
    A banner above the grid then states the result ("Merged 37 people and 12 faces into the anchor", "Simulated: ...", or "Merge stopped: 50 of 120 people merged"), with "View report" and a dismiss button.
