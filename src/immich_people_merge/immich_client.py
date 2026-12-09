@@ -8,7 +8,9 @@ from typing import Any, cast
 
 import httpx
 
-TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+# Reads answer quickly, while a merge or a face reassignment can run for minutes inside Immich.
+READ_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+WRITE_TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=300.0)
 IMAGE_SIZES = ("thumbnail", "preview", "fullsize")
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 MAX_REDIRECTS = 3
@@ -69,16 +71,16 @@ class ImmichClient:
         headers = {"Accept": "application/json"}
         if api_key:
             headers["x-api-key"] = api_key
-        self._http = httpx.Client(base_url=base_url, headers=headers, timeout=TIMEOUT, transport=transport)
+        self._http = httpx.Client(base_url=base_url, headers=headers, timeout=READ_TIMEOUT, transport=transport)
 
     def close(self) -> None:
         """Release the connection pool."""
         self._http.close()
 
-    def _request(self, method: str, path: str, body: object = None) -> Any:
+    def _request(self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT) -> Any:
         try:
-            # httpx sends no body for json=None.
-            response = self._http.request(method, path, json=body)
+            # The httpx library sends no body for json=None.
+            response = self._http.request(method, path, json=body, timeout=timeout)
         except httpx.HTTPError as error:
             raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
         _raise_for_status(response, path)
@@ -139,7 +141,7 @@ class ImmichClient:
     def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
         """Merge every id after the first into the first; the answer lists each id in input order."""
         checked = [check_uuid(item, "person id") for item in ids]
-        result = self._request("POST", "/api/people/merge", {"ids": checked})
+        result = self._request("POST", "/api/people/merge", {"ids": checked}, WRITE_TIMEOUT)
         if not isinstance(result, list):
             raise ImmichError("Immich returned an unexpected body for /api/people/merge")
         answers: list[BulkIdResult] = []
@@ -160,10 +162,12 @@ class ImmichClient:
     def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
         """Put one face on a person. The path names the person and the body names the face."""
         person = check_uuid(person_id, "person id")
-        return self._object("PUT", f"/api/faces/{person}", {"id": check_uuid(face_id, "face id")})
+        return self._object("PUT", f"/api/faces/{person}", {"id": check_uuid(face_id, "face id")}, WRITE_TIMEOUT)
 
-    def _object(self, method: str, path: str, body: object = None) -> dict[str, Any]:
-        result = self._request(method, path, body)
+    def _object(
+        self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT
+    ) -> dict[str, Any]:
+        result = self._request(method, path, body, timeout)
         if not isinstance(result, dict):
             raise ImmichError(f"Immich returned an unexpected body for {path}")
         return cast("dict[str, Any]", result)

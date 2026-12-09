@@ -98,3 +98,24 @@ def test_list_routes_refuse_an_object(call: str) -> None:
 def test_list_routes_skip_non_objects() -> None:
     client = client_for(httpx.MockTransport(lambda _r: httpx.Response(200, json=[{"name": "q"}, 3])))
     assert client.queues() == [{"name": "q"}]
+
+
+def test_writes_get_a_long_read_timeout_and_reads_keep_the_short_one() -> None:
+    timeouts: dict[tuple[str, str], float | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeouts[(request.method, request.url.path)] = request.extensions["timeout"]["read"]
+        if request.url.path == "/api/people/merge":
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"major": 3, "minor": 4, "patch": 2})
+
+    client = client_for(httpx.MockTransport(handler))
+    person, face = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+    client.server_version()
+    client.merge_people([person])
+    client.reassign_face(person, face)
+    assert timeouts == {
+        ("GET", "/api/server/version"): 10.0,
+        ("POST", "/api/people/merge"): 300.0,
+        ("PUT", f"/api/faces/{person}"): 300.0,
+    }

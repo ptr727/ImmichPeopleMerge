@@ -171,6 +171,8 @@ class MergeRun:
         self._error: str | None = None
         # The ids of the write being sent, saved so a crash leaves a record of what may have reached Immich.
         self._in_flight: list[dict[str, str]] = []
+        # The in-flight ids whose write has not been sent, which a failure leaves untouched in Immich.
+        self._unsent: set[str] = set()
         self._settled: set[str] = {item["id"] for item in not_attempted}
 
     @property
@@ -206,7 +208,7 @@ class MergeRun:
         return {
             "run_id": str(self.journal_id),
             "journal_id": self.journal_id,
-            "state": "done" if self._finished.is_set() else "running",
+            "state": "running" if outcome is None else "done",
             "mode": self._mode,
             "outcome": outcome,
             "anchor_id": self._anchor_id,
@@ -216,9 +218,10 @@ class MergeRun:
             "finished_at": finished,
         }
 
-    def _save(self) -> None:
+    def _save(self, flight: list[dict[str, str]] | None = None) -> None:
+        """Write the results with the given in-flight ids, or the current ones."""
         with self._lock:
-            flight = list(self._in_flight)
+            flight = list(self._in_flight) if flight is None else flight
         state.save_merge_results(self._config_dir, self.journal_id, {**self.results(), "in_flight": flight})
 
     def _record(self, bucket: list[dict[str, str]], item_id: str, kind: str, key: str, value: str | None) -> None:
@@ -254,10 +257,14 @@ class MergeRun:
                 self._error = f"{type(error).__name__}: {error}"[:500]
                 flight, self._in_flight = self._in_flight, []
             for item in flight:
-                self._failed_with(item["id"], item["kind"], f"unverified: {error}")
+                with self._lock:
+                    skip = item["id"] in self._settled or item["id"] in self._unsent
+                if not skip:
+                    self._failed_with(item["id"], item["kind"], f"unverified: {error}")
             self._skip_rest(EARLIER_FAILURE)
         with self._lock:
             self._in_flight = []
+            self._unsent = set()
         try:
             finished = state.finish_merge(self._config_dir, self.journal_id, outcome, self.results())
         except Exception as error:  # the journal is the record, so a failure to write it is reported in the document
@@ -281,10 +288,27 @@ class MergeRun:
         if self._stop.is_set():
             raise _Halt("stopped", STOPPED)
 
-    def _require_anchor(self) -> None:
+    def _require_anchor(self, faces: list[str] | None = None) -> dict[str, MergeFace]:
         """Immich makes the first id that passes its access check the target, so a missing anchor is never sent."""
-        if self._anchor_id not in self._workbench.merge_view([self._anchor_id], []).people:
+        view = self._workbench.merge_view([self._anchor_id], faces or [])
+        if self._anchor_id not in view.people:
             raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
+        return view.faces
+
+    def _begin_write(self, items: list[dict[str, str]]) -> None:
+        """Save the ids about to be sent, and only then count them as in flight."""
+        self._save(items)
+        with self._lock:
+            self._in_flight = items
+            self._unsent = {item["id"] for item in items}
+
+    def _mark_sent_all(self) -> None:
+        with self._lock:
+            self._unsent = set()
+
+    def _mark_sent(self, item_id: str) -> None:
+        with self._lock:
+            self._unsent.discard(item_id)
 
     def _execute(self) -> None:
         size = self._chunk_size
@@ -298,14 +322,13 @@ class MergeRun:
         groups = [self._faces[start : start + FACE_GROUP] for start in range(0, len(self._faces), FACE_GROUP)]
         for group in groups:
             self._check_stop()
-            self._require_anchor()
-            self._assign_group(group)
+            current = self._require_anchor([face.id for face in group])
+            self._assign_group(group, current)
 
     def _merge_chunk(self, chunk: list[MergePerson]) -> None:
         ids = [person.id for person in chunk]
-        with self._lock:
-            self._in_flight = [{"id": item, "kind": "person"} for item in ids]
-        self._save()
+        self._begin_write([{"id": item, "kind": "person"} for item in ids])
+        self._mark_sent_all()
         answers: list[BulkIdResult] | None = None
         send_error: str | None = None
         try:
@@ -360,18 +383,27 @@ class MergeRun:
         if failures:
             raise _Halt("failed" if hard else "partial", EARLIER_FAILURE, send_error)
 
-    def _assign_group(self, group: list[MergeFace]) -> None:
-        with self._lock:
-            self._in_flight = [{"id": face.id, "kind": "face"} for face in group]
-        self._save()
+    def _assign_group(self, group: list[MergeFace], current: dict[str, MergeFace]) -> None:
+        loose: list[MergeFace] = []
+        for face in group:
+            if face.id in current and current[face.id].person_id is not None:
+                self._record(self._not_attempted, face.id, "face", "reason", ASSIGNED_SINCE)
+            else:
+                loose.append(face)
+        self._begin_write([{"id": face.id, "kind": "face"} for face in loose])
         sent: list[MergeFace] = []
         send_error: str | None = None
-        for face in group:
+        for face in loose:
+            self._mark_sent(face.id)
             try:
                 self._executor.reassign_face(self._anchor_id, face.id)
             except ImmichError as error:
                 send_error = str(error)
-                self._failed_with(face.id, "face", send_error)
+                if error.status is None:
+                    # A transport error may still have reached Immich, so the re-read decides.
+                    sent.append(face)
+                else:
+                    self._failed_with(face.id, "face", send_error)
                 break
             sent.append(face)
         if self._mode == "dry_run":
@@ -380,6 +412,8 @@ class MergeRun:
         else:
             view = self._workbench.merge_view([self._anchor_id], [face.id for face in sent])
             if self._anchor_id not in view.people:
+                for face in sent:
+                    self._failed_with(face.id, "face", "unverified: the anchor no longer exists")
                 raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
             for face in sent:
                 now = view.faces.get(face.id)
@@ -444,7 +478,7 @@ class MergeManager:
             mode: Mode = "dry_run" if dry_run else "live"
             if mode == "live":
                 permissions = self._env.permissions()
-                if not has_permission(permissions, "person.merge"):
+                if people and not has_permission(permissions, "person.merge"):
                     mode = "dry_run"
                 elif faces and not has_permission(permissions, "face.update"):
                     raise MergeRefused(403, "The API key lacks face.update, which assigning faces needs")
