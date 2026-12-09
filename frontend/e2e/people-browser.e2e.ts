@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { BASE, SMALL } from "./env";
+import { BASE, LARGE, SMALL } from "./env";
 import { cards, chipState, openBrowser, personAction, personCards, pickAnchor } from "./helpers";
 
 interface Candidate {
@@ -171,6 +171,7 @@ test("Change person returns to the browser with its scroll, search, filters, and
 });
 
 test("Matching faces orders by the faces within the slider and follows it", async ({ page }) => {
+  test.skip(LARGE === "", "needs the large stub");
   const anchor = await pickAnchor(BASE, 30);
   const all = await candidatesOf(BASE, anchor);
   await page.goto(`${BASE}/#/?anchor=${anchor}&mode=add`);
@@ -204,6 +205,7 @@ test("Matching faces orders by the faces within the slider and follows it", asyn
 });
 
 test("Known people in photo orders by the companion count, and the card shows it", async ({ page }) => {
+  test.skip(LARGE === "", "needs the large stub");
   const anchor = await pickAnchor(BASE, 30);
   const all = await candidatesOf(BASE, anchor);
   expect(all.some((c) => c.known_companions > 0)).toBe(true);

@@ -28,6 +28,7 @@ async function currentValue(page: Page): Promise<number> {
 }
 
 test("dragging the slider issues no candidate request and never empties the grid", async ({ page }) => {
+  test.skip(LARGE === "", "needs the large stub");
   const anchor = await pickAnchor();
   let candidateRequests = 0;
   const apiDuringDrag: string[] = [];

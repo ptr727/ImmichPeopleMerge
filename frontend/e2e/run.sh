@@ -18,7 +18,7 @@ Usage: frontend/e2e/run.sh [options] [-- playwright args]
 Options:
   --out DIR        where screenshots and traces go, made absolute (default: frontend/test-results)
   --grep PATTERN   run only the tests whose title matches
-  --no-large       skip the large corpus, and with it the scale test
+  --no-large       skip the large corpus, and with it the scale test, the screenshots, and the specs that need its volume
   --no-merge       skip the two live stubs, and with them the merge specs
   --timeout SECS   upper bound for the whole run: build, containers, and tests together (default 1500).
                    The run is stopped and cleaned up when it is exceeded, and the exit status is 124.
