@@ -340,6 +340,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
 6. **Startup checks the schema and the server version.**
    A missing table or column stops the tool, naming it.
    Each release carries the range of Immich versions its Tier 2 suite passed on.
+   The suite has passed on 3.4.2 and `v4.0.0-rc.0`, each at minimum recognized faces 1 and 3.
    On a version outside that range, browsing still works if the schema check passes.
    Merging is off unless `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true` is set (planned), and the UI says why.
 7. **Tier 2 runs against every supported version** (section 8), starting with 3.4.2 and `v4.0.0-rc.0`.
@@ -967,7 +968,9 @@ It is torn down after the run.
   `--version`, `--min-faces`, and the four `--*-timeout` options narrow or bound a run, and arguments after `--` go to pytest.
 - `uv run python scripts/tier2_corpus.py fetch` downloads and verifies the corpus alone.
   Images live in `${XDG_CACHE_HOME:-$HOME/.cache}/immich-people-merge/tier2-corpus`, one file per SHA-256.
-  Wikimedia answers a burst of requests with a ten-minute 429, so the fetch waits out `Retry-After` and a cold cache can take a while.
+  Wikimedia answers a burst of requests with a 429, so the fetch waits out `Retry-After`, and a cold cache can take minutes.
+  The manifest holds 50 images of 9 identities, 45 single-person portraits and 5 group shots, each a United States government work whose Commons file page carries a PD-USGov template.
+  Most URLs name Wikimedia's 1280 pixel rendering of the original, since originals are throttled much harder than renderings.
 - Each run gets a project named `ipm-tier2-<version>-m<minimum faces>-<random>`, with named volumes and ports published on 127.0.0.1 only.
   Every Compose command names that project, so no other container, network, or volume is read or changed.
   `down -v` runs on success, on failure, and on SIGINT, SIGTERM, or SIGHUP, and the driver then lists the project's containers, networks, and volumes to prove none remain.
@@ -979,8 +982,14 @@ It is torn down after the run.
 - The suite is `pytest -m tier2` over `tests/tier2`.
   It is skipped unless the driver's environment is set, so an ordinary `pytest` run never needs Docker.
   The `database_url` and `api_key` fixtures in `tests/tier2/conftest.py` carry `PEOPLEMERGE_TEST_DATABASE_URL` and the tool's key.
-  The Postgres source and the ranking-quality tests read them from there.
-  The suite runs its real merge and loose-face assignment through `MergeManager` and `ApiExecutor` over a test-side database source.
+  The suite builds `PostgresSource` with the admin's user id as the owner, and runs its real merge and loose-face assignment through `MergeManager` and `ApiExecutor`.
+  After the merge, a `Workbench` refresh shows the merged people gone and their faces on the anchor.
+  The driver also runs the database-gated tests of the ordinary suite against the stack, since they read `PEOPLEMERGE_TEST_DATABASE_URL`.
+- The ranking test searches from each named person at the default cap of 0.6 and measures how many of the identity's other people it finds.
+  Measured on both versions, at minimum faces 1 the recall is 0.73 to 0.75 and the precision is 1.0 over 9 identities, with no person of another identity ranked above one of the same identity.
+  At minimum faces 3 few identities keep a second person holding only their own portraits, so the measurement covers one identity.
+  The test asserts only that recall and precision exceed 0.5.
+- A full run of both versions at both settings takes about five minutes on a warm cache, including the server's own start.
 - `.github/workflows/test-immich-tier2.yml` runs one job per version on `workflow_dispatch` and weekly.
 
 ### Tier 3: A Disposable Copy of a Real Library, Dry-Run
@@ -1127,7 +1136,6 @@ No `v4.0.0` tag existed yet.
 - **Box scaling onto real images** in Tier 2, on `preview` and `fullsize`, including rotated and edited assets.
 - **`fullsize` availability** for formats a browser cannot display from `original`.
 - **Immich's known merge race reports** (issues #31871, #29587, #31507) before choosing the chunk size.
-- **Licenses of the Tier 2 images**, one by one.
 - **cp314 aarch64 wheels** for every dependency.
 
 ## 13. README Requirements
