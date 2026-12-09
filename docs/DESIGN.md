@@ -392,6 +392,8 @@ Then it swap-removes the vanished faces, and only then applies the assignments.
 An asset left with no faces stays in the asset list.
 Any change of the face set moves the assignment generation, so the engine's caches invalidate.
 Where the new faces exceed the spare rows, the workbench releases the store and reloads it in the background with the loading state, so two full matrices never coexist.
+The initial load and a reload reconcile the same way: the faces and the assignments are two reads, so faces that appeared or vanished between them are added or removed before the assignments apply.
+Where the new faces exceed the spare rows, the load runs again, at most three times, and then ends in the error state naming the reason.
 The UI shows load progress while the store is not ready.
 
 ### Candidate Engine

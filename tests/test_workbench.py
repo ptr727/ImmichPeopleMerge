@@ -739,3 +739,67 @@ def test_exhausted_capacity_on_a_merge_view_answers_not_ready(corpus: Corpus) ->
     assert caught.value.state == "loading"
     assert bench.wait(10)
     assert bench.merge_view([], [ids[-1]]).faces[ids[-1]].id == ids[-1]
+
+
+class ChangingDuringLoad:
+    """Changes the assignments each time the faces are read, as Immich does while a long COPY runs."""
+
+    def __init__(self, inner: FixtureSource, changes: list[AssignmentSnapshot]) -> None:
+        self.inner = inner
+        self.changes = changes
+        self.face_loads = 0
+
+    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        snapshot = self.inner.load_faces(checkpoint)
+        self.face_loads += 1
+        if self.changes:
+            self.inner.assignments = self.changes.pop(0)
+        return snapshot
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        return self.inner.load_assignments()
+
+
+def test_a_face_added_between_the_two_load_reads_still_loads(corpus: Corpus) -> None:
+    held_back = set(corpus.faces.face_ids[-2:])
+    inner = FixtureSource(corpus.faces, without(corpus.assignments, held_back), spare_rows=2)
+    bench = Workbench(ChangingDuringLoad(inner, [corpus.assignments]))
+    status = bench.load()
+    assert (status.state, status.faces) == ("ready", len(corpus.faces.face_ids))
+    assert status.assignment_generation == 0
+    assert_store_matches_source(bench, inner)
+
+
+def test_a_face_removed_between_the_two_load_reads_still_loads(corpus: Corpus) -> None:
+    gone = set(corpus.faces.face_ids[:2])
+    inner = FixtureSource(corpus.faces, corpus.assignments)
+    bench = Workbench(ChangingDuringLoad(inner, [without(corpus.assignments, gone)]))
+    status = bench.load()
+    assert (status.state, status.faces) == ("ready", len(corpus.faces.face_ids) - 2)
+    assert_store_matches_source(bench, inner)
+
+
+def test_faces_added_beyond_the_spare_rows_run_the_load_again(corpus: Corpus) -> None:
+    held_back = set(corpus.faces.face_ids[-3:])
+    inner = FixtureSource(corpus.faces, without(corpus.assignments, held_back), spare_rows=1)
+    source = ChangingDuringLoad(inner, [corpus.assignments])
+    bench = Workbench(source)
+    status = bench.load()
+    assert (status.state, status.faces) == ("ready", len(corpus.faces.face_ids))
+    assert source.face_loads == 2
+    assert_store_matches_source(bench, inner)
+
+
+def test_a_face_set_that_never_settles_ends_in_the_error_state(corpus: Corpus) -> None:
+    held_back = list(corpus.faces.face_ids[-4:])
+    inner = FixtureSource(corpus.faces, without(corpus.assignments, set(held_back)), spare_rows=0)
+    growing = [without(corpus.assignments, set(held_back[n:])) for n in range(1, 4)]
+    source = ChangingDuringLoad(inner, growing)
+    status = Workbench(source).load()
+    assert status.state == "error"
+    assert status.error is not None
+    assert "kept changing" in status.error
+    assert source.face_loads == 3

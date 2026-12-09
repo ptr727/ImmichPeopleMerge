@@ -5,7 +5,7 @@ FastAPI runs its sync endpoints on a thread pool, so every access to either goes
 """
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, cast
@@ -27,6 +27,8 @@ State = Literal["unconfigured", "loading", "ready", "error", "cancelled"]
 NamedFilter = Literal["named", "unnamed", "all"]
 PeopleSort = Literal["name", "faces"]
 MICROSECOND = np.timedelta64(1, "us")
+# Full loads one load may run when faces keep appearing between its two reads.
+LOAD_ATTEMPTS = 3
 
 
 class NotReady(Exception):  # noqa: N818 - the name is the API's vocabulary for a store that is not ready
@@ -270,12 +272,7 @@ class Workbench:
         with self._lock:
             pass
         try:
-            faces = self._source.load_faces(checkpoint)
-            checkpoint()
-            assignments = self._source.load_assignments()
-            checkpoint()
-            store = FaceStore(faces, assignments)
-            del faces
+            store = self._load_store(checkpoint)
             checkpoint()
             engine = CandidateEngine(store)
             with self._lock:
@@ -290,6 +287,28 @@ class Workbench:
             self._set_state("error", f"{type(error).__name__}: {error}"[:500])
         finally:
             self._settled.set()
+
+    def _load_store(self, checkpoint: Callable[[], None]) -> FaceStore:
+        """Read the faces, then the assignments, and reconcile them: Immich keeps changing between the two reads.
+
+        The store is built with every face loose and no people, then reconciled against the real assignments. Where
+        the faces added since the faces read exceed the spare rows, the whole load runs again, a few times at most.
+        """
+        assert self._source is not None
+        for _ in range(LOAD_ATTEMPTS):
+            faces = self._source.load_faces(checkpoint)
+            checkpoint()
+            store = FaceStore(faces, AssignmentSnapshot([], dict.fromkeys(faces.face_ids)))
+            del faces
+            assignments = self._source.load_assignments()
+            checkpoint()
+            if self._reconcile(store, assignments) is not None:
+                # The provisional assignments are not a change a reader saw, so a fresh store starts at 0.
+                store.assignment_generation = 0
+                return store
+            # The next read starts only after this matrix is freed, so two full matrices never coexist.
+            del store
+        raise RuntimeError(f"The face set kept changing during {LOAD_ATTEMPTS} loads")
 
     def _publish(self, store: FaceStore) -> None:
         """Publish the ready status with counts. Caller holds the lock."""
@@ -356,31 +375,41 @@ class Workbench:
         so two full matrices never coexist; the result is then True and the caller must not use the store.
         """
         assert self._source is not None
-        assignments = self._source.load_assignments()
-        new_ids = store.new_face_ids(assignments)
-        # A store that holds no face has no embedding dimension to adopt new faces into, so it reloads too.
-        if new_ids and (len(new_ids) > store.spare_rows or not store.face_ids):
+        changed = self._reconcile(store, self._source.load_assignments())
+        if changed is None:
             self._release()
             self._begin_background_load()
             return True
-        gone = store.vanished_face_ids(assignments)
-        if new_ids:
-            store.add_faces(self._source.load_faces_by_id(new_ids))
-            # A face that vanished between the two reads is not loaded, so it is left out of the mapping too.
-            missing = [face_id for face_id in new_ids if face_id not in store.face_index]
-            if missing:
-                dropped = set(missing)
-                assignments = AssignmentSnapshot(
-                    assignments.people, {k: v for k, v in assignments.face_person.items() if k not in dropped}
-                )
-        if gone:
-            store.remove_faces(gone)
-        if new_ids or gone:
+        if changed:
             self._index_faces(store)
-        store.apply_assignments(assignments)
         if store.assignment_generation != self._status.assignment_generation:
             self._publish(store)
         return False
+
+    def _reconcile(self, store: FaceStore, assignments: AssignmentSnapshot) -> bool | None:
+        """Bring the store's face set in line with the assignments, then apply them.
+
+        New faces are fetched by id and appended, and a face that vanished before it could be fetched is left out
+        of the mapping. Vanished faces are swap-removed. The result says whether the face set changed, or is None,
+        with the store untouched, where the new faces do not fit the spare rows.
+        """
+        assert self._source is not None
+        new_ids = store.new_face_ids(assignments)
+        # A store that holds no face has no embedding dimension to adopt new faces into, so it cannot take any.
+        if new_ids and (len(new_ids) > store.spare_rows or not store.face_ids):
+            return None
+        gone = store.vanished_face_ids(assignments)
+        if new_ids:
+            store.add_faces(self._source.load_faces_by_id(new_ids))
+            missing = {face_id for face_id in new_ids if face_id not in store.face_index}
+            if missing:
+                assignments = AssignmentSnapshot(
+                    assignments.people, {k: v for k, v in assignments.face_person.items() if k not in missing}
+                )
+        if gone:
+            store.remove_faces(gone)
+        store.apply_assignments(assignments)
+        return bool(new_ids or gone)
 
     def refresh(self) -> StoreStatus:
         """Re-read the person assignments, which change whenever Immich merges people.
