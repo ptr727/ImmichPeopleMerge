@@ -21,9 +21,13 @@ services:
       REDIS_HOSTNAME: redis
     ports:
       - '127.0.0.1::2283'
+    # Immich's own file starts the server beside the database with no wait, so it needs to wait for the health checks.
     depends_on:
-      - redis
-      - database
+      redis:
+        condition: service_healthy
+      database:
+        condition: service_healthy
+    restart: on-failure
     healthcheck:
       disable: false
 
@@ -39,6 +43,7 @@ services:
     image: ${TIER2_REDIS_IMAGE:?TIER2_REDIS_IMAGE is required}
     healthcheck:
       test: redis-cli ping | grep -q PONG || exit 1
+      interval: 3s
 
   database:
     image: ${TIER2_DB_IMAGE:?TIER2_DB_IMAGE is required}
@@ -53,7 +58,8 @@ services:
       - '127.0.0.1::5432'
     shm_size: 128mb
     healthcheck:
-      disable: false
+      test: pg_isready --username postgres --dbname immich
+      interval: 3s
 
 volumes:
   upload:

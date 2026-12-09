@@ -442,6 +442,7 @@ def run_suite(library: Library, pytest_args: list[str], state_path: Path, timeou
         "tests/tier2",
         "-m",
         "tier2",
+        "-rP",
         "--no-cov",
         "-p",
         "no:cacheprovider",

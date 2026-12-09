@@ -116,7 +116,7 @@ def _download(url: str) -> bytes:
             if error.code not in (429, 503) or attempt == MAX_ATTEMPTS:
                 raise
             retry_after = error.headers.get("Retry-After", "")
-            time.sleep(min(120.0, float(retry_after) if retry_after.isdigit() else 10.0 * attempt))
+            time.sleep(min(900.0, float(retry_after) if retry_after.isdigit() else 10.0 * attempt))
         except urllib.error.URLError, TimeoutError:
             if attempt == MAX_ATTEMPTS:
                 raise
