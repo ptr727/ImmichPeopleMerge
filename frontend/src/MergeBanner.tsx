@@ -11,7 +11,7 @@ interface Props {
 }
 
 // The line above the grid after a run, kept until it is dismissed or the anchor changes.
-// It names the anchor the run recorded, which a reattached run can hold apart from the anchor that is open.
+// A completed or simulated run's line names the anchor the run recorded, which a reattached run can hold apart from the anchor that is open.
 export default function MergeBanner({ run, onReport, onDismiss }: Props) {
   const anchorName = usePersonName(run.anchor_id);
   const good = toneOf(run) === "good";

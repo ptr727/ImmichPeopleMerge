@@ -124,8 +124,9 @@ function run(anchorId: string, state: MergeRun["state"], personIds: readonly str
   };
 }
 
+// Each answer is a fresh copy, as a parsed response is, so a repeated search yields a new result object.
 const answer = (code: number, body: unknown) =>
-  Promise.resolve({ ok: code >= 200 && code < 300, status: code, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
+  Promise.resolve({ ok: code >= 200 && code < 300, status: code, json: () => Promise.resolve(structuredClone(body)), text: () => Promise.resolve(JSON.stringify(body)) });
 
 interface Server {
   people: Record<string, Person>;
@@ -135,6 +136,8 @@ interface Server {
   current?: MergeRun;
   polled?: MergeRun;
   mergeAnswer?: { code: number; body: unknown };
+  // Store states answered before the ready store, one per read.
+  stores?: StoreStatus[];
 }
 
 function serve(server: Server): { merges: unknown[] } {
@@ -143,7 +146,11 @@ function serve(server: Server): { merges: unknown[] } {
     "fetch",
     vi.fn((url: string, init?: RequestInit) => {
       const path = url.split("?")[0];
-      if (path === "/api/store") return answer(200, store);
+      if (path === "/api/store") {
+        const queued = server.stores?.shift();
+        // A queued state answers a moment later, as a network read does, so the view commits what it set before the store changes.
+        return queued ? new Promise((settle) => setTimeout(settle, 20)).then(() => answer(200, queued)) : answer(200, store);
+      }
       if (path === "/api/refresh") return answer(200, store);
       if (path === "/api/merge" && init?.method === "POST") {
         merges.push(JSON.parse(String(init.body)));
@@ -244,22 +251,27 @@ describe("AnchorView", () => {
     expect(merges[0]).toEqual({ anchor_id: "anchor-a", person_ids: ["c0"], face_ids: [] });
   });
 
-  it("keeps the selection and says so when the store refuses a merge into the open anchor", async () => {
-    const { merges } = serve({
+  it("keeps the selection through a store reload when the store refuses a merge into the open anchor", async () => {
+    const server: Server = {
       people: { "anchor-a": personOf("anchor-a", "Person A") },
       candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
       mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } },
-    });
+    };
+    const { merges } = serve(server);
     window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
     render(<Workbench status={status} />);
     await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
     press("ArrowRight", true);
     press("m");
+    server.stores = [{ ...store, state: "loading" }];
     fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
-    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged. The selection is kept."));
+    await waitFor(() => expect(screen.queryByTestId("candidate-count")).toBeNull());
     expect(merges).toHaveLength(1);
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
-    expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
+
+    // The reload unmounts the view, so only the carry can bring the selection back to the fresh result.
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByTestId("selected-count").textContent).toBe("1 selected"));
+    expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged. The selection is kept.");
   });
 
   it("does not carry a selection to the loading anchor when the store refuses the merge", async () => {
