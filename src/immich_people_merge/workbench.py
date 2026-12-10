@@ -186,11 +186,17 @@ class PersonFaces:
 
 
 class Workbench:
-    """Owns an optional face source, the store built from it, and the engine over the store."""
+    """Owns an optional face source, the store built from it, and the engine over the store.
+
+    `_transition` guards every change to the load state, the cancel flag, and the settled event.
+    So a check of the state and the transition it decides are one step.
+    Where both locks are held, `_transition` is taken after `_lock`.
+    """
 
     def __init__(self, source: FaceSource | None = None, unconfigured_reason: str | None = None) -> None:
         self._source = source
         self._lock = threading.Lock()
+        self._transition = threading.Lock()
         self._settled = threading.Event()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
@@ -219,11 +225,13 @@ class Workbench:
 
     def start(self) -> None:
         """Load on a background thread. Without a source, or while loading, this does nothing."""
-        if self._source is None or self._state in ("loading", "ready"):
-            return
-        self._begin_background_load()
+        with self._transition:
+            if self._source is None or self._state in ("loading", "ready"):
+                return
+            self._begin_background_load()
 
     def _begin_background_load(self) -> None:
+        """Start the load thread with a fresh cancel flag. Caller holds `_transition`."""
         self._set_state("loading", None)
         self._settled.clear()
         self._cancel = threading.Event()
@@ -232,12 +240,13 @@ class Workbench:
 
     def load(self) -> StoreStatus:
         """Load in the calling thread and return the resulting status. A failure becomes the error state."""
-        if self._source is None or self._state in ("loading", "ready"):
-            return self._status
-        self._set_state("loading", None)
-        self._settled.clear()
-        self._cancel = threading.Event()
-        self._load(self._cancel)
+        with self._transition:
+            if self._source is None or self._state in ("loading", "ready"):
+                return self._status
+            self._set_state("loading", None)
+            self._settled.clear()
+            cancel = self._cancel = threading.Event()
+        self._load(cancel)
         return self._status
 
     def cancel(self) -> StoreStatus:
@@ -245,16 +254,18 @@ class Workbench:
 
         The status returned is the current one, which still reads `loading` until the load thread notices.
         """
-        if self._state != "loading":
-            raise NotLoading(self._state)
-        self._cancel.set()
-        return self._status
+        with self._transition:
+            if self._state != "loading":
+                raise NotLoading(self._state)
+            self._cancel.set()
+            return self._status
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until the state is no longer loading; False when the timeout ran out first."""
         return self._settled.wait(timeout)
 
     def _set_state(self, state: State, error: str | None) -> None:
+        """Caller holds `_transition`."""
         self._state = state
         self._error = error
         self._status = StoreStatus(state, error)
@@ -280,12 +291,18 @@ class Workbench:
                 self._store, self._engine = store, engine
                 self._derived_generation = -1
                 self._index_faces(store)
-                self._publish(store)
+                with self._transition:
+                    self._publish(store)
+                    self._settled.set()
         except _Cancelled:
-            self._set_state("cancelled", None)
+            self._settle("cancelled", None)
         except Exception as error:  # any load failure is shown to the user as the error state
-            self._set_state("error", f"{type(error).__name__}: {error}"[:500])
-        finally:
+            self._settle("error", f"{type(error).__name__}: {error}"[:500])
+
+    def _settle(self, state: State, error: str | None) -> None:
+        """End a load in `state`. Settling in the same step keeps a restart's cleared event from being set late."""
+        with self._transition:
+            self._set_state(state, error)
             self._settled.set()
 
     def _load_store(self, checkpoint: Callable[[], None]) -> FaceStore:
@@ -311,7 +328,7 @@ class Workbench:
         raise RuntimeError(f"The face set kept changing during {LOAD_ATTEMPTS} loads")
 
     def _publish(self, store: FaceStore) -> None:
-        """Publish the ready status with counts. Caller holds the lock."""
+        """Publish the ready status with counts. Caller holds `_lock` and `_transition`."""
         self._state, self._error = "ready", None
         self._status = StoreStatus(
             state="ready",
@@ -378,12 +395,14 @@ class Workbench:
         changed = self._reconcile(store, self._source.load_assignments())
         if changed is None:
             self._release()
-            self._begin_background_load()
+            with self._transition:
+                self._begin_background_load()
             return True
         if changed:
             self._index_faces(store)
         if store.assignment_generation != self._status.assignment_generation:
-            self._publish(store)
+            with self._transition:
+                self._publish(store)
         return False
 
     def _reconcile(self, store: FaceStore, assignments: AssignmentSnapshot) -> bool | None:

@@ -1,3 +1,4 @@
+import contextlib
 import itertools
 import threading
 import time
@@ -162,6 +163,44 @@ def test_a_failed_load_can_start_again(corpus: Corpus) -> None:
     broken.start()
     assert broken.wait(10)
     assert broken.status().state == "ready"
+
+
+@pytest.mark.parametrize("restart", [Workbench.start, Workbench.refresh], ids=["start", "refresh"])
+def test_concurrent_restarts_start_one_load(
+    corpus: Corpus, monkeypatch: pytest.MonkeyPatch, restart: Callable[[Workbench], object]
+) -> None:
+    release = threading.Event()
+    source = StepSource(FixtureSource(corpus.faces, corpus.assignments), release)
+    bench = Workbench(FailingSource())
+    assert bench.load().state == "error"
+    bench._source = source  # pyright: ignore[reportPrivateUsage]
+    begin = bench._begin_background_load  # pyright: ignore[reportPrivateUsage]
+    entered: list[str] = []
+    both_in = threading.Barrier(2)
+
+    def held_begin() -> None:
+        """Wait for the other restart, which only an unserialized state check lets in."""
+        entered.append(threading.current_thread().name)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_in.wait(0.5)
+        begin()
+
+    def call() -> None:
+        """Restart, where a refresh that finds the other caller's load already running is refused."""
+        with contextlib.suppress(NotReady):
+            restart(bench)
+
+    monkeypatch.setattr(bench, "_begin_background_load", held_begin)
+    callers = [threading.Thread(target=call) for _ in range(2)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(10)
+    release.set()
+    assert bench.wait(10)
+    assert bench.status().state == "ready"
+    assert len(entered) == 1
+    assert source.calls == ["faces", "assignments"]
 
 
 def test_people_order_named_first_then_by_face_count(corpus: Corpus) -> None:
