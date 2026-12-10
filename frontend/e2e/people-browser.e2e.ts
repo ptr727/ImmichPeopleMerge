@@ -17,13 +17,22 @@ async function candidatesOf(base: string, anchor: string): Promise<Candidate[]> 
   return ((await (await fetch(`${base}/api/candidates?anchor=${anchor}`)).json()) as { candidates: Candidate[] }).candidates;
 }
 
+async function searchFor(page: Page, id: string) {
+  const search = page.getByLabel("Search");
+  const changes = (await search.inputValue()) !== id;
+  const answered = changes
+    ? page.waitForResponse((response) => response.url().includes("/api/people") && new URL(response.url()).searchParams.get("q") === id)
+    : Promise.resolve(null);
+  await search.fill(id);
+  await answered;
+  await expect(personCards(page)).toHaveCount(1);
+  return page.locator(`[data-person-id="${id}"]`);
+}
+
 // Opens the browser, finds one person by id prefix through the search box, and returns that person's card.
 async function findPerson(page: Page, base: string, id: string) {
   await openBrowser(page, base);
-  await page.getByLabel("Search").fill(id);
-  const card = page.locator(`[data-person-id="${id}"]`);
-  await card.waitFor();
-  return card;
+  return searchFor(page, id);
 }
 
 async function setSlider(page: Page, fraction: number): Promise<void> {
@@ -88,7 +97,7 @@ test("each card action opens the workbench on its preset, and the chips stay cha
 
   await page.getByRole("button", { name: "Change person" }).click();
   await expect(page.getByTestId("people-browser")).toBeVisible();
-  await page.getByLabel("Search").fill(anchor);
+  await searchFor(page, anchor);
   await (await personAction(page, anchor, "add")).click();
   await expect(page).toHaveURL(new RegExp(`anchor=${anchor}&mode=add`));
   await cards(page).first().waitFor();
@@ -109,10 +118,16 @@ test("Enter on a card adds faces, and U tags unknown faces", async ({ page }) =>
   expect((await chipState(page)).unnamedOnly).toBe("false");
 
   await page.getByRole("button", { name: "Change person" }).click();
-  await page.getByLabel("Search").fill(anchor);
-  await page.locator(`[data-person-id="${anchor}"]`).focus();
-  await page.keyboard.press("u");
-  await expect(page).toHaveURL(new RegExp(`anchor=${anchor}&mode=unknown`));
+  await expect(page.getByTestId("people-browser")).toBeVisible();
+  const person = await searchFor(page, anchor);
+  const unknownMode = new RegExp(`anchor=${anchor}&mode=unknown`);
+  await expect(async () => {
+    if (unknownMode.test(page.url())) return;
+    await person.focus();
+    await expect(person).toBeFocused({ timeout: 1000 });
+    await page.keyboard.press("u");
+    await expect(page).toHaveURL(unknownMode, { timeout: 1000 });
+  }).toPass({ timeout: 30_000 });
   await cards(page).first().waitFor();
   expect(await chipState(page)).toEqual({ unnamedOnly: "true", kind: "Both" });
 });

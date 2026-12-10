@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 import signal
@@ -19,10 +20,18 @@ pytestmark = pytest.mark.skipif(
 FAKE_DOCKER = """#!/usr/bin/env bash
 echo "$*" >> "$FAKE_DIR/calls"
 case "$1 $2" in
+"ps -a") echo "${FAKE_LEFT:-}" ;;
 "ps "*) echo "$FAKE_CONTAINER" ;;
+"network ls") echo "${FAKE_NETWORK_LEFT:-}" ;;
+"rm -f" | "network rm") [[ -z "${FAKE_RM_FAIL:-}" ]] || exit 1 ;;
 "logs "*) echo "app: up" ;;
 "run --rm")
     touch "$FAKE_DIR/ready"
+    if [[ -n "${FAKE_RUN_IGNORES_TERM:-}" ]]; then
+        trap '' TERM
+        while :; do sleep 1; done
+    fi
+    [[ -z "${FAKE_RUN_EXITS:-}" ]] || exit 0
     exec sleep 60
     ;;
 esac
@@ -49,20 +58,105 @@ def test_a_refused_argument_exits_64(arguments: tuple[str, ...]) -> None:
     assert "run.sh:" in result.stderr
 
 
-@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
-def test_a_signal_cleans_up_then_ends_the_script_by_that_signal(sent: signal.Signals, tmp_path: Path) -> None:
+def wait_for(marker: Path) -> bool:
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        if marker.exists():
+            return True
+        time.sleep(0.05)
+    return marker.exists()
+
+
+def fake_env(tmp_path: Path, **extra: str) -> dict[str, str]:
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    fake_bin.mkdir(exist_ok=True)
     docker = fake_bin / "docker"
     docker.write_text(FAKE_DOCKER)
     docker.chmod(0o755)
-    env = {
+    return {
         **os.environ,
         "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
         "FAKE_DIR": str(tmp_path),
         "FAKE_CONTAINER": "still-listed",
-        "E2E_RUN_BOUNDED": "1",
+        **extra,
     }
+
+
+def run_fake(tmp_path: Path, env: dict[str, str], *args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPT), "--no-build", "--no-large", "--no-merge", "--out", str(tmp_path / "out"), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        preexec_fn=default_signals,
+    )
+
+
+def test_cleanup_attempts_every_removal_and_a_leftover_fails_the_run(tmp_path: Path) -> None:
+    env = fake_env(
+        tmp_path,
+        E2E_RUN_BOUNDED="1",
+        FAKE_RUN_EXITS="1",
+        FAKE_RM_FAIL="1",
+        FAKE_LEFT="ipm-e2e-1-2-small",
+        FAKE_NETWORK_LEFT="ipm-e2e-1-2",
+    )
+    result = run_fake(tmp_path, env)
+    calls = (tmp_path / "calls").read_text()
+    assert result.returncode == 1
+    assert calls.count("rm -f") == 2
+    assert "network rm ipm-e2e-" in calls
+    assert "could not remove container" in result.stderr
+    assert "could not remove network" in result.stderr
+    assert "ipm-e2e-1-2-small" in result.stdout
+    assert "ipm-e2e-1-2\n" in result.stdout + "\n"
+
+
+def test_a_clean_run_with_nothing_left_exits_zero(tmp_path: Path) -> None:
+    result = run_fake(tmp_path, fake_env(tmp_path, E2E_RUN_BOUNDED="1", FAKE_RUN_EXITS="1"))
+    assert result.returncode == 0
+    assert "left over after the run" in result.stdout
+
+
+def test_a_child_that_ignores_term_is_killed_after_the_grace(tmp_path: Path) -> None:
+    env = fake_env(tmp_path, FAKE_RUN_IGNORES_TERM="1", E2E_KILL_GRACE="2")
+    started = time.monotonic()
+    sink = (tmp_path / "sink").open("w")
+    process = subprocess.Popen(
+        [
+            "bash",
+            str(SCRIPT),
+            "--no-build",
+            "--no-large",
+            "--no-merge",
+            "--timeout",
+            "5",
+            "--out",
+            str(tmp_path / "out"),
+        ],
+        env=env,
+        stdout=sink,
+        stderr=sink,
+        start_new_session=True,
+        preexec_fn=default_signals,
+    )
+    try:
+        assert (tmp_path / "ready").exists() or wait_for(tmp_path / "ready")
+        process.wait(timeout=30)
+        assert process.returncode in (137, -signal.SIGKILL)
+        assert time.monotonic() - started < 15
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=10)
+        sink.close()
+
+
+@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_cleans_up_then_ends_the_script_by_that_signal(sent: signal.Signals, tmp_path: Path) -> None:
+    env = fake_env(tmp_path, E2E_RUN_BOUNDED="1")
     process = subprocess.Popen(
         ["bash", str(SCRIPT), "--no-build", "--no-large", "--no-merge", "--out", str(tmp_path / "out")],
         env=env,
