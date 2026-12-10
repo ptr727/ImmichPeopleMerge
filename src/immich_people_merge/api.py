@@ -294,12 +294,6 @@ class MergeBody(BaseModel):
     face_ids: list[str] = []
 
 
-class StopBody(BaseModel):
-    """The empty JSON object a stop request carries, for the same content type guard as the merge request."""
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class _AssetProxy:
     """One proxied asset: the client and its open stream, closed exactly once whether or not the body is read."""
 
@@ -495,7 +489,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
     @app.post("/api/refresh")
-    def refresh() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+    def refresh(_body: EmptyBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         return _status_json(workbench.refresh())
 
     @app.post("/api/merge", status_code=202)
@@ -520,7 +514,7 @@ def create_app(deps: Dependencies) -> FastAPI:
         return document
 
     @app.post("/api/merge/{run_id}/stop")
-    def stop_merge_run(run_id: str, _body: StopBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
+    def stop_merge_run(run_id: str, _body: EmptyBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         document = merges.stop(run_id)
         if document is None:
             raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")

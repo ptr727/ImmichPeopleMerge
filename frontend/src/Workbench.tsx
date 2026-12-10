@@ -3,7 +3,7 @@ import Busy from "./Busy";
 import CandidateGrid, { DENSITIES, GAP, PAD, type Density, type Reveal } from "./CandidateGrid";
 import DistanceSlider from "./DistanceSlider";
 import { Chip, Segmented, chip } from "./controls";
-import { faceUrl, getJson } from "./api";
+import { faceUrl, getJson, postJson } from "./api";
 import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
@@ -81,8 +81,8 @@ const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 // A refresh failure is reported rather than hidden, and the search runs again either way.
 function postRefresh(): Promise<string | null> {
-  return fetch("/api/refresh", { method: "POST" }).then(
-    (response) => (response.ok ? null : `Refresh failed with HTTP ${response.status}`),
+  return postJson("/api/refresh", {}).then(
+    () => null,
     (error: unknown) => (error instanceof Error ? error.message : String(error)),
   );
 }

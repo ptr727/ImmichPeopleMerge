@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { getJson, isAbort, messageOf } from "./api";
+import { ApiError, getJson, isAbort, messageOf, postJson } from "./api";
 import { isCurrentResponse } from "./logic";
 import { PEOPLE_PAGE, missingPages, pagesForRange, peopleUrl, queryKey } from "./people";
 import type { CandidatesResponse, MergeRun, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
@@ -55,11 +55,7 @@ export function useStore(): StoreState {
     refreshAbort.current = controller;
     setRefreshing(true);
     setCancelSent(false);
-    fetch("/api/refresh", { method: "POST", signal: controller.signal })
-      .then((response) => {
-        if (!response.ok) throw new Error(`Refresh failed with HTTP ${response.status}`);
-        return response.json() as Promise<StoreStatus>;
-      })
+    postJson<StoreStatus>("/api/refresh", {}, controller.signal)
       .then(
         (data) => {
           setState({ data, error: null });
@@ -85,12 +81,12 @@ export function useStore(): StoreState {
 
   const cancelLoad = useCallback(() => {
     setCancelSent(true);
-    fetch("/api/store/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
-      .then((response) => {
+    postJson("/api/store/cancel", {})
+      .catch((error: unknown) => {
         // A 409 means the load already ended, which the poll shows.
-        if (!response.ok && response.status !== 409) throw new Error(`Cancel failed with HTTP ${response.status}`);
-      })
-      .catch((error: unknown) => setState((previous) => ({ data: previous.data, error: messageOf(error) })));
+        if (error instanceof ApiError && error.status === 409) return;
+        setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+      });
   }, []);
 
   const cancelling = cancelSent && state.data?.state === "loading";

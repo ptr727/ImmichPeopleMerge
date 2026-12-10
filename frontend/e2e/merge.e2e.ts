@@ -58,7 +58,12 @@ test.describe("merge flow on the dry-run stub", () => {
     await expect(page.getByTestId("merge-headline")).toHaveText("Simulated merge completed");
     await expect(page.getByTestId("report-merged")).toHaveAttribute("data-count", "2");
     await expect(page.getByTestId("report-journal")).toContainText("Journal entry");
+    const refreshed = page.waitForResponse((response) => response.url().includes("/api/refresh"));
     await page.getByRole("button", { name: "Close" }).click();
+    const refreshResponse = await refreshed;
+    expect(refreshResponse.request().postData()).toBe("{}");
+    expect(refreshResponse.request().headers()["content-type"]).toContain("application/json");
+    expect(refreshResponse.status()).toBe(200);
     await expect(dialog(page)).toBeHidden();
     await expect(page.getByTestId("merge-banner")).toContainText("Simulated: 2 people would be merged into");
     await page.waitForLoadState("networkidle");

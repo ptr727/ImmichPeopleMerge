@@ -258,7 +258,7 @@ test("Cancel during the store load posts an empty JSON object, then Load restart
     return route.fulfill({ json: { state: "loading", error: null } });
   });
   await page.route("**/api/refresh", (route) => {
-    calls.push({ url: route.request().url(), body: null, type: undefined });
+    calls.push({ url: route.request().url(), body: route.request().postData(), type: route.request().headers()["content-type"] });
     return route.fulfill({ json: { state: "loading", error: null } });
   });
   await page.goto(`${SMALL}/#/`);
@@ -272,4 +272,6 @@ test("Cancel during the store load posts an empty JSON object, then Load restart
   await page.getByRole("button", { name: "Load" }).click();
   await expect.poll(() => calls.length).toBe(2);
   expect(calls[1].url).toContain("/api/refresh");
+  expect(calls[1].body).toBe("{}");
+  expect(calls[1].type).toContain("application/json");
 });

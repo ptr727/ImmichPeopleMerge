@@ -65,7 +65,7 @@ def test_not_ready_answers_503_with_state(tmp_path: Path, corpus: Corpus, route:
     assert response.status_code == 503
     assert response.json() == {"detail": {"state": "unconfigured", "error": "reading faces is not built"}}
     assert client.get("/api/store").json()["error"] == "reading faces is not built"
-    assert client.post("/api/refresh").status_code == 503
+    assert client.post("/api/refresh", json={}).status_code == 503
 
 
 def test_refresh_after_a_failed_load_restarts_it(tmp_path: Path, corpus: Corpus) -> None:
@@ -90,7 +90,7 @@ def test_refresh_after_a_failed_load_restarts_it(tmp_path: Path, corpus: Corpus)
     assert bench.load().state == "error"
     assert client.get("/api/store").json()["state"] == "error"
     assert client.get("/api/people").status_code == 503
-    assert client.post("/api/refresh").json()["state"] in ("loading", "ready")
+    assert client.post("/api/refresh", json={}).json()["state"] in ("loading", "ready")
     assert bench.wait(10)
     assert client.get("/api/store").json()["state"] == "ready"
     assert client.get("/api/people").status_code == 200
@@ -219,10 +219,10 @@ def test_a_search_sees_a_merge_made_through_immich(tmp_path: Path, corpus: Corpu
 def test_refresh_rereads_assignments(tmp_path: Path, corpus: Corpus) -> None:
     stub = library_stub(corpus)
     client, _ = make_app(tmp_path, stub)
-    assert client.post("/api/refresh").json()["assignment_generation"] == 0
+    assert client.post("/api/refresh", json={}).json()["assignment_generation"] == 0
     people = client.get("/api/people?limit=500").json()["people"]
     ImmichClient(URL, KEY, transport=stub.transport()).merge_people([people[-1]["id"], people[-2]["id"]])
-    body = client.post("/api/refresh").json()
+    body = client.post("/api/refresh", json={}).json()
     assert body["assignment_generation"] == 1
     assert body["people"] == len(corpus.assignments.people) - 1
     assert client.get(f"/api/people/{people[-2]['id']}").status_code == 404
@@ -739,7 +739,7 @@ def test_store_cancel_reports_cancelled_and_refresh_restarts(tmp_path: Path, cor
     body = client.get("/api/store").json()
     assert (body["state"], body["error"]) == ("cancelled", None)
     assert client.get("/api/people").json() == {"detail": {"state": "cancelled", "error": None}}
-    assert client.post("/api/refresh").json()["state"] == "loading"
+    assert client.post("/api/refresh", json={}).json()["state"] == "loading"
     assert bench.wait(10)
     assert client.get("/api/store").json()["state"] == "ready"
     assert client.get("/api/people").status_code == 200
@@ -775,3 +775,24 @@ def test_store_cancel_refuses_a_body_a_cross_site_form_could_send(
     assert bench.wait(10)
     # The refused request never set the flag.
     assert client.get("/api/store").json()["state"] == "ready"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"content": "{}", "headers": {"content-type": "text/plain"}},
+        {"content": "{}", "headers": {"content-type": "application/x-www-form-urlencoded"}},
+        {"content": ""},
+        {"json": {"force": True}},
+    ],
+)
+def test_refresh_refuses_a_body_a_cross_site_form_could_send(
+    tmp_path: Path, corpus: Corpus, kwargs: dict[str, Any]
+) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    people = client.get("/api/people?limit=500").json()["people"]
+    ImmichClient(URL, KEY, transport=stub.transport()).merge_people([people[-1]["id"], people[-2]["id"]])
+    assert client.post("/api/refresh", **kwargs).status_code == 422
+    assert client.get("/api/store").json()["assignment_generation"] == 0
+    assert client.post("/api/refresh", json={}).json()["assignment_generation"] == 1
