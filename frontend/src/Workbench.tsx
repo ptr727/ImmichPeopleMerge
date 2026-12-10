@@ -24,6 +24,7 @@ import {
   filterCandidates,
   firstMatching,
   histogram,
+  immichMarker,
   moveFocus,
   nearestVisible,
   rangeIds,
@@ -39,7 +40,7 @@ import {
   type Row,
   type SortKey,
 } from "./logic";
-import type { Candidate, CandidatesResponse, MergeRun, Person, Status } from "./types";
+import type { Candidate, CandidatesResponse, FaceSettingsDocument, MergeRun, Person, Status } from "./types";
 
 export const HOVER_DWELL_MS = 300;
 const EMPTY_BOUNDS = { min: 0, max: 0.6, initial: 0.4 };
@@ -182,7 +183,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
   const nonce = useRef(0);
   const pointer = useRef<{ x: number; y: number } | null>(null);
 
-  const bounds = useMemo(() => (data ? sliderBounds(data.candidates, data.cap) : EMPTY_BOUNDS), [data]);
+  const faceSettings = useJson<FaceSettingsDocument>("/api/face-settings");
+  const marker = useMemo(() => (faceSettings.loading ? null : immichMarker(faceSettings.data)), [faceSettings.loading, faceSettings.data]);
+  const bounds = useMemo(() => (data ? sliderBounds(data.candidates, data.cap, marker?.distance ?? null) : EMPTY_BOUNDS), [data, marker]);
   const sliderValue = data && override?.owner === data ? override.value : bounds.initial;
   // A new result starts clean, except right after a run, when the failed and unattempted ids stay selected.
   const seeded = useMemo<Selection>(() => {
@@ -596,7 +599,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
         </div>
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
           <div className="flex min-w-[28rem] flex-1">
-            <DistanceSlider bounds={bounds} value={sliderValue} bins={bins} onChange={(value) => data && setOverride({ owner: data, value })} />
+            <DistanceSlider bounds={bounds} value={sliderValue} bins={bins} marker={marker} onChange={(value) => data && setOverride({ owner: data, value })} />
           </div>
           <p className="text-sm tabular-nums" aria-live="polite">
             <span data-testid="candidate-count" className="font-semibold">
