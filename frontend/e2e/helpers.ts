@@ -18,12 +18,19 @@ export async function candidateCount(base: string, anchor: string): Promise<numb
 }
 
 // A person with enough candidates for several bands, and few enough faces that the search answers in about a second.
-export async function pickAnchor(base: string = BASE, minimum = 8, maxFaces = 5000): Promise<string> {
+export async function pickAnchors(count: number, base: string = BASE, minimum = 8, maxFaces = 5000): Promise<PersonSummary[]> {
+  const found: PersonSummary[] = [];
   for (const person of await people(base, 50)) {
     if (person.face_count > maxFaces) continue;
-    if ((await candidateCount(base, person.id)) >= minimum) return person.id;
+    if ((await candidateCount(base, person.id)) < minimum) continue;
+    found.push(person);
+    if (found.length === count) return found;
   }
-  throw new Error("no anchor with enough candidates");
+  throw new Error(`fewer than ${count} anchors with enough candidates`);
+}
+
+export async function pickAnchor(base: string = BASE, minimum = 8, maxFaces = 5000): Promise<string> {
+  return (await pickAnchors(1, base, minimum, maxFaces))[0].id;
 }
 
 export async function openWorkbench(page: Page, base: string, anchor: string): Promise<void> {
