@@ -27,6 +27,7 @@ REQUIRED: dict[str, list[str]] = {
     ],
     "person": ["ownerId", "personGroupId", "name", "faceAssetId", "isHidden", "thumbnailPath"],
     "asset": ["id", "ownerId", "localDateTime", "deletedAt", "visibility", "width", "height", "isEdited"],
+    "asset_edit": ["assetId", "action", "parameters"],
     "system_metadata": ["key", "value"],
 }
 
@@ -82,6 +83,15 @@ ASSIGNMENTS_SQL: LiteralString = (
 )
 PEOPLE_SQL: LiteralString = (
     'SELECT "personGroupId"::text, name, "isHidden", "faceAssetId"::text FROM person WHERE "ownerId" = %s'
+)
+
+# Every rotate edit on one owner's assets, with the asset's size after orientation and edits, 0 where Immich has none.
+# Immich allows one rotate edit per asset and validates its angle as 0, 90, 180, or 270.
+ROTATE_EDITS_SQL: LiteralString = (
+    "SELECT asset.id::text, (asset_edit.parameters->>'angle')::integer, "
+    "coalesce(asset.width, 0)::integer, coalesce(asset.height, 0)::integer "
+    'FROM asset_edit JOIN asset ON asset.id = asset_edit."assetId" '
+    'WHERE asset_edit.action = \'rotate\' AND asset."deletedAt" IS NULL AND asset."ownerId" = %s'
 )
 
 COUNTS_SQL: dict[str, LiteralString] = {

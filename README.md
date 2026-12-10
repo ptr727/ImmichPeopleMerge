@@ -85,15 +85,18 @@ The user and database names below are Immich's defaults, `DB_USERNAME` and `DB_D
 docker compose exec database psql -U postgres -d immich
 ```
 
-Create the role with `SELECT` on the five tables the tool reads, and nothing else.
+Create the role with `SELECT` on the tables the tool reads, and nothing else.
 Choose your own password.
 
 ```sql
 CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
 GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
 GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
-GRANT SELECT ON face_search, asset_face, person, asset, system_metadata TO peoplemerge_ro;
+GRANT SELECT ON face_search, asset_face, person, asset, asset_edit, system_metadata TO peoplemerge_ro;
 ```
+
+A role created for an earlier version of the tool also needs `GRANT SELECT ON asset_edit TO peoplemerge_ro;`, since the tool reads rotate edits to show faces upright.
+The Status page names any table the role cannot read.
 
 ### 2. Create the API Key
 

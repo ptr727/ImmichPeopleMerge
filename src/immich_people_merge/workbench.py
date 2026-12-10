@@ -5,8 +5,8 @@ FastAPI runs its sync endpoints on a thread pool, so every access to either goes
 """
 
 import threading
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal, cast
 
@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 from immich_people_merge.candidates import CandidateEngine, SearchResult
 from immich_people_merge.face_store import (
     LOOSE,
+    AssetEdit,
     AssetRecord,
     AssignmentSnapshot,
     FaceSource,
@@ -87,6 +88,7 @@ class FaceRow:
     image_width: int
     image_height: int
     photo_date: datetime
+    edit: AssetEdit | None = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +208,8 @@ class Workbench:
         self._error: str | None = unconfigured_reason if source is None else None
         self._status = StoreStatus(self._state, self._error)
         self._lookup: _Lookup | None = None
+        # Replaced whole after every assignments read, so `face` reads it without the lock, as it reads `_lookup`.
+        self._asset_edits: Mapping[str, AssetEdit] = {}
         self._asset_index: dict[str, int] = {}
         self._asset_us: NDArray[np.int64] = np.empty(0, dtype=np.int64)
         self._asset_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
@@ -297,6 +301,7 @@ class Workbench:
                 self._store, self._engine = store, engine
                 self._derived_generation = -1
                 self._index_faces(store)
+                self._asset_edits = store.asset_edits
                 with self._transition:
                     self._publish(store)
                     self._settled.set()
@@ -380,6 +385,7 @@ class Workbench:
     def _release(self) -> None:
         """Drop the store, the engine, and everything derived from them. Caller holds the lock."""
         self._store = self._engine = self._lookup = None
+        self._asset_edits = {}
         self._asset_index = {}
         self._asset_us = np.empty(0, dtype=np.int64)
         self._asset_order = np.empty(0, dtype=np.intp)
@@ -406,6 +412,7 @@ class Workbench:
             return True
         if changed:
             self._index_faces(store)
+        self._asset_edits = store.asset_edits
         if store.assignment_generation != self._status.assignment_generation:
             with self._transition:
                 self._publish(store)
@@ -428,8 +435,8 @@ class Workbench:
             store.add_faces(self._source.load_faces_by_id(new_ids))
             missing = {face_id for face_id in new_ids if face_id not in store.face_index}
             if missing:
-                assignments = AssignmentSnapshot(
-                    assignments.people, {k: v for k, v in assignments.face_person.items() if k not in missing}
+                assignments = replace(
+                    assignments, face_person={k: v for k, v in assignments.face_person.items() if k not in missing}
                 )
         if gone:
             store.remove_faces(gone)
@@ -636,8 +643,12 @@ class Workbench:
         return lookup
 
     def face(self, face_id: str) -> FaceRow:
-        """One face's asset, box, and image size. It reads an immutable snapshot, so it never waits for a search."""
-        return self._lookup_or_raise().face(face_id)
+        """One face's asset, box, image size, and its asset's rotate edit.
+
+        It reads an immutable snapshot, so it never waits for a search. The edit is as of the last assignments read.
+        """
+        row = self._lookup_or_raise().face(face_id)
+        return replace(row, edit=self._asset_edits.get(row.asset_id))
 
     def has_asset(self, asset_id: str) -> bool:
         """Whether the store holds the asset. Like `face`, it never takes the lock."""

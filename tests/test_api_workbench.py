@@ -254,7 +254,7 @@ def test_face_crop_size_header_and_a_single_immich_fetch(tmp_path: Path, corpus:
     response = client.get(f"/img/face/{face_id}")
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/jpeg"
-    assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert response.headers["cache-control"] == "no-cache"
     assert decode(response.content).size == (160, 160)
     fetched = image_calls(stub)
     assert fetched == 1

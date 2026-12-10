@@ -84,6 +84,16 @@ Large counts of small clusters are its normal case, not an edge case.
   Asset image sizes are `thumbnail`, `preview`, `fullsize`, and `original`.
 - **A merge is irreversible.**
   The server moves the faces, deletes the merged person, and offers no undo endpoint.
+- **A face box lives in the pixels of the preview detection read.**
+  The `asset_face` row stores that preview's size as `imageWidth` and `imageHeight`.
+  A preview has the EXIF orientation baked into its pixels and carries no Orientation tag, so a box needs no EXIF transpose.
+- **A rotate edit leaves faces alone.**
+  `PUT /assets/{id}/edits` neither moves nor deletes boxes and does not rerun detection.
+  A face detected before the edit keeps its box in the unedited preview.
+  A detection that runs after the edit reads the edited preview (`asset_file."isEdited"`) and stores its box there, unturned.
+  Immich itself treats every box as pre-edit and turns it through the edit, so it shows such a box off the face.
+  A 90 degree edit turns the photo clockwise (`server/src/utils/transform.ts`), and an asset holds at most one rotate edit.
+  These findings come from a measurement maintained outside this repository and from reading the server code.
 - **The `person` table has no id column.**
   It is keyed by `"personGroupId"` and `"ownerId"`.
 - **Upstream contribution is closed to this work.**
@@ -134,6 +144,8 @@ Verifying 4.0.0 final is a follow-up after the beta release rather than a step b
 - **`AssetMediaSize` drops `original`** in favor of `GET /assets/{id}/original`.
 - **List endpoints move to keyset cursor pagination** (#32458), and which endpoints is not stated.
 - **Face detection now runs on edited previews** (#33778), and person thumbnails follow editor rotation (#33270).
+  A detection on 4.0 stores its box in the pre-edit space, so the crop rules in section 5 Images hold for 3.4.2 only.
+  Supporting 4.0 needs a compatibility check of them, tracked in #37.
 - **Nothing in 4.0 improves merging.**
   There is no limit change, no bulk merge, no face review, and no supported integration path for third-party tools.
   The team says it will slow development after 4.0.
@@ -379,9 +391,11 @@ The required schema in `immich_schema` is verified against Immich 3.4.2.
 - `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "sourceType", "deletedAt", "isVisible", "ownerId")`
 - `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden", "thumbnailPath")`
 - `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height, "isEdited")`
+- `asset_edit("assetId", action, parameters)`
 - `system_metadata(key, value)`, which the schema check requires, though no query reads it.
 
-All five tables are identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column on 2026-12-06.
+Every table above is identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column.
+`asset_edit` was compared on 2026-12-10 and the others on 2026-12-06.
 The recognition distance shown as a marker on the slider comes from `GET /admin/config` through `/api/face-settings`, not from the database.
 
 Faces are read with the filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
@@ -389,6 +403,12 @@ A face is read when `asset_face."deletedAt"` is null, `asset_face."isVisible"` i
 `isVisible` is false only for a face outside an edited photo's crop.
 
 The status counts are faces, people, named people, and loose faces.
+
+The rotate edits of the owner's assets are read with the assignments, one row per edited asset.
+Each row holds the edit's angle and the asset's `width` and `height`, which are the size after orientation and edits.
+A size Immich has not recorded reads as 0 by 0.
+An edit changes how a face is cropped and not which faces exist, so a changed edit does not move the assignment generation.
+The face image route reads the edits without the lock, from the mapping the last assignments read replaced.
 
 Every query is scoped to one owner, the owner of the API key.
 The app passes `PostgresSource` a resolver that looks up the key's current user, and the source calls it at the start of the first load.
@@ -502,13 +522,25 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 - `GET /img/face/{faceId}?s=160|320` returns a square crop with about 40 percent padding.
   The side is 1.4 times the longer box edge, centered on the box center.
   Where the square leaves the image it is filled with neutral gray, and it is never shifted.
-  It is cut server-side from the Immich `preview` image, fetched with `edited=false`, by scaling the stored box by the fetched size over `imageWidth` and `imageHeight`.
-  The stored box and those dimensions are in the original image's coordinates, even when detection ran on an edited preview.
-  The unedited image is the original image scaled, so plain scaling maps the box onto it.
-  Immich's thumbnail route defaults `edited` to false, and the client sends it explicitly anyway.
-  The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
-  EXIF orientation is not applied, and rotated assets are still to verify in Tier 2.
-  Face ids are immutable, so responses carry `Cache-Control: public, max-age=31536000, immutable` and sit in a size-bounded disk cache under `/cache/faces`.
+  It is cut server-side from an Immich `preview` image, by scaling the stored box by the fetched size over `imageWidth` and `imageHeight`.
+  The box is in the preview's own pixels, which already carry the EXIF orientation, so no EXIF transpose is applied.
+- **The crop follows the asset's rotate edit on 3.4.2**, so a face shows upright as the edited photo does (section 2).
+  A box with no edit, or one from before the edit, is cut from the unedited preview (`edited=false`) and turned clockwise by the edit's angle.
+  A box detected after the edit is cut from the edited preview (`edited=true`) as it is.
+  A 90 or 270 degree edit swaps the preview's width and height, which tells the two spaces apart on a photo that is not square.
+  A box whose stored size has the orientation of the asset's size after the edit is in the edited space.
+  No stored field tells the two spaces apart for a 180 degree edit.
+  Such a box is taken as pre-edit, which is what Immich itself assumes.
+  A square photo, or an asset with no recorded size, is taken as pre-edit too.
+  The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
+  The verify views show the unedited preview, so a box detected after an edit lands off the face there.
+  Showing them upright on a rotate-edited asset is tracked in #84.
+  These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
+- The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
+  It sits in a size-bounded disk cache under `/cache/faces`, keyed by face id, size, and the preview and angle the crop used.
+  So an edit made later in Immich, read at the next assignments read, gets a new cache entry rather than the old crop.
+  Responses carry `Cache-Control: no-cache` and an `ETag` naming the preview and angle.
+  A request whose `If-None-Match` matches that tag answers 304 with no Immich call.
   The cache is 2 GiB by default and writes atomically.
   Once over the bound it evicts the oldest entries by mtime down to 90 percent.
   A hit refreshes an entry's mtime.
