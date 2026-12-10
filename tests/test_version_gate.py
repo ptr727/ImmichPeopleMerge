@@ -1,4 +1,4 @@
-"""The untested-Immich-version merge gate."""
+"""The untested-Immich-version gate on every write: merges here, settings changes in test_face_settings."""
 
 import json
 from pathlib import Path
@@ -57,6 +57,7 @@ def test_the_verdict_names_the_version_the_range_and_the_variable() -> None:
     assert "4.1.0" in detail
     assert f"{format_version(TESTED_LOWEST)} to {format_version(TESTED_HIGHEST)}" in detail
     assert "PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true" in detail
+    assert "merges and settings changes alike" in detail
     assert "could not be read" in judge(None, override=False).refusal()
 
 

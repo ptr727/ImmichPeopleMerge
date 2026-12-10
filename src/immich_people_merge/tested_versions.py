@@ -41,26 +41,27 @@ def in_tested_range(text: str | None) -> bool:
 
 @dataclass(frozen=True)
 class VersionVerdict:
-    """Whether merging may proceed for a server version, and the words for why not."""
+    """Whether the tool may write to Immich at a server version, and the words for why not."""
 
     version: str | None
     in_range: bool
     override: bool
 
     @property
-    def merge_allowed(self) -> bool:
-        """Merging is allowed in range, or when the override is set."""
+    def writes_allowed(self) -> bool:
+        """Every write, a merge or a settings change, is allowed in range, or when the override is set."""
         return self.in_range or self.override
 
     def refusal(self) -> str:
-        """Return the plain-words reason merging is off."""
+        """Return the plain-words reason writes to Immich are off."""
         if parse_version(self.version) is None:
             subject, problem = "The Immich version", "could not be read, so it cannot be checked against"
         else:
             subject, problem = f"Immich {self.version}", "is outside"
         return (
-            f"{subject} {problem} the range this release was tested on ({tested_range_text()}), so merging is off. "
-            "Browsing and dry runs still work. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway"
+            f"{subject} {problem} the range this release was tested on ({tested_range_text()}), "
+            "so writes to Immich are off, merges and settings changes alike. "
+            "Browsing and dry runs still work. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to write anyway"
         )
 
 

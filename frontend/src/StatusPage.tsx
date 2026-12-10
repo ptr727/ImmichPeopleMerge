@@ -6,9 +6,16 @@ import type { StatusState } from "./useStatus";
 
 const number = new Intl.NumberFormat("en-US");
 
-function settingsMode(modes: Status["modes"]): { label: string; text: string } {
+function settingsMode(status: Status): { label: string; text: string } {
+  const { modes, version_check: check } = status;
   if (modes.settings_writable) {
     return { label: "Settings read-write", text: "Immich settings can be read and changed from here." };
+  }
+  if (modes.settings_readable && !check.merge_allowed) {
+    return {
+      label: "Settings read-only",
+      text: `${versionSubject(status.immich.version)} the tested range ${check.tested_lowest} to ${check.tested_highest}, so Immich settings can be read but not changed. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.`,
+    };
   }
   if (modes.settings_readable) {
     return { label: "Settings read-only", text: "Immich settings can be read but not changed." };
@@ -42,7 +49,7 @@ function mergeText(mode: MergeModeInfo): { label: string; text: string } {
 
 function KeyCard({ status }: { status: Status }) {
   const { key, modes } = status;
-  const settings = settingsMode(modes);
+  const settings = settingsMode(status);
   const mode = mergeMode(status);
   const merge = mergeText(mode);
   return (

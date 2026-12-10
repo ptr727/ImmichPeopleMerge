@@ -163,17 +163,18 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
         "modes": {
             "merge_enabled": has_permission(key_perms, "person.merge")
             and not settings.dry_run
-            and verdict.merge_allowed,
+            and verdict.writes_allowed,
             "settings_readable": has_permission(admin_perms, "adminConfig.read"),
             "settings_writable": has_permission(admin_perms, "adminConfig.update")
-            and settings.allow_immich_config_writes,
+            and settings.allow_immich_config_writes
+            and verdict.writes_allowed,
         },
         "version_check": {
             "tested_lowest": format_version(TESTED_LOWEST),
             "tested_highest": format_version(TESTED_HIGHEST),
             "in_range": verdict.in_range,
             "override": verdict.override,
-            "merge_allowed": verdict.merge_allowed,
+            "merge_allowed": verdict.writes_allowed,
         },
         "database": {
             "reachable": database.reachable,
@@ -212,6 +213,24 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
         client.close()
 
 
+def _version_refusal(deps: Dependencies) -> str | None:
+    """Why the Immich version refuses every write, or None; read on each request, as a merge run reads it."""
+    env = deps.env
+    if env.allow_untested_version:
+        return None
+    version: str | None = None
+    if env.immich_url is not None:
+        client = deps.client_factory(env.immich_url, env.api_key)
+        try:
+            version = client.server_version()
+        except ImmichError:
+            version = None
+        finally:
+            client.close()
+    verdict = judge(version, override=False)
+    return None if verdict.writes_allowed else verdict.refusal()
+
+
 def _gates(deps: Dependencies) -> Gates:
     admin, admin_error = _permissions(deps, deps.env.admin_api_key, "admin key")
     user, user_error = _permissions(deps, deps.env.api_key, "API key")
@@ -221,6 +240,7 @@ def _gates(deps: Dependencies) -> Gates:
         writes_allowed=deps.settings.get().allow_immich_config_writes,
         admin_error=admin_error,
         user_error=user_error,
+        version_refusal=_version_refusal(deps),
     )
 
 

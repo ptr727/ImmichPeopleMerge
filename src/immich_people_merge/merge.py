@@ -513,7 +513,7 @@ class MergeManager:
                 except MergeRefused:
                     version = None
                 verdict = judge(version, override=False)
-                if not verdict.merge_allowed:
+                if not verdict.writes_allowed:
                     raise MergeRefused(403, verdict.refusal())
             view = self._workbench.merge_view([anchor, *people], faces)
             if anchor not in view.people:
