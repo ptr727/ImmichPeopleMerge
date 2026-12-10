@@ -1,3 +1,4 @@
+import { type MergeModeInfo, mergeMode, versionSubject } from "./merge";
 import RecentMerges from "./RecentMerges";
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
@@ -29,9 +30,21 @@ function ImmichCard({ status }: { status: Status }) {
   );
 }
 
+function mergeText(mode: MergeModeInfo): { label: string; text: string } {
+  if (mode.blocked !== null) {
+    return { label: "Merge refused", text: mode.blocked };
+  }
+  if (mode.dryRun) {
+    return { label: "Dry-run", text: `Merges are only simulated. ${mode.reason}` };
+  }
+  return { label: "Merge enabled", text: "Merges are sent to Immich." };
+}
+
 function KeyCard({ status }: { status: Status }) {
   const { key, modes } = status;
   const settings = settingsMode(modes);
+  const mode = mergeMode(status);
+  const merge = mergeText(mode);
   return (
     <Card title="API key">
       <Row label="Present">
@@ -40,17 +53,13 @@ function KeyCard({ status }: { status: Status }) {
       {key.permissions !== null && <Chips items={key.permissions} />}
       {key.error !== null && <Note>{key.error}</Note>}
       <Row label="Merge mode">
-        <Badge ok={modes.merge_enabled}>{modes.merge_enabled ? "Merge enabled" : "Dry-run"}</Badge>
+        <Badge ok={!mode.dryRun && mode.blocked === null}>{merge.label}</Badge>
       </Row>
-      <Note>
-        {modes.merge_enabled
-          ? "Merges are sent to Immich."
-          : "Merges are only simulated: dry-run is on or the key lacks person.merge."}
-      </Note>
-      {!status.version_check.merge_allowed && (
+      <Note>{merge.text}</Note>
+      {!status.version_check.merge_allowed && mode.blocked === null && (
         <Note>
-          Immich {status.immich.version ?? "(version unreadable)"} is outside the tested range {status.version_check.tested_lowest} to{" "}
-          {status.version_check.tested_highest}, so live merging is refused. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.
+          {versionSubject(status.immich.version)}{" "}
+          the tested range {status.version_check.tested_lowest} to {status.version_check.tested_highest}, so live merging is refused. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.
         </Note>
       )}
       <Row label="Settings mode">

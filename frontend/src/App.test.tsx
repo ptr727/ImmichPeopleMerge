@@ -52,6 +52,51 @@ describe("Status page", () => {
     expect(screen.getAllByText("Dry-run").length).toBeGreaterThan(0);
   });
 
+  it("tells a version-gated refusal apart from dry run", async () => {
+    window.location.hash = "#/status";
+    const gated: Status = {
+      ...status,
+      settings: { ...status.settings, dry_run: false },
+      immich: { ...status.immich, version: "9.9.9" },
+      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
+    expect(screen.queryByText(/only simulated/)).toBeNull();
+    expect(screen.getAllByText(/Immich 9\.9\.9 is outside the range this release was tested on/).length).toBe(1);
+    expect(screen.queryByText(/outside the tested range/)).toBeNull();
+  });
+
+  it("keeps the dry-run badge and the version note when dry run is on and the version is untested", async () => {
+    window.location.hash = "#/status";
+    const gated: Status = {
+      ...status,
+      immich: { ...status.immich, version: "9.9.9" },
+      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Immich 9\.9\.9 is outside the tested range/)).toBeTruthy());
+    expect(screen.queryByText("Merge refused")).toBeNull();
+    expect(screen.getByText(/Dry run is on in Settings/)).toBeTruthy();
+  });
+
+  it("names a refused full-access key and an unreadable version", async () => {
+    window.location.hash = "#/status";
+    const gated: Status = {
+      ...status,
+      settings: { ...status.settings, dry_run: false },
+      key: { present: true, permissions: ["all"], error: null },
+      immich: { ...status.immich, version: null },
+      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
+    expect(screen.getByText(/version could not be read/)).toBeTruthy();
+  });
+
   it("shows an error banner when the request fails", async () => {
     window.location.hash = "#/status";
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) }));
