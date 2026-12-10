@@ -52,9 +52,10 @@ export function untestedReason(version: string | null, check: Status["version_ch
   return `${versionSubject(version)} the range this release was tested on (${range}), so ${consequence}. ${remedy}`;
 }
 
-// The server decides the mode at the start of a run from the same two inputs, so this only announces it in advance.
 export const keyUnknown = (status: Status): boolean => !status.key.present || status.key.permissions === null;
 
+// The server decides the mode at the start of a run, so this only announces it in advance.
+// It blocks where the key is unknown with dry run off, which the server alone would simulate, since a re-read there could run live.
 export function mergeMode(status: Status): MergeModeInfo {
   const { permissions } = status.key;
   const settingsDryRun = status.settings.dry_run;

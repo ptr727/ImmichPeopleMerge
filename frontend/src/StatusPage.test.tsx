@@ -40,4 +40,11 @@ describe("Status page merge mode", () => {
     expect(screen.getByText(/No API key is set, so merging is off/)).toBeTruthy();
     expect(screen.queryByText(/refused on this Immich version/)).toBeNull();
   });
+
+  it("gives the key reason first and keeps the version note when both apply", async () => {
+    await showStatus({ ...status, version_check: { ...status.version_check, in_range: false, merge_allowed: false } } as Status);
+    expect(screen.getByText(/permissions could not be read, so whether it holds person\.merge is unknown/)).toBeTruthy();
+    expect(screen.queryByText("Live merges are refused on this Immich version.")).toBeNull();
+    expect(screen.getByText(/is outside the range this release was tested on/)).toBeTruthy();
+  });
 });
