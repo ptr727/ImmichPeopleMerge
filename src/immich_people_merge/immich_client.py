@@ -90,15 +90,15 @@ class ImmichClient:
             raise ImmichError(f"Immich returned invalid JSON for {path}") from error
 
     @contextmanager
-    def _open_image(self, asset_id: str, size: str) -> Generator[httpx.Response]:
-        """Stream an asset image, following redirects that stay on Immich's own origin."""
+    def _open_image(self, asset_id: str, size: str, edited: bool = False) -> Generator[httpx.Response]:
+        """Stream an asset image, unedited unless `edited`, following redirects that stay on Immich's own origin."""
         asset = check_uuid(asset_id, "asset id")
         if size not in IMAGE_SIZES:
             raise ValueError(f"size must be one of {', '.join(IMAGE_SIZES)}")
         path = f"/api/assets/{asset}/thumbnail"
         origin = self._http.base_url
         request = self._http.build_request(
-            "GET", path, params={"size": size, "edited": "false"}, headers={"Accept": "image/*"}
+            "GET", path, params={"size": size, "edited": "true" if edited else "false"}, headers={"Accept": "image/*"}
         )
         for _ in range(MAX_REDIRECTS + 1):
             try:
@@ -123,9 +123,9 @@ class ImmichClient:
         finally:
             response.close()
 
-    def asset_image(self, asset_id: str, size: str) -> ImageBytes:
-        """Fetch the unedited image of an asset at one size; only HTTP 200 counts as an image."""
-        with self._open_image(asset_id, size) as response:
+    def asset_image(self, asset_id: str, size: str, edited: bool = False) -> ImageBytes:
+        """Fetch an asset image at one size, the edited one when `edited`; only HTTP 200 counts as an image."""
+        with self._open_image(asset_id, size, edited) as response:
             try:
                 content = response.read()
             except httpx.HTTPError as error:

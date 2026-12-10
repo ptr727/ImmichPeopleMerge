@@ -6,7 +6,7 @@ The face set itself changes slowly: a new face is appended into spare matrix row
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
@@ -51,6 +51,18 @@ class AssetRecord:
 
 
 @dataclass(frozen=True)
+class AssetEdit:
+    """An asset's Immich rotate edit: the clockwise angle and the asset's size after orientation and edits.
+
+    A size Immich has not recorded is 0 by 0.
+    """
+
+    angle: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
 class FaceSnapshot:
     """Everything about faces that does not change when people are merged.
 
@@ -68,14 +80,16 @@ class FaceSnapshot:
 
 @dataclass(frozen=True)
 class AssignmentSnapshot:
-    """The person table and each face's person, for every face that is present.
+    """The person table and each face's person, for every face that is present, and the rotate-edited assets.
 
     A face mapped to None is loose. A store face absent from the mapping has vanished, and a mapped face the store
-    does not hold is new.
+    does not hold is new. `asset_edits` holds only the assets that carry a rotate edit, by asset id. It is read with
+    the assignments because an edit made in Immich changes how a face is cropped, not which faces exist.
     """
 
     people: Sequence[PersonRecord]
     face_person: Mapping[str, str | None]
+    asset_edits: Mapping[str, AssetEdit] = field(default_factory=lambda: {})
 
 
 class FaceSource(Protocol):
@@ -156,6 +170,7 @@ class FaceStore:
     person_index: dict[str, int]
     face_person: IntMatrix
     person_face_counts: NDArray[np.intp]
+    asset_edits: Mapping[str, AssetEdit]
 
     def __init__(self, faces: FaceSnapshot, assignments: AssignmentSnapshot) -> None:
         buffer = faces.embeddings
@@ -294,6 +309,7 @@ class FaceStore:
         self.people = [
             PersonRecord(person.id, person.name or None, person.is_hidden, person.feature_face_id) for person in people
         ]
+        self.asset_edits = dict(assignments.asset_edits)
         self.person_index = person_index
         self.face_person = face_person
         self._count_people()

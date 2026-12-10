@@ -5,6 +5,7 @@ import time
 import weakref
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -12,6 +13,7 @@ import pytest
 from support import KEY, URL, library_stub
 
 from immich_people_merge.face_store import (
+    AssetEdit,
     AssignmentSnapshot,
     FaceSnapshot,
     FaceSource,
@@ -337,6 +339,30 @@ def test_search_rereads_assignments_after_a_merge(corpus: Corpus) -> None:
     assert bench.status().people == len(corpus.assignments.people) - 1
 
 
+def test_a_faces_rotate_edit_is_read_at_load_and_follows_every_refresh(corpus: Corpus) -> None:
+    face_id = corpus.faces.face_ids[0]
+    asset_id = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    edit = AssetEdit(270, 30, 40)
+    source = FixtureSource(corpus.faces, replace(corpus.assignments, asset_edits={asset_id: edit}))
+    bench = Workbench(source)
+    assert bench.load().state == "ready"
+    generation = bench.status().assignment_generation
+    assert bench.face(face_id).edit == edit
+    person = corpus.assignments.face_person[face_id]
+    assert person is not None
+    rows = bench.person_faces(person, limit=10_000).faces
+    assert {row.id: row.edit for row in rows}[face_id] == edit
+    assert all(row.edit == (edit if row.asset_id == asset_id else None) for row in rows)
+    published = bench._lookup  # pyright: ignore[reportPrivateUsage]
+    assert published is not None
+    source.assignments = corpus.assignments
+    assert bench.refresh().assignment_generation == generation
+    assert bench.face(face_id).edit is None
+    # A reader still holding the earlier snapshot sees that read's faces and edits together.
+    assert published.face(face_id).edit == edit
+    assert all(row.edit is None for row in bench.person_faces(person, limit=10_000).faces)
+
+
 def test_refresh_rereads_without_searching(corpus: Corpus) -> None:
     stub = library_stub(corpus)
     bench = Workbench(stub.face_source())
@@ -656,11 +682,13 @@ def test_a_face_that_vanishes_between_the_two_reads_is_left_out(corpus: Corpus) 
 
     racing = Racing()
     bench._source = racing  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
-    source.assignments = corpus.assignments
+    edit = AssetEdit(90, 20, 10)
+    source.assignments = replace(corpus.assignments, asset_edits={bench.face(ids[0]).asset_id: edit})
     bench.refresh()
     with pytest.raises(UnknownIdError):
         bench.face(ids[-1])
     assert bench.status().state == "ready"
+    assert bench.face(ids[0]).edit == edit
 
 
 class ReleasedFirst:

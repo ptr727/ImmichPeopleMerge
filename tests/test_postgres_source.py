@@ -12,7 +12,7 @@ import pytest
 from psycopg import conninfo, sql
 
 from immich_people_merge import postgres_source
-from immich_people_merge.face_store import AssignmentSnapshot, FaceStore
+from immich_people_merge.face_store import AssetEdit, AssignmentSnapshot, FaceStore
 from immich_people_merge.postgres_source import (
     BinaryCopyReader,
     CopyFormatError,
@@ -222,7 +222,9 @@ SCHEMA_SQL = sql.SQL(
     """
 CREATE SCHEMA {schema};
 CREATE TABLE {schema}.asset (id uuid PRIMARY KEY, "ownerId" uuid, "localDateTime" timestamptz,
-    "deletedAt" timestamptz, visibility text);
+    "deletedAt" timestamptz, visibility text, width integer, height integer);
+CREATE TABLE {schema}.asset_edit (id serial PRIMARY KEY, "assetId" uuid, action text, parameters jsonb,
+    sequence integer);
 CREATE TABLE {schema}.asset_face (id uuid PRIMARY KEY, "assetId" uuid, "personGroupId" uuid, "ownerId" uuid,
     "imageWidth" integer, "imageHeight" integer, "boundingBoxX1" integer, "boundingBoxY1" integer,
     "boundingBoxX2" integer, "boundingBoxY2" integer, "deletedAt" timestamptz, "isVisible" boolean);
@@ -239,6 +241,11 @@ INSERT_FACE = sql.SQL("INSERT INTO {schema}.asset_face VALUES (%s, %s, %s, %s, 6
 INSERT_EMBEDDING = sql.SQL("INSERT INTO {schema}.face_search VALUES (%s, %s::real[])")
 INSERT_PERSON = sql.SQL("INSERT INTO {schema}.person VALUES (%s, %s, %s, %s, false)")
 ARCHIVE_ASSET = sql.SQL("UPDATE {schema}.asset SET visibility = 'archive' WHERE id = %s")
+SIZE_ASSET = sql.SQL("UPDATE {schema}.asset SET width = %s, height = %s WHERE id = %s")
+DELETE_ASSET = sql.SQL('UPDATE {schema}.asset SET "deletedAt" = now() WHERE id = %s')
+INSERT_EDIT = sql.SQL(
+    'INSERT INTO {schema}.asset_edit ("assetId", action, parameters, sequence) VALUES (%s, %s, %s::jsonb, %s)'
+)
 
 MINE, OTHER = face_id(900), face_id(901)
 SHARED_GROUP = face_id(800)
@@ -321,6 +328,26 @@ def test_a_person_row_of_another_owner_does_not_name_my_face(scratch: Scratch) -
     assignments = PostgresSource(scratch.options, MINE).load_assignments()
     assert assignments.face_person == {face_id(1): None}
     assert assignments.people == []
+
+
+@needs_database
+def test_rotate_edits_are_read_with_the_assignments_for_the_owner_only(scratch: Scratch) -> None:
+    asset_c, asset_d = face_id(700), face_id(701)
+    scratch.add_face(1, MINE, None, ASSET_A)
+    scratch.add_face(2, OTHER, None, ASSET_B)
+    scratch.add_face(3, MINE, None, asset_c)
+    scratch.add_face(4, MINE, None, asset_d)
+    scratch.run(SIZE_ASSET, (480, 640, ASSET_A))
+    scratch.run(INSERT_EDIT, (ASSET_A, "crop", '{"x": 0, "y": 0, "width": 640, "height": 480}', 0))
+    scratch.run(INSERT_EDIT, (ASSET_A, "rotate", '{"angle": 90}', 1))
+    scratch.run(INSERT_EDIT, (ASSET_A, "mirror", '{"axis": "horizontal"}', 2))
+    scratch.run(INSERT_EDIT, (ASSET_B, "rotate", '{"angle": 270}', 0))
+    scratch.run(INSERT_EDIT, (asset_c, "rotate", '{"angle": 180}', 0))
+    scratch.run(INSERT_EDIT, (asset_d, "rotate", '{"angle": 90}', 0))
+    scratch.run(DELETE_ASSET, (asset_d,))
+    edits = PostgresSource(scratch.options, MINE).load_assignments().asset_edits
+    assert edits == {ASSET_A: AssetEdit(90, 480, 640), asset_c: AssetEdit(180, 0, 0)}
+    assert PostgresSource(scratch.options, OTHER).load_assignments().asset_edits == {ASSET_B: AssetEdit(270, 0, 0)}
 
 
 @needs_database

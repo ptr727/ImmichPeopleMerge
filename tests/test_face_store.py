@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from immich_people_merge.face_store import (
+    AssetEdit,
     AssetRecord,
     AssignmentSnapshot,
     CapacityExhausted,
@@ -70,6 +71,19 @@ def test_unchanged_assignments_keep_the_generation() -> None:
     moved = AssignmentSnapshot(renamed.people, {"f0": "p0", "f1": "p0", "f2": None})
     store.apply_assignments(moved)
     assert store.assignment_generation == 2
+
+
+def test_rotate_edits_are_replaced_with_the_assignments_without_moving_the_generation() -> None:
+    edited = AssignmentSnapshot(
+        build_assignments().people, build_assignments().face_person, {"a1": AssetEdit(90, 80, 100)}
+    )
+    store = FaceStore(build_faces(), edited)
+    assert store.asset_edits == {"a1": AssetEdit(90, 80, 100)}
+    held = store.asset_edits
+    store.apply_assignments(build_assignments())
+    assert store.asset_edits == {}
+    assert held == {"a1": AssetEdit(90, 80, 100)}
+    assert store.assignment_generation == 0
 
 
 def test_store_rejects_a_non_matrix_embedding_array() -> None:

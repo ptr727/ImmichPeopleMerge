@@ -79,7 +79,7 @@ def test_an_unknown_key_is_refused_with_401(tier2: Tier2) -> None:
 def test_asset_images_decode_and_match_the_stored_face_geometry(
     client: ImmichClient, db: psycopg.Connection[Any], tier2: Tier2
 ) -> None:
-    """A stored box is in original-image coordinates, so the preview must have the same aspect ratio as the original."""
+    """A stored box is in the preview's pixels, scaled by its stored size, so every size keeps the asset's shape."""
     asset_id = next(iter(tier2.assets.values()))
     with db.cursor() as cur:
         cur.execute("SELECT width, height FROM asset WHERE id = %s", (asset_id,))

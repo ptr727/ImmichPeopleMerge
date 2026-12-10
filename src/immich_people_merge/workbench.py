@@ -5,10 +5,10 @@ FastAPI runs its sync endpoints on a thread pool, so every access to either goes
 """
 
 import threading
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 from immich_people_merge.candidates import CandidateEngine, SearchResult
 from immich_people_merge.face_store import (
     LOOSE,
+    AssetEdit,
     AssetRecord,
     AssignmentSnapshot,
     FaceSource,
@@ -87,6 +88,7 @@ class FaceRow:
     image_width: int
     image_height: int
     photo_date: datetime
+    edit: AssetEdit | None
 
 
 @dataclass(frozen=True)
@@ -146,7 +148,10 @@ class MergeView:
 
 @dataclass(frozen=True)
 class _Lookup:
-    """What never changes after a load: face and asset ids with their boxes, sizes, and dates. Read without the lock."""
+    """Face and asset ids with their boxes, sizes, dates, and rotate edits, read without the lock.
+
+    A refresh publishes a new one whole, so a reader never pairs one read's faces with another read's edits.
+    """
 
     face_index: dict[str, int]
     face_ids: list[str]
@@ -155,21 +160,13 @@ class _Lookup:
     image_sizes: NDArray[np.int32]
     assets: list[AssetRecord]
     asset_index: dict[str, int]
+    asset_edits: Mapping[str, AssetEdit]
 
     def face(self, face_id: str) -> FaceRow:
         row = self.face_index.get(face_id)
         if row is None:
             raise UnknownIdError(face_id)
-        asset = self.assets[int(self.face_asset[row])]
-        box = self.boxes[row]
-        return FaceRow(
-            id=face_id,
-            asset_id=asset.id,
-            box=(int(box[0]), int(box[1]), int(box[2]), int(box[3])),
-            image_width=int(self.image_sizes[row][0]),
-            image_height=int(self.image_sizes[row][1]),
-            photo_date=asset.local_datetime,
-        )
+        return _face_row(self, face_id, row)
 
 
 @dataclass(frozen=True)
@@ -375,6 +372,7 @@ class Workbench:
             store.image_sizes,
             store.assets,
             self._asset_index,
+            store.asset_edits,
         )
 
     def _release(self) -> None:
@@ -406,6 +404,8 @@ class Workbench:
             return True
         if changed:
             self._index_faces(store)
+        elif self._lookup is not None and self._lookup.asset_edits is not store.asset_edits:
+            self._lookup = replace(self._lookup, asset_edits=store.asset_edits)
         if store.assignment_generation != self._status.assignment_generation:
             with self._transition:
                 self._publish(store)
@@ -428,8 +428,8 @@ class Workbench:
             store.add_faces(self._source.load_faces_by_id(new_ids))
             missing = {face_id for face_id in new_ids if face_id not in store.face_index}
             if missing:
-                assignments = AssignmentSnapshot(
-                    assignments.people, {k: v for k, v in assignments.face_person.items() if k not in missing}
+                assignments = replace(
+                    assignments, face_person={k: v for k, v in assignments.face_person.items() if k not in missing}
                 )
         if gone:
             store.remove_faces(gone)
@@ -575,17 +575,6 @@ class Workbench:
                 raise UnknownIdError(person_id)
             return self._person_row(store, row)
 
-    def _face_row(self, store: FaceStore, row: int) -> FaceRow:
-        asset = store.assets[int(store.face_asset[row])]
-        return FaceRow(
-            id=store.face_ids[row],
-            asset_id=asset.id,
-            box=_box(store, row),
-            image_width=int(store.image_sizes[row][0]),
-            image_height=int(store.image_sizes[row][1]),
-            photo_date=asset.local_datetime,
-        )
-
     def person_faces(self, person_id: str, near: datetime | None = None, limit: int = 100) -> PersonFaces:
         """A person's faces by date ascending, or by distance in time from `near` when given."""
         with self._lock:
@@ -602,7 +591,9 @@ class Workbench:
                 keys = times
             order = np.lexsort((rows, keys))
             page = rows[order][:limit]
-            return PersonFaces(person_id, int(rows.size), tuple(self._face_row(store, int(row)) for row in page))
+            return PersonFaces(
+                person_id, int(rows.size), tuple(_face_row(store, store.face_ids[int(row)], int(row)) for row in page)
+            )
 
     def asset_faces(self, asset_id: str) -> AssetFaces:
         """Every face on an asset with its person, including loose faces."""
@@ -636,7 +627,10 @@ class Workbench:
         return lookup
 
     def face(self, face_id: str) -> FaceRow:
-        """One face's asset, box, and image size. It reads an immutable snapshot, so it never waits for a search."""
+        """One face's asset, box, image size, and its asset's rotate edit.
+
+        It reads an immutable snapshot, so it never waits for a search. The edit is as of the last assignments read.
+        """
         return self._lookup_or_raise().face(face_id)
 
     def has_asset(self, asset_id: str) -> bool:
@@ -646,6 +640,36 @@ class Workbench:
 
 def _name_key(person: PersonRecord, row: int) -> tuple[str, str, int]:
     return ((person.name or "").casefold(), person.id, row)
+
+
+class _FaceRows(Protocol):
+    """The per-row face arrays the store and the lock-free lookup hold."""
+
+    @property
+    def face_asset(self) -> NDArray[np.int32]: ...
+    @property
+    def boxes(self) -> NDArray[np.int32]: ...
+    @property
+    def image_sizes(self) -> NDArray[np.int32]: ...
+    @property
+    def assets(self) -> list[AssetRecord]: ...
+    @property
+    def asset_edits(self) -> Mapping[str, AssetEdit]: ...
+
+
+def _face_row(rows: _FaceRows, face_id: str, row: int) -> FaceRow:
+    """The one place a `FaceRow` is built, so every reader of a face sees the same fields."""
+    asset = rows.assets[int(rows.face_asset[row])]
+    box = rows.boxes[row]
+    return FaceRow(
+        id=face_id,
+        asset_id=asset.id,
+        box=(int(box[0]), int(box[1]), int(box[2]), int(box[3])),
+        image_width=int(rows.image_sizes[row][0]),
+        image_height=int(rows.image_sizes[row][1]),
+        photo_date=asset.local_datetime,
+        edit=rows.asset_edits.get(asset.id),
+    )
 
 
 def _box(store: FaceStore, row: int) -> tuple[int, int, int, int]:

@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 
 from immich_people_merge.face_store import (
     CHECKPOINT_ROWS,
+    AssetEdit,
     AssetRecord,
     AssignmentSnapshot,
     FaceSnapshot,
@@ -29,6 +30,7 @@ from immich_people_merge.immich_schema import (
     FACES_COPY_SQL,
     FACES_COUNT_SQL,
     PEOPLE_SQL,
+    ROTATE_EDITS_SQL,
 )
 
 COPY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
@@ -334,7 +336,7 @@ class PostgresSource:
             return read_faces(copy, len(ids), lambda: None)
 
     def load_assignments(self) -> AssignmentSnapshot:
-        """The owner's people, and the person of every store face, None for a loose one."""
+        """The owner's people, the person of every store face, None for a loose one, and the rotate-edited assets."""
         owner = self._owner_id(lambda: None)
         with self._connect() as conn:
             people = [
@@ -345,4 +347,8 @@ class PostgresSource:
                 str(face): None if group is None else str(group)
                 for face, group in conn.execute(ASSIGNMENTS_SQL, (owner,)).fetchall()
             }
-        return AssignmentSnapshot(people=people, face_person=face_person)
+            asset_edits = {
+                str(asset): AssetEdit(int(angle), int(width), int(height))
+                for asset, angle, width, height in conn.execute(ROTATE_EDITS_SQL, (owner,)).fetchall()
+            }
+        return AssignmentSnapshot(people=people, face_person=face_person, asset_edits=asset_edits)
