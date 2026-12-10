@@ -1254,8 +1254,9 @@ No `v4.0.0` tag existed yet.
 - **`PUT /faces/{personId}` needs `face.update`** and returns the person's DTO.
   An unknown person or face answers 400 "Not found or no ... access".
 - **`asset_face."isVisible"`** is false only for a face outside an edited photo's crop, and Immich's own face counts exclude it (section 5).
-- **Face boxes are stored in original image coordinates.**
-  Detection on an edited preview maps its box back through the edits before storing it (section 5, Images).
+- **A face box is stored in the pixels of the preview detection read**, with that preview's size as `imageWidth` and `imageHeight` (section 2).
+  A detection that runs after an edit reads the edited preview and stores its box there without turning it back.
+  So the crop picks its preview by the box's space (section 5, Images).
 - **Detection and recognition `force`.**
   Detection with `force` undefined queues every asset and keeps existing faces, which is the UI's Refresh, and "Reset" sends `true` and "Missing" `false`.
   `false` queues only assets never processed, and `true` deletes machine learning faces first.
