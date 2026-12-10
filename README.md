@@ -5,7 +5,7 @@ Find and merge similar people in Immich using face-embedding distance.
 ImmichPeopleMerge is a self-hosted web app for Immich users.
 It finds every person and unassigned face similar to a chosen person and lets you visually verify the candidates and merge them in bulk.
 It also explains Immich's face recognition settings.
-It runs as a container beside Immich, and the [Setup](#setup) section below gives every step.
+It runs as a container beside Immich, and the [Setup][setup] section below gives every step.
 
 ## Build and Distribution <!-- omit from toc -->
 
@@ -165,6 +165,9 @@ The tool keeps a journal of every run, listed under Recent merges on the Status 
 | `IMMICH_ADMIN_API_KEY_FILE` | File holding the optional admin key | unset |
 | `DATABASE_URL_FILE` | File holding the read-only `postgresql://` URL | unset |
 | `PEOPLEMERGE_PORT` | Listen port inside the container | `8080` |
+| `PEOPLEMERGE_CONFIG_DIR` | Directory for `settings.json` and `state.db` | `/config` |
+| `PEOPLEMERGE_CACHE_DIR` | Face crop cache directory | `/cache` |
+| `PEOPLEMERGE_STATIC_DIR` | Built frontend files, set by the image | `/app/static` |
 | `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` allows live merges on an Immich version outside the tested range | unset |
 
 `/config` holds `settings.json` and the `state.db` journal, and `/cache` holds the face crop cache.
@@ -257,6 +260,7 @@ Licensed under the [MIT License][license]\
 [design]: ./docs/DESIGN.md
 [history]: ./HISTORY.md
 [license]: ./LICENSE
+[setup]: #setup
 
 <!-- External -->
 
