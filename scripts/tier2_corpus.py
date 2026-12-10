@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from immich_people_merge import interrupt
+
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "tests" / "tier2" / "corpus.json"
 # Wikimedia asks automated clients to name themselves, and a generic name is enough.
@@ -137,8 +139,11 @@ def fetch_image(image: CorpusImage, directory: Path) -> Path:
     if found != image.sha256:
         raise ValueError(f"{image.key}: downloaded SHA-256 {found} differs from the manifest's {image.sha256}")
     partial = target.with_suffix(target.suffix + ".part")
-    partial.write_bytes(content)
-    partial.replace(target)
+    try:
+        partial.write_bytes(content)
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
     time.sleep(PAUSE_SECONDS)
     return target
 
@@ -171,4 +176,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(interrupt.run_interruptible(main, "tier2_corpus"))

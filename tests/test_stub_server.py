@@ -1,4 +1,5 @@
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -10,17 +11,12 @@ from pathlib import Path
 
 import pytest
 import stub_server
+from support import default_signals, free_port
 
 from immich_people_merge.workbench import Workbench
 
 TESTS = Path(__file__).parent
 SCRIPT = TESTS / "stub_server.py"
-
-
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 def fetch(url: str, key: str | None = None) -> tuple[int, bytes, str]:
@@ -65,13 +61,16 @@ def test_bad_corpus_choice_exits_two() -> None:
     assert run_script("--corpus", "huge").returncode == 2
 
 
-def start(stub_port: int, app_port: int) -> subprocess.Popen[str]:
+def start(stub_port: int, app_port: int, tmpdir: Path | None = None) -> subprocess.Popen[str]:
+    env = {**os.environ, "TMPDIR": str(tmpdir)} if tmpdir else None
     return subprocess.Popen(
         [sys.executable, str(SCRIPT), "--stub-port", str(stub_port), "--app-port", str(app_port)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=default_signals,
+        env=env,
     )
 
 
@@ -90,10 +89,11 @@ def wait_ready(app_port: int, process: subprocess.Popen[str]) -> dict[str, objec
     raise AssertionError("the app never became ready")
 
 
-@pytest.mark.parametrize(("sent", "code"), [(signal.SIGTERM, 0), (signal.SIGINT, 130)])
-def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, code: int) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM to a process there")
+@pytest.mark.parametrize("sent", [signal.SIGTERM, signal.SIGINT])
+def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, tmp_path: Path) -> None:
     stub_port, app_port = free_port(), free_port()
-    process = start(stub_port, app_port)
+    process = start(stub_port, app_port, tmp_path)
     try:
         status = wait_ready(app_port, process)
         assert status["faces"] == 584
@@ -115,8 +115,14 @@ def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, code:
         version = json.loads(fetch(f"http://127.0.0.1:{stub_port}/api/server/version", stub_server.MAIN_KEY)[1])
         assert version["major"] == 3
         assert fetch(f"http://127.0.0.1:{stub_port}/api/server/version")[0] == 401
+        assert list(tmp_path.glob("stub-server-*"))
         process.send_signal(sent)
-        assert process.wait(timeout=20) == code
+        assert process.wait(timeout=20) == -sent
+        assert process.stderr is not None
+        errors = process.stderr.read()
+        assert f"interrupted by {sent.name}" in errors
+        assert "Traceback" not in errors
+        assert list(tmp_path.glob("stub-server-*")) == []
     finally:
         if process.poll() is None:
             process.kill()
@@ -249,7 +255,7 @@ def test_a_live_run_with_seeded_failures_reports_a_partial_merge_over_http() -> 
         assert document["outcome"] == "partial"
         assert [item["id"] for item in document["failed"]] == [people[1]]  # type: ignore[attr-defined]
         process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=20) == 0
+        assert process.wait(timeout=20) == -signal.SIGTERM
     finally:
         if process.poll() is None:
             process.kill()

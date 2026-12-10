@@ -4,11 +4,10 @@
 
 The stub holds a synthetic library, and the app reads its faces from that library.
 A merge made through the stub therefore shows in the next search.
-Stop it with SIGINT or SIGTERM.
+Stop it with SIGINT or SIGTERM. Both shut the servers down, then end the process by that signal.
 """
 
 import argparse
-import signal
 import sys
 import tempfile
 import threading
@@ -16,7 +15,6 @@ import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import FrameType
 
 import httpx
 import uvicorn
@@ -26,6 +24,7 @@ from immich_people_merge import synthetic
 from immich_people_merge.api import Dependencies, create_app
 from immich_people_merge.config import Environment, Settings, SettingsStore
 from immich_people_merge.immich_schema import DatabaseStatus
+from immich_people_merge.interrupt import run_interruptible
 from immich_people_merge.workbench import Workbench
 
 MAIN_KEY = "stub-main-key"
@@ -168,7 +167,7 @@ def build_stub(corpus_name: str, seed: int) -> StubImmich:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run both servers until a signal arrives; exit 130 after SIGINT and 0 after SIGTERM."""
+    """Run both servers until a signal arrives; interrupt.run_interruptible makes it raise KeyboardInterrupt."""
     args = build_parser().parse_args(argv)
     stub = build_stub(args.corpus, args.seed)
     assert stub.library is not None
@@ -183,16 +182,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"stub_server: --merge-fail-positions: {error}", file=sys.stderr)
             return 1
         print(f"merge failures seeded for anchor {anchor}: {', '.join(seeded)}", flush=True)
-    stop = threading.Event()
-    received: list[int] = []
-
-    def on_signal(number: int, _frame: FrameType | None) -> None:
-        received.append(number)
-        stop.set()
-
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
-
     try:
         stub_http = ThreadingHTTPServer((args.host, args.stub_port), make_handler(stub))
     except OSError as error:
@@ -230,31 +219,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             threading.Thread(target=stub_http.serve_forever, name="stub-http", daemon=True),
             threading.Thread(target=server.run, name="app", daemon=True),
         ]
-        workbench.start()
-        for thread in threads:
-            thread.start()
-        deadline = time.monotonic() + START_TIMEOUT
-        while not server.started and threads[1].is_alive() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        if not server.started:
-            print(
-                f"stub_server: the app did not start on {args.host}:{args.app_port}, is the port in use?",
-                file=sys.stderr,
-            )
+        started: list[threading.Thread] = []
+        try:
+            workbench.start()
+            for thread in threads:
+                thread.start()
+                started.append(thread)
+            deadline = time.monotonic() + START_TIMEOUT
+            while not server.started and threads[1].is_alive() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not server.started:
+                print(
+                    f"stub_server: the app did not start on {args.host}:{args.app_port}, is the port in use?",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"stub Immich: http://{args.host}:{stub_http.server_address[1]}", flush=True)
+            print(f"app: http://{args.host}:{args.app_port}", flush=True)
+            while True:
+                time.sleep(1)
+        finally:
             server.should_exit = True
-            stub_http.shutdown()
+            if threads[0] in started:
+                stub_http.shutdown()
+            for thread in started:
+                thread.join(timeout=10)
             stub_http.server_close()
-            return 1
-        print(f"stub Immich: http://{args.host}:{stub_http.server_address[1]}", flush=True)
-        print(f"app: http://{args.host}:{args.app_port}", flush=True)
-        stop.wait()
-        server.should_exit = True
-        stub_http.shutdown()
-        for thread in threads:
-            thread.join(timeout=10)
-        stub_http.server_close()
-    return 130 if signal.SIGINT in received else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_interruptible(main, "stub_server"))
