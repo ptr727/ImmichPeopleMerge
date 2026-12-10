@@ -608,7 +608,7 @@ Production wiring has no face source until phase 6, so its workbench stays `unco
   CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
   GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
   GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
-  GRANT SELECT ON face_search, asset_face, person, asset, system_metadata TO peoplemerge_ro;
+  GRANT SELECT ON face_search, asset_face, person, asset, asset_edit, system_metadata TO peoplemerge_ro;
   ```
 
 - **Two keys with separate powers.**
@@ -1276,7 +1276,7 @@ No `v4.0.0` tag existed yet.
   A field set by the file or the environment is locked, and a write that changes a locked field is refused with 400.
 - **`GET /admin/config/fields` (4.0 only)** needs `adminConfig.read` and returns an array.
   Each element holds the field's key, environment variable name, effective value, its sources lowest priority first, and `isEditable`.
-- **The `asset` read and the `system_metadata` table** are identical at both tags (section 5).
+- **The `asset` read and the `asset_edit` and `system_metadata` tables** are identical at both tags (section 5).
 
 ### Still to Verify
 
