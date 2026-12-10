@@ -427,8 +427,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
         };
 
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
-  // A run started here keeps what its confirmation chose, which a result that arrived behind it no longer holds.
-  // A run into another anchor, which a 409 can show, keeps the selection on screen instead.
+  // A run keeps only ids chosen for its own anchor: its confirmation's, which a result that arrived behind it no longer holds,
+  // or else the selection on screen when that selection was made on the run's anchor.
   const afterRun = (run: MergeRun, selected: ReadonlySet<string>) => {
     const kept = pruneMerged(selected, run);
     update((base) => withSelected(base, pruneMerged(base.selected, run)));
@@ -455,7 +455,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     setDialog(null);
     if (finished === null) return;
     const ownRun = dialog?.kind === "confirm" && dialog.target.anchorId === finished.anchor_id;
-    afterRun(finished, ownRun ? targetIds(dialog.target) : scoped.selected);
+    const onScreen = data?.anchor_id === finished.anchor_id ? scoped.selected : new Set<string>();
+    afterRun(finished, ownRun ? targetIds(dialog.target) : onScreen);
   };
 
   useEffect(() => {

@@ -196,12 +196,13 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 const shownAnchor = (id: string) => document.querySelector(`div[data-anchor="${id}"]`);
 
 // Anchor A's result is shown with its first card selected, while the URL has moved on to anchor B.
-async function mismatch(server: Omit<Server, "people" | "candidates">): Promise<{ merges: unknown[] }> {
-  const served = serve({
+async function mismatch(server: Omit<Server, "people" | "candidates">): Promise<{ merges: unknown[]; server: Server }> {
+  const full: Server = {
     ...server,
     people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
     candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
-  });
+  };
+  const { merges } = serve(full);
   window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
   render(<Workbench status={status} />);
   await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
@@ -209,7 +210,7 @@ async function mismatch(server: Omit<Server, "people" | "candidates">): Promise<
   expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
   showAnchor("anchor-b");
   await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("Showing results for Person A, loading Person B"));
-  return served;
+  return { merges, server: full };
 }
 
 describe("AnchorView", () => {
@@ -337,6 +338,24 @@ describe("AnchorView", () => {
     fireEvent.click(close);
     await waitFor(() => expect(screen.getByTestId("selected-count").textContent).toBe("1 selected"));
     expect(screen.getByTestId("merge-banner").textContent).toContain("Merge stopped");
+  });
+
+  it("does not carry a selection to the loading anchor from a run a 409 showed", async () => {
+    const { server } = await mismatch({});
+    // Another tab's run into the loading anchor starts after this page loaded, so only the 409 shows it.
+    server.current = run("anchor-b", "running", ["p1"]);
+    server.polled = run("anchor-b", "done", ["p1"]);
+    press("m");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Show the running merge" }));
+    const close = await screen.findByRole("button", { name: "Close" }, { timeout: 3000 });
+    // The search the run starts again is the first to answer for the loading anchor.
+    server.candidates["anchor-b"] = result("anchor-b", ["c0", "c1"]);
+    fireEvent.click(close);
+    expect(screen.getByTestId("merge-banner").textContent).toContain("into Person B");
+
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
   });
 
   it("names the run's own anchor in the banner when the run ends while another anchor is open", async () => {
