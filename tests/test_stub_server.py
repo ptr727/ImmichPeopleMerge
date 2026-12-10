@@ -10,17 +10,12 @@ from pathlib import Path
 
 import pytest
 import stub_server
+from support import free_port
 
 from immich_people_merge.workbench import Workbench
 
 TESTS = Path(__file__).parent
 SCRIPT = TESTS / "stub_server.py"
-
-
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 def fetch(url: str, key: str | None = None) -> tuple[int, bytes, str]:

@@ -1,5 +1,6 @@
 """Builders shared by the tests that run the app against a stub library."""
 
+import socket
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -15,6 +16,12 @@ from immich_people_merge.workbench import Workbench
 URL = "http://immich-server.example.invalid:2283"
 KEY = "user-key"
 ALL_PERMISSIONS = ["person.read", "person.merge", "face.read", "face.update", "asset.view", "asset.download"]
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
 
 
 def library_stub(corpus: Corpus, permissions: list[str] | None = None) -> StubImmich:

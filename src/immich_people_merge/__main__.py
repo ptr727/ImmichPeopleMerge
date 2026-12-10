@@ -24,7 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the server until it is stopped; an interrupt propagates to run, which ends the process by the signal."""
+    """Run the server until it is stopped; an interrupt propagates to interrupt.run_interruptible."""
     build_parser().parse_args(argv)
     env = load_environment()
     open_state(env.config_dir).close()

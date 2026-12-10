@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -145,8 +146,13 @@ def load_versions() -> dict[str, VersionSpec]:
     return versions
 
 
-def docker(*args: str, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    """Run one docker command to completion under a bound, capturing its output."""
+def docker(
+    *args: str, timeout: float, env: dict[str, str] | None = None, new_session: bool = False
+) -> subprocess.CompletedProcess[str]:
+    """Run one docker command to completion under a bound, capturing its output.
+
+    A command in a session of its own does not receive the Ctrl-C that reaches this script's process group.
+    """
     return subprocess.run(
         ["docker", *args],
         capture_output=True,
@@ -154,6 +160,7 @@ def docker(*args: str, timeout: float, env: dict[str, str] | None = None) -> sub
         timeout=timeout,
         env=env,
         check=False,
+        start_new_session=new_session,
     )
 
 
@@ -179,9 +186,18 @@ class Stack:
             self._files += ["-f", str(COMPOSE_ML_FILE)]
         self.started = False
 
-    def compose(self, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    def compose(
+        self, *args: str, timeout: float | None = None, new_session: bool = False
+    ) -> subprocess.CompletedProcess[str]:
         return docker(
-            "compose", "-p", self.project, *self._files, *args, timeout=timeout or self.timeout, env=self._env
+            "compose",
+            "-p",
+            self.project,
+            *self._files,
+            *args,
+            timeout=timeout or self.timeout,
+            env=self._env,
+            new_session=new_session,
         )
 
     def up(self) -> None:
@@ -201,7 +217,7 @@ class Stack:
         """Remove the project's containers, network, and volumes, then prove nothing carrying its name remains."""
         if not self.started:
             return
-        result = self.compose("down", "-v", "--remove-orphans", "--timeout", "10", timeout=180)
+        result = self.compose("down", "-v", "--remove-orphans", "--timeout", "10", timeout=180, new_session=True)
         if result.returncode != 0:
             log(f"compose down reported: {result.stderr.strip()[-400:]}")
         leftovers = self.leftovers()
@@ -536,13 +552,29 @@ def one_run(
 
 @contextlib.contextmanager
 def signal_guard() -> Iterator[None]:
-    """Ignore signals while teardown runs, so a second Ctrl-C cannot leave the project behind."""
-    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    """Hold signals while teardown runs, then raise the first one that arrived during it.
+
+    A second Ctrl-C then cannot leave the project behind, and a first one is not lost.
+    """
+    arrived: list[int] = []
+
+    def hold(signum: int, _frame: types.FrameType | None) -> None:
+        if not arrived:
+            arrived.append(signum)
+
+    previous = {
+        sig: signal.signal(sig, hold)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(sig) is not signal.SIG_IGN
+    }
     try:
         yield
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    if arrived and not interrupt.received:
+        interrupt.received.append(arrived[0])
+        raise KeyboardInterrupt
 
 
 def build_parser(versions: dict[str, VersionSpec]) -> argparse.ArgumentParser:

@@ -139,10 +139,10 @@ cleanup() {
 trap cleanup EXIT
 
 on_signal() {
-    local name="$1" number="$2"
-    echo "run.sh: interrupted by SIG$name" >&2
-    trap - "$name"
-    kill -s "$name" "$$"
+    local signame="$1" number="$2"
+    echo "run.sh: interrupted by SIG$signame" >&2
+    trap - "$signame"
+    kill -s "$signame" "$$"
     exit $((128 + number))
 }
 trap 'on_signal INT 2' INT

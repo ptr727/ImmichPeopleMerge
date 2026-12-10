@@ -1,0 +1,125 @@
+import importlib
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM there")
+
+CORPUS_DRIVER = """
+import hashlib, sys, time
+from pathlib import Path
+sys.path.insert(0, {scripts!r})
+import tier2_corpus
+from immich_people_merge import interrupt
+
+content = b"image bytes"
+image = tier2_corpus.CorpusImage(
+    "k", "https://example.invalid/a.jpg", hashlib.sha256(content).hexdigest(), 1, "pd", "p", "portrait", (), None
+)
+tier2_corpus._download = lambda _url: content
+directory = Path(sys.argv[1])
+
+def block(_self, _target):
+    print("ready", flush=True)
+    time.sleep(60)
+
+Path.replace = block
+sys.exit(interrupt.run_interruptible(lambda: (tier2_corpus.fetch_image(image, directory), 0)[1], "tier2_corpus"))
+"""
+
+TIER2_DRIVER = """
+import signal, sys, time
+from pathlib import Path
+sys.path.insert(0, {scripts!r})
+import tier2, tier2_corpus
+from immich_people_merge import interrupt
+
+marker = Path(sys.argv[1])
+
+def up(_self):
+    print("ready", flush=True)
+    time.sleep(60)
+
+tier2.Stack.up = up
+tier2.Stack.down = lambda _self: marker.write_text("down")
+tier2_corpus.load_manifest = lambda *_args: tier2_corpus.Corpus({{}}, ())
+tier2_corpus.fetch_all = lambda *_args: {{}}
+version = next(iter(tier2.load_versions()))
+entry = lambda: tier2.main(["--min-faces", "1", "--version", version])
+sys.exit(interrupt.run_interruptible(entry, "tier2", (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)))
+"""
+
+
+def signal_driver(code: str, argument: Path, sent: signal.Signals) -> tuple[int, str]:
+    """Run the driver with default signal dispositions, wait for it to say ready, signal it, and return its end."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, str(argument)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert process.stdout is not None
+        seen: list[str] = []
+        while (line := process.stdout.readline().strip()) != "ready":
+            assert line or process.poll() is None, (seen, process.communicate())
+            seen.append(line)
+        process.send_signal(sent)
+        _, errors = process.communicate(timeout=30)
+        return process.returncode, errors
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+
+
+@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
+def test_corpus_fetch_leaves_no_partial_file_when_signalled(sent: signal.Signals, tmp_path: Path) -> None:
+    status, errors = signal_driver(CORPUS_DRIVER.format(scripts=str(SCRIPTS)), tmp_path, sent)
+    assert status == -sent
+    assert f"tier2_corpus: interrupted by {sent.name}" in errors
+    assert "Traceback" not in errors
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_tier2_tears_the_stack_down_when_signalled(sent: signal.Signals, tmp_path: Path) -> None:
+    marker = tmp_path / "down"
+    status, errors = signal_driver(TIER2_DRIVER.format(scripts=str(SCRIPTS)), marker, sent)
+    assert status == -sent
+    assert f"tier2: interrupted by {sent.name}" in errors
+    assert "Traceback" not in errors
+    assert marker.read_text() == "down"
+
+
+def test_a_signal_during_teardown_is_held_and_raised_afterwards(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    tier2 = importlib.import_module("tier2")
+    from immich_people_merge import interrupt
+
+    monkeypatch.setattr(interrupt, "received", [])
+    finished: list[bool] = []
+    with pytest.raises(KeyboardInterrupt), tier2.signal_guard():
+        os.kill(os.getpid(), signal.SIGTERM)
+        finished.append(True)
+    assert finished == [True]
+    assert interrupt.received == [signal.SIGTERM]
+
+
+def test_a_signal_already_recorded_is_not_raised_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    tier2 = importlib.import_module("tier2")
+    from immich_people_merge import interrupt
+
+    monkeypatch.setattr(interrupt, "received", [signal.SIGINT])
+    with tier2.signal_guard():
+        os.kill(os.getpid(), signal.SIGTERM)
+    assert interrupt.received == [signal.SIGINT]

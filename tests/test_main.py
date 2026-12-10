@@ -1,6 +1,5 @@
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -10,6 +9,7 @@ from typing import Any
 
 import pytest
 import uvicorn
+from support import free_port
 
 from immich_people_merge.__main__ import build_parser, main
 
@@ -50,12 +50,6 @@ def test_interrupt_propagates_to_the_entry_point(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(uvicorn, "run", interrupt)
     with pytest.raises(KeyboardInterrupt):
         main([])
-
-
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM to a process there")

@@ -167,7 +167,7 @@ def build_stub(corpus_name: str, seed: int) -> StubImmich:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run both servers until a signal arrives; `run` makes the signal raise KeyboardInterrupt, which unwinds this."""
+    """Run both servers until a signal arrives; interrupt.run_interruptible makes it raise KeyboardInterrupt."""
     args = build_parser().parse_args(argv)
     stub = build_stub(args.corpus, args.seed)
     assert stub.library is not None
