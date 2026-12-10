@@ -48,20 +48,38 @@ async function stoppedRun(page: Page, reload: boolean): Promise<void> {
   await putSetting(MERGE, "merge_chunk_size", 1);
   let anchor = "";
   let far: CandidateSummary[] = [];
+  let named: CandidateSummary | null = null;
   for (const person of await laterPeople(MERGE)) {
-    const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person" && !candidate.name && candidate.best_distance > 0.4);
-    if (found.length >= 3) {
-      anchor = person.id;
-      far = found.slice(0, 4);
-      break;
+    const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person");
+    if (reload) {
+      named = found.find((candidate) => candidate.name && candidate.best_distance > 0.4) ?? null;
+      const before = named === null ? [] : found.filter((candidate) => !candidate.name && candidate.best_distance < (named?.best_distance ?? 0));
+      if (named !== null && before.length >= 2) {
+        anchor = person.id;
+        far = [...before.slice(-3), named];
+        break;
+      }
+    } else {
+      const unnamed = found.filter((candidate) => !candidate.name && candidate.best_distance > 0.4);
+      if (unnamed.length >= 3) {
+        anchor = person.id;
+        far = unnamed.slice(0, 4);
+        break;
+      }
     }
   }
   expect(anchor).not.toBe("");
   await openAll(page, MERGE, anchor);
+  const unnamedOnly = page.getByRole("button", { name: "Unnamed only" });
+  if (named !== null) {
+    await expect(unnamedOnly).toHaveAttribute("aria-pressed", "true");
+    await unnamedOnly.click();
+    await expect(unnamedOnly).toHaveAttribute("aria-pressed", "false");
+  }
   const slider = await page.getByTestId("slider-value").textContent();
   for (const candidate of far) await revealAndSelect(page, candidate.id);
   await page.keyboard.press("m");
-  await dialog(page).getByRole("button", { name: `Merge ${far.length} people` }).click();
+  await dialog(page).getByRole("button", { name: new RegExp(`^Merge ${far.length} people`) }).click();
   await expect(page.getByTestId("merge-progress-text")).toContainText(/chunk 1 of \d+/);
   await page.getByRole("button", { name: "Stop after this chunk" }).click();
   await expect(page.getByTestId("merge-headline")).toHaveText("Merge was stopped before it finished", { timeout: 30_000 });
@@ -70,6 +88,7 @@ async function stoppedRun(page: Page, reload: boolean): Promise<void> {
   const left = await ids("report-not-attempted");
   expect(merged.length).toBeGreaterThanOrEqual(1);
   expect(left.length).toBeGreaterThanOrEqual(1);
+  if (named !== null) expect(left).toContain(named.id);
 
   let reloading = reload;
   if (reload) {
@@ -87,6 +106,10 @@ async function stoppedRun(page: Page, reload: boolean): Promise<void> {
 
   await expect(page.getByTestId("selected-count")).toHaveText(`${left.length} selected`);
   await expect(page.getByTestId("slider-value")).toHaveText(slider ?? "");
+  if (named !== null) {
+    await expect(unnamedOnly).toHaveAttribute("aria-pressed", "false");
+    await expect(page.locator(`[data-candidate-id="${named.id}"]`)).toHaveAttribute("aria-selected", "true");
+  }
   await page.keyboard.press("m");
   await expect(dialog(page).getByTestId("contact-sheet")).toHaveAttribute("data-count", String(left.length));
   await expect(dialog(page).getByTestId("merge-summary")).toContainText(`${left.length} ${left.length === 1 ? "person" : "people"}`);

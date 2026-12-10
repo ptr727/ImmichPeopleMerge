@@ -68,6 +68,21 @@ describe("useCandidates", () => {
   });
 });
 
+describe("useCandidates when the store is not ready", () => {
+  it("asks for the store's state on a 503 and on no other failure", async () => {
+    let status = 503;
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve({ ok: false, status, json: () => Promise.resolve({}) })));
+    const onNotReady = vi.fn();
+    const { result } = renderHook(() => useCandidates("a", onNotReady));
+    await waitFor(() => expect(result.current.error).toContain("HTTP 503"));
+    expect(onNotReady).toHaveBeenCalledTimes(1);
+    status = 500;
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.error).toContain("HTTP 500"));
+    expect(onNotReady).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("useJson after a cache clear", () => {
   it("fetches again in a child whose parent clears the cache in its effect", async () => {
     const { clearJsonCache, useJson } = await import("./hooks");
@@ -287,6 +302,22 @@ describe("useStore cancel and refresh", () => {
     await waitFor(() => expect(polls()).toBeGreaterThan(before + 1), { timeout: 4000 });
     polled = "ready";
     await waitFor(() => expect(result.current.data?.state).toBe("ready"), { timeout: 4000 });
+  });
+
+  it("polls again after a recheck finds the store reloading", async () => {
+    let polled = "ready";
+    const fetchMock = vi.fn(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(storeBody(polled)) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => useStore());
+    await waitFor(() => expect(result.current.data?.state).toBe("ready"));
+    polled = "loading";
+    act(() => result.current.recheck());
+    await waitFor(() => expect(result.current.data?.state).toBe("loading"));
+    const before = fetchMock.mock.calls.length;
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(before), { timeout: 4000 });
+    polled = "ready";
+    await waitFor(() => expect(result.current.data?.state).toBe("ready"), { timeout: 4000 });
+    expect(result.current.error).toBeNull();
   });
 
   it("keeps the store it had when neither the refresh nor the store answers", async () => {

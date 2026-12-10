@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { ApiError, getJson, isAbort, messageOf, postJson } from "./api";
+import { ApiError, HttpError, getJson, isAbort, messageOf, postJson } from "./api";
 import { isCurrentResponse } from "./logic";
 import { PEOPLE_PAGE, missingPages, pagesForRange, peopleUrl, queryKey } from "./people";
 import type { CandidatesResponse, MergeRun, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
@@ -20,6 +20,7 @@ export interface StoreState {
   // A cancel of the load was sent and the store has not reported cancelled yet.
   cancelling: boolean;
   refresh: () => Promise<RefreshResult>;
+  recheck: () => void;
   cancelRefresh: () => void;
   cancelLoad: () => void;
 }
@@ -55,6 +56,24 @@ export function useStore(): StoreState {
   const [cancelSent, setCancelSent] = useState(false);
   const refreshAbort = useRef<AbortController | null>(null);
 
+  const readStore = useCallback(
+    (error: string | null): Promise<StoreStatus | null> =>
+      getJson<StoreStatus>("/api/store").then(
+        (data) => {
+          setState({ data, error });
+          setRound((previous) => previous + 1);
+          return data;
+        },
+        () => {
+          setState((previous) => ({ data: previous.data, error: error ?? previous.error }));
+          return null;
+        },
+      ),
+    [],
+  );
+
+  const recheck = useCallback(() => void readStore(null), [readStore]);
+
   const refresh = useCallback((): Promise<RefreshResult> => {
     const controller = new AbortController();
     refreshAbort.current = controller;
@@ -70,23 +89,13 @@ export function useStore(): StoreState {
         (error: unknown): RefreshResult | Promise<RefreshResult> => {
           if (isAbort(error)) return { status: null, error: null };
           const message = messageOf(error);
-          return getJson<StoreStatus>("/api/store").then(
-            (data): RefreshResult => {
-              setState({ data, error: message });
-              setRound((previous) => previous + 1);
-              return { status: data, error: message };
-            },
-            (): RefreshResult => {
-              setState((previous) => ({ data: previous.data, error: message }));
-              return { status: null, error: message };
-            },
-          );
+          return readStore(message).then((status) => ({ status, error: message }));
         },
       )
       .finally(() => {
         if (refreshAbort.current === controller) setRefreshing(false);
       });
-  }, []);
+  }, [readStore]);
 
   // The server may already have the refresh.
   // Cancelling only stops waiting for its answer, and the poll reports the state.
@@ -108,7 +117,7 @@ export function useStore(): StoreState {
   }, []);
 
   const cancelling = cancelSent && state.data?.state === "loading";
-  return { data: state.data, error: state.error, refreshing, cancelling, refresh, cancelRefresh, cancelLoad };
+  return { data: state.data, error: state.error, refreshing, cancelling, refresh, recheck, cancelRefresh, cancelLoad };
 }
 
 export interface CandidatesState {
@@ -120,7 +129,7 @@ export interface CandidatesState {
 
 // One request per anchor, never refetched by the controls.
 // The previous result stays until its replacement arrives.
-export function useCandidates(anchor: string | null): CandidatesState {
+export function useCandidates(anchor: string | null, onNotReady?: () => void): CandidatesState {
   const [state, setState] = useState<{ data: CandidatesResponse | null; error: string | null; settled: string | null }>({
     data: null,
     error: null,
@@ -140,10 +149,11 @@ export function useCandidates(anchor: string | null): CandidatesState {
       (error: unknown) => {
         if (isAbort(error) || current.current !== anchor) return;
         setState((previous) => ({ data: previous.data, error: messageOf(error), settled: anchor }));
+        if (error instanceof HttpError && error.status === 503) onNotReady?.();
       },
     );
     return () => controller.abort();
-  }, [anchor, attempt]);
+  }, [anchor, attempt, onNotReady]);
 
   const retry = useCallback(() => {
     setState((previous) => ({ ...previous, error: null, settled: null }));

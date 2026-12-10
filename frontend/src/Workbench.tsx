@@ -76,6 +76,8 @@ interface Carry {
   base: CandidatesResponse | null;
   owner: CandidatesResponse | null;
   slider: number;
+  kind: KindFilter;
+  unnamedOnly: boolean;
 }
 
 type Banner = { anchorId: string; run: MergeRun; note: string | null };
@@ -139,12 +141,13 @@ interface AnchorViewProps {
   // A live run moved people, so the browser's listing is out of date.
   onMerged: () => void;
   refresh: () => Promise<RefreshResult>;
+  recheck: () => void;
   kept: RunEnd | null;
   onKeep: (kept: RunEnd | null) => void;
 }
 
-function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh, kept, onKeep }: AnchorViewProps) {
-  const fetched = useCandidates(anchorId);
+function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh, recheck, kept, onKeep }: AnchorViewProps) {
+  const fetched = useCandidates(anchorId, recheck);
   const { error, loading, retry } = fetched;
   const data = fetched.data;
   // The header follows the URL, and everything tied to the grid follows the result that the grid shows.
@@ -199,6 +202,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   else if (carry !== null && carry.owner === null && data !== null && data !== carry.base && data.anchor_id === carry.anchorId) {
     setCarry({ ...carry, owner: data });
     setOverride({ owner: data, value: carry.slider });
+    setChips({ key: presetKey, kind: carry.kind, unnamedOnly: carry.unnamedOnly });
   }
   if (banner !== null && banner.anchorId !== anchorId) setBanner(null);
   const hover = hoverState !== null && hoverState.owner === data ? hoverState.candidate : null;
@@ -412,7 +416,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const afterRun = (run: MergeRun) => {
     const kept = pruneMerged(scoped.selected, run);
     update((base) => ({ ...base, selected: pruneMerged(base.selected, run), rangeBase: null }));
-    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, slider: sliderValue });
+    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, slider: sliderValue, kind, unnamedOnly });
     setBanner({ anchorId, run, note: null });
     if (run.mode === "live") onMerged();
     void refresh().then(({ status: store, error: problem }) => {
@@ -826,11 +830,12 @@ function AttachedRun({ onMerged, refresh }: { onMerged: () => void; refresh: () 
 interface ReadyProps {
   status: Status | null;
   refresh: () => Promise<RefreshResult>;
+  recheck: () => void;
   kept: RunEnd | null;
   onKeep: (kept: RunEnd | null) => void;
 }
 
-function Ready({ status, refresh, kept, onKeep }: ReadyProps) {
+function Ready({ status, refresh, recheck, kept, onKeep }: ReadyProps) {
   const route = useRoute();
   const browser = usePeopleBrowser();
   const { anchor, mode, open, close } = route;
@@ -845,7 +850,7 @@ function Ready({ status, refresh, kept, onKeep }: ReadyProps) {
       </>
     );
   }
-  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} refresh={refresh} kept={kept} onKeep={onKeep} />;
+  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} refresh={refresh} recheck={recheck} kept={kept} onKeep={onKeep} />;
 }
 
 export default function Workbench({ status }: { status: Status | null }) {
@@ -869,5 +874,5 @@ export default function Workbench({ status }: { status: Status | null }) {
       />
     );
   }
-  return <Ready status={status} refresh={store.refresh} kept={kept} onKeep={setKept} />;
+  return <Ready status={status} refresh={store.refresh} recheck={store.recheck} kept={kept} onKeep={setKept} />;
 }
