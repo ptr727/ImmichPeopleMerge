@@ -513,7 +513,7 @@ class MergeManager:
                 refusal = write_refusal(self._env.server_version, self._env.allow_untested_version)
                 if refusal is not None:
                     raise MergeRefused(403, refusal)
-            view = self._workbench.merge_view([anchor, *people], faces)
+            view = self._workbench.merge_view([anchor, *people], faces, every_face=True)
             if anchor not in view.people:
                 raise MergeRefused(404, f"{anchor} is not in the face store")
             eligible_people = [view.people[item] for item in people if item in view.people]

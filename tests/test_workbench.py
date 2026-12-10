@@ -828,11 +828,12 @@ def test_a_merge_view_lists_every_face_the_source_holds_for_a_person(corpus: Cor
     bench = Workbench(FixtureSource(corpus.faces, corpus.assignments, outside_store={hidden: person}))
     assert bench.load().state == "ready"
     store_faces = [face for face, owner in corpus.assignments.face_person.items() if owner == person]
-    view = bench.merge_view([person, other, "missing"], [hidden])
+    view = bench.merge_view([person, other, "missing"], [hidden], every_face=True)
     assert view.people[person].face_ids == (*store_faces, hidden)
     assert hidden not in view.people[other].face_ids
     assert "missing" not in view.people
     assert hidden not in view.faces
+    assert bench.merge_view([person], []).people[person].face_ids == tuple(store_faces)
 
 
 def test_exhausted_capacity_on_a_merge_view_answers_not_ready(corpus: Corpus) -> None:

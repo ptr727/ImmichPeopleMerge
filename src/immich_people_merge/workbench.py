@@ -119,9 +119,10 @@ class Searched:
 
 @dataclass(frozen=True)
 class MergePerson:
-    """A person as a merge sees it: the identity fields and every face, recorded before the person is merged.
+    """A person as a merge sees it: the identity fields and its faces, recorded before the person is merged.
 
-    `face_ids` is read from the source, so it holds the faces the store leaves out as well as the store faces.
+    In a view read with `every_face`, as the merge journal's view is, `face_ids` is every face the source holds.
+    That includes the faces the store leaves out. In any other view it is the person's store faces.
     """
 
     id: str
@@ -453,19 +454,24 @@ class Workbench:
             del store
             return self._status
 
-    def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str]) -> MergeView:
+    def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str], *, every_face: bool = False) -> MergeView:
         """Re-read assignments, then report the requested people and faces that still exist, as one step.
 
-        A person's `face_ids` is every face the source holds for it, not only the store faces.
+        With `every_face`, each person's `face_ids` is read from the source and holds the faces the store leaves out.
+        Otherwise it holds the person's store faces, and the view costs no read beyond the assignments.
         """
         with self._lock:
             store, _ = self._ready()
             if self._reread(store):
                 del store
                 raise NotReady(self._state, self._error)
-            assert self._source is not None
             rows = {pid: store.person_index[pid] for pid in person_ids if pid in store.person_index}
-            faces_of: Mapping[str, Sequence[str]] = self._source.load_person_faces(list(rows)) if rows else {}
+            faces_of: Mapping[str, Sequence[str]]
+            if every_face:
+                assert self._source is not None
+                faces_of = self._source.load_person_faces(list(rows)) if rows else {}
+            else:
+                faces_of = _store_faces(store, rows)
             people: dict[str, MergePerson] = {}
             for pid, row in rows.items():
                 record = store.people[row]
@@ -678,3 +684,14 @@ def _face_row(rows: _FaceRows, face_id: str, row: int) -> FaceRow:
 def _box(store: FaceStore, row: int) -> tuple[int, int, int, int]:
     box = store.boxes[row]
     return int(box[0]), int(box[1]), int(box[2]), int(box[3])
+
+
+def _store_faces(store: FaceStore, rows: Mapping[str, int]) -> dict[str, list[str]]:
+    """The store faces of each person, by person id, from the person rows given."""
+    faces_of: dict[str, list[str]] = {pid: [] for pid in rows}
+    if rows:
+        ids = {row: pid for pid, row in rows.items()}
+        owned = np.flatnonzero(np.isin(store.face_person, np.fromiter(rows.values(), dtype=np.int32)))
+        for face_row, person_row in zip(owned.tolist(), store.face_person[owned].tolist(), strict=True):
+            faces_of[ids[person_row]].append(store.face_ids[face_row])
+    return faces_of
