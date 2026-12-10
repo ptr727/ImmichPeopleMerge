@@ -1,6 +1,6 @@
 # Example service for any Immich installation.
-# Place it beside Immich's own docker-compose.yml so the service names `immich-server` and `database` resolve.
-# Run it with the same project: docker compose -f docker-compose.yml -f compose.yml up -d
+# Save it as immich-people-merge.yml beside Immich's own docker-compose.yml, since a compose.yml there would replace Immich's file.
+# Run it with the same project: docker compose -f docker-compose.yml -f immich-people-merge.yml up -d
 # The README's Setup section gives every step, from the database role to the directories owned by uid 1000.
 services:
   immich-people-merge:

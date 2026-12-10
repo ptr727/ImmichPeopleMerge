@@ -37,7 +37,7 @@ It runs as a container beside Immich, and the [Setup](#setup) section below give
 - Finds every person and loose face within a chosen distance of one person, using Immich's face embeddings.
 - Lets you check the candidates visually and merge them into the person in bulk, with dry run on by default.
 - Keeps a journal of every merge run.
-- Explains Immich's face recognition settings, and changes them only through an opt-in admin key.
+- Explains Immich's face recognition settings, and changes them only once you allow it.
 - Tested against Immich 3.4.2 and a 4.0.0 release candidate.
 
 See [Release History][history] for complete release notes and older versions.
@@ -106,11 +106,14 @@ The key belongs to your account, and the tool only reads and merges that account
 An optional second key, from an admin account, lets the Settings page show Immich's face recognition settings and job queues.
 Give it `adminConfig.read` and `queue.read`.
 Add `adminConfig.update` only if you want the tool to change those settings.
-Changing them also needs "Allow this tool to change Immich settings" ticked on the Settings page, and a setting Immich's own config file manages stays read-only.
+
+The tool changes no Immich setting, your People preferences included, until you tick "Allow this tool to change Immich settings" on its Settings page.
+A server setting that Immich's own config file manages stays read-only.
 
 ### 3. Prepare the Files
 
-Work in the directory holding Immich's `docker-compose.yml`, and download the example [`compose.yml`][compose] there.
+Work in the directory holding Immich's `docker-compose.yml`, and save the example [`compose.yml`][compose] there as `immich-people-merge.yml`.
+Do not keep the name `compose.yml`, since Compose would then load it in place of Immich's own file for every plain `docker compose` command.
 The container runs as uid 1000 on a read-only root filesystem, so create its directories owned by uid 1000.
 The example compose file refuses to start while either directory is missing, rather than letting Docker create it owned by root.
 
@@ -125,19 +128,19 @@ A password with characters such as `@`, `:`, or `/` must be percent-encoded in t
 ```shell
 printf '%s\n' '<api key>' > .secrets/immich_api_key
 printf '%s\n' 'postgresql://peoplemerge_ro:<password>@database:5432/immich' > .secrets/immich_database_url
-sudo chown 1000:1000 .secrets/*
 chmod 600 .secrets/*
+sudo chown 1000:1000 .secrets/*
 ```
 
 For the optional admin key, write `.secrets/immich_admin_api_key` the same way.
-Then uncomment the `IMMICH_ADMIN_API_KEY_FILE` line and both `immich_admin_api_key` entries in `compose.yml`.
+Then uncomment the `IMMICH_ADMIN_API_KEY_FILE` line and both `immich_admin_api_key` entries in `immich-people-merge.yml`.
 
 ### 4. Start It
 
 Start it as part of Immich's project, so the service names `immich-server` and `database` resolve.
 
 ```shell
-docker compose -f docker-compose.yml -f compose.yml up -d
+docker compose -f docker-compose.yml -f immich-people-merge.yml up -d
 ```
 
 Open `http://127.0.0.1:8080`, or the address your reverse proxy gives it.
@@ -165,6 +168,17 @@ The tool keeps a journal of every run, listed under Recent merges on the Status 
 | `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` allows live merges on an Immich version outside the tested range | unset |
 
 `/config` holds `settings.json` and the `state.db` journal, and `/cache` holds the face crop cache.
+
+`settings.json` holds the tool's own settings.
+The tool applies a hand edit without a restart, and keeps the last good settings while the file cannot be read.
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `dry_run` | Simulates merges instead of sending them | `true` |
+| `default_distance_cap` | Initial distance cap for a candidate search, above 0 and at most 1 | `0.6` |
+| `merge_chunk_size` | People per merge call | `50` |
+| `theme` | `dark` or `light` | `dark` |
+| `allow_immich_config_writes` | Lets the tool change Immich settings, set by the Settings page checkbox | `false` |
 Stop the tool while you upgrade Immich across a major version, and check the Status page once it is back.
 
 ## How This Project Is Built

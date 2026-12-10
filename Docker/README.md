@@ -18,11 +18,12 @@ It runs beside Immich, in Immich's own compose project, and needs three things f
 - An Immich API key with `user.read`, `person.read`, `face.read`, `asset.read`, `asset.view`, and `person.merge`, plus `face.update` to assign loose faces and `asset.download` to zoom to full size.
 - `./config` and `./cache` directories owned by uid 1000, since the container runs as uid 1000 on a read-only root filesystem.
 
-Download the example [`compose.yml`][compose-link] into the directory holding Immich's `docker-compose.yml`.
+Save the example [`compose.yml`][compose-link] as `immich-people-merge.yml` in the directory holding Immich's `docker-compose.yml`.
+A file named `compose.yml` there would replace Immich's own file for every plain `docker compose` command.
 Write the key and the database URL to the secret files it names, and start both together.
 
 ```shell
-docker compose -f docker-compose.yml -f compose.yml up -d
+docker compose -f docker-compose.yml -f immich-people-merge.yml up -d
 ```
 
 The tool starts in dry run, so merges only simulate until you set `"dry_run": false` in `config/settings.json`.
