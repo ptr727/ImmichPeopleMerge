@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App, { pageFromHash } from "./App";
 import type { Status } from "./types";
@@ -135,5 +135,24 @@ describe("Routing", () => {
     await waitFor(() => expect(screen.getByText("The face store is not configured")).toBeTruthy());
     expect(screen.getByText("No face source")).toBeTruthy();
     await waitFor(() => expect(document.documentElement.classList.contains("dark")).toBe(false));
+  });
+
+  it("follows a popstate that changes the page", async () => {
+    window.location.hash = "#/status";
+    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === "/api/store" ? unconfigured : status) }),
+      ),
+    );
+    render(<App />);
+    expect(screen.getByRole("link", { name: "Status" }).getAttribute("aria-current")).toBe("page");
+    act(() => {
+      window.history.replaceState(null, "", "#/");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(screen.getByRole("link", { name: "Workbench" }).getAttribute("aria-current")).toBe("page");
+    await waitFor(() => expect(screen.getByText("The face store is not configured")).toBeTruthy());
   });
 });
