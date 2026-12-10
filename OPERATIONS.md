@@ -94,7 +94,7 @@ The tool keeps its state in two directories, and never writes to Immich's databa
 
 - `/config` holds `settings.json` and `state.db`, and is the one directory to back up.
 - `/cache` holds face crops only.
-  Deleting it is safe, since a missing crop is cut again from Immich's preview.
+  Deleting it while the tool is stopped is safe, since a missing crop is cut again from Immich's preview.
 
 `settings.json` is recreated with its defaults, dry run on, when it is missing.
 While it cannot be read, the tool keeps the last good settings and the Status page says why.
@@ -113,8 +113,9 @@ Check those in Immich before merging them again.
 - **The Status page** shows whether the tool reached Immich and the database, which permissions each key carries, and whether merges are live.
   It also names any table the database role cannot read, and why `settings.json` could not be read.
 - **`/healthz`** is the endpoint the container health check probes.
-- **A failed browser spec** leaves its traces and screenshots in `frontend/test-results`, or the directory `--out` names.
-  CI uploads them as the `playwright-test-results` artifact when the frontend job fails.
+- **A failed browser spec** reports its error in the run's output.
+  `frontend/e2e/run.sh` writes the run's screenshots and traces to `frontend/test-results`, or the directory `--out` names.
+  CI uploads that directory as the `playwright-test-results` artifact when the frontend job fails.
 - **A Tier 2 run** logs every wait as met, timed out, or the check itself failing, so a stalled run names its wait.
 
 ## Tool Usage
@@ -189,8 +190,11 @@ Search these before writing a helper that does the same job.
 - `ImmichClient` in `src/immich_people_merge/immich_client.py` is the app's one REST client for Immich, and its `_object()` refuses a response body that is not a JSON object.
 - `src/immich_people_merge/immich_schema.py` holds every query the app runs against Immich's tables, and `src/immich_people_merge/state.py` the only one holding SQL against `state.db`.
 - `read_secret()` in `src/immich_people_merge/config.py` reads a secret from `NAME_FILE` or `NAME`.
-- `write_settings()` and `SettingsStore` in `src/immich_people_merge/config.py` write `settings.json` atomically and reload it when its mtime changes.
-- `ImageCache` in `src/immich_people_merge/media.py` is the size-bounded disk cache, replacing entries atomically and evicting the oldest first.
+- `SettingsStore` in `src/immich_people_merge/config.py` is the app's one reader and writer of `settings.json`, and reloads it when its mtime changes.
+- `ImageCache` in `src/immich_people_merge/media.py` is the size-bounded disk cache, evicting the oldest entries first.
 - `write_refusal()` in `src/immich_people_merge/tested_versions.py` is the version gate that merges and settings writes both check.
 - `run_interruptible()` in `src/immich_people_merge/interrupt.py` handles SIGINT and SIGTERM for the entry point, the scripts, and the stub server.
 - `tests/stub_immich.py` is the stub Immich, and `tests/support.py` builds the app against it for tests.
+
+Atomic file replacement is not consolidated yet.
+`write_settings()` in `src/immich_people_merge/config.py`, `ImageCache.put()` in `src/immich_people_merge/media.py`, and `scripts/tier2_corpus.py` each write a temporary file and replace the target.
