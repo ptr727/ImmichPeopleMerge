@@ -12,12 +12,23 @@ import pytest
 from conftest import Tier2, portrait_people
 
 from immich_people_merge import state
-from immich_people_merge.immich_client import ImmichClient
+from immich_people_merge.immich_client import ImmichClient, ImmichError
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager
 from immich_people_merge.postgres_source import PostgresSource
 from immich_people_merge.workbench import Workbench
 
 WAIT_SECONDS = 120.0
+
+
+def server_version_or_none(tier2: Tier2) -> str | None:
+    """The server version now, or None when it cannot be read, as the app reads it for every write gate."""
+    client = ImmichClient(tier2.url, tier2.api_key)
+    try:
+        return client.server_version()
+    except ImmichError:
+        return None
+    finally:
+        client.close()
 
 
 @pytest.fixture
@@ -37,7 +48,7 @@ def manager(tier2: Tier2, tmp_path: Path, workbench: Workbench) -> MergeManager:
             settings=lambda: (False, 50),
             permissions=lambda: permissions,
             live_executor=lambda: ApiExecutor(ImmichClient(tier2.url, tier2.api_key)),
-            server_version=lambda: ImmichClient(tier2.url, tier2.api_key).server_version(),
+            server_version=lambda: server_version_or_none(tier2),
             allow_untested_version=False,
         ),
     )

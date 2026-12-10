@@ -197,6 +197,7 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
 - **A Face Settings explorer is part of version 1.**
   It is read-write but gated.
   A write needs an admin key with `adminConfig.update`, an in-app toggle that is on, and a config that is not file-managed.
+  It also needs an Immich version in the tested range, as every write does.
   Each write is diffed, re-read before the write, verified after (exactly one field changed), and journaled.
 - **Jobs are explained and deep-linked, never started.**
   The only start endpoint, `PUT /jobs/{name}`, is deprecated.
@@ -585,7 +586,7 @@ Production wiring has no face source until phase 6, so its workbench stays `unco
 - **Admin key permissions:**
   The key must belong to an admin, since every admin config route and `GET /queues` require one.
   `adminConfig.read` shows live settings.
-  `adminConfig.update` plus the in-app toggle enables settings writes.
+  `adminConfig.update` plus the in-app toggle enables settings writes on an Immich version in the tested range.
   `queue.read` shows queue status.
 - **The container runs non-root with a read-only root filesystem** and writable volumes only for `/config` and `/cache`.
 - **Version 1 has no login of its own.**
@@ -1280,6 +1281,7 @@ The README explains the settings below, what each does to the data, and the reas
   Document what the page shows, that it never starts a job, and how to run the follow-up jobs in Immich.
 - **The gated write toggle.**
   Document that settings writes need the `allow_immich_config_writes` setting on, an admin key with `adminConfig.update`, and a config that is not file-managed.
+  Document that they also need an Immich version in the tested range.
   Document the diff, verify, and journal steps.
 - **The two keys.**
   Document the main key and the optional admin key, their permissions, and that a key without `person.merge` forces dry-run.

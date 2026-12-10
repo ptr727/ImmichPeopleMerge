@@ -214,7 +214,7 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
 
 
 def _server_version_or_none(deps: Dependencies) -> str | None:
-    """The Immich version read now, or None when it cannot be read; a merge run reads it the same way."""
+    """The Immich version read now, or None when it cannot be read; every write gate reads it this way."""
     env = deps.env
     if env.immich_url is None:
         return None
@@ -429,16 +429,6 @@ def create_app(deps: Dependencies) -> FastAPI:
         finally:
             client.close()
 
-    def server_version() -> str:
-        """The server's version as Immich reports it now."""
-        client = immich_client()
-        try:
-            return client.server_version()
-        except ImmichError as error:
-            raise MergeRefused(502, f"Reading the Immich version: {error}") from error
-        finally:
-            client.close()
-
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
         return current.dry_run, current.merge_chunk_size
@@ -450,7 +440,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             tool_settings,
             key_permissions,
             lambda: ApiExecutor(immich_client()),
-            server_version,
+            lambda: _server_version_or_none(deps),
             deps.env.allow_untested_version,
         ),
     )

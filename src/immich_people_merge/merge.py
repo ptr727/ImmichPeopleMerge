@@ -470,14 +470,16 @@ def _unmerged(
 
 @dataclass(frozen=True)
 class MergeEnvironment:
-    """What the manager needs from the app: live settings, the key's permissions, and an executor factory."""
+    """What the manager needs from the app: live settings, the key's permissions, an executor factory, and the version.
+
+    The server version is read as Immich reports it now, and is None when it cannot be read.
+    """
 
     config_dir: Path
     settings: Callable[[], tuple[bool, int]]
     permissions: Callable[[], list[str] | None]
     live_executor: Callable[[], MergeExecutor]
-    # The server's version as Immich reports it now; raises MergeRefused when it cannot be read.
-    server_version: Callable[[], str]
+    server_version: Callable[[], str | None]
     allow_untested_version: bool
 
 
@@ -491,12 +493,6 @@ class MergeManager:
         self._runs: dict[int, MergeRun] = {}
         self._current: MergeRun | None = None
         state.interrupt_open_merges(environment.config_dir)
-
-    def _server_version_or_none(self) -> str | None:
-        try:
-            return self._env.server_version()
-        except MergeRefused:
-            return None
 
     def start(self, anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]) -> dict[str, Any]:
         """Validate, classify, journal, and start a run; answer its state document or raise MergeRefused."""
@@ -514,7 +510,7 @@ class MergeManager:
                     raise MergeRefused(403, "The API key lacks face.update, which assigning faces needs")
             if mode == "live":
                 # The version is read at this run's start, never cached, so a restart of the stack costs nothing.
-                refusal = write_refusal(self._server_version_or_none, self._env.allow_untested_version)
+                refusal = write_refusal(self._env.server_version, self._env.allow_untested_version)
                 if refusal is not None:
                     raise MergeRefused(403, refusal)
             view = self._workbench.merge_view([anchor, *people], faces)
