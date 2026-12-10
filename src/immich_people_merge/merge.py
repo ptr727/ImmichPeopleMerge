@@ -206,7 +206,13 @@ class MergeRun:
         with self._lock:
             outcome, finished = self._outcome, self._finished_at
             in_flight = [item for item in self._in_flight if item["id"] not in self._unsent]
-            unsent = [item for item in self._in_flight if item["id"] in self._unsent]
+            held = {item["id"] for item in in_flight} | self._settled
+            unsent = [
+                {"id": item.id, "kind": kind}
+                for items, kind in ((self._people, "person"), (self._faces, "face"))
+                for item in items
+                if item.id not in held
+            ]
         return {
             "run_id": str(self.journal_id),
             "journal_id": self.journal_id,
@@ -316,9 +322,10 @@ class MergeRun:
     def _mark_sent(self, item_id: str) -> None:
         """Count one id as sent and journal the ids whose requests have started as in flight."""
         with self._lock:
-            self._unsent.discard(item_id)
-            started = [item for item in self._in_flight if item["id"] not in self._unsent]
+            started = [item for item in self._in_flight if item["id"] not in self._unsent or item["id"] == item_id]
         self._save(started)
+        with self._lock:
+            self._unsent.discard(item_id)
 
     def _execute(self) -> None:
         size = self._chunk_size
