@@ -928,11 +928,11 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
      In dry run it says why ("Dry run is on in Settings" or "The API key lacks person.merge") and the button reads "Simulate merge".
      Live, the button reads "Merge N people and L faces".
      With dry run off and the key's permissions unreadable or no key set, no mode is announced, since the permissions are unknown.
-     The dialog shows "Merging is off" with how to proceed, and the button is disabled.
+     The dialog shows "Merging is off" with how to proceed, and the disabled button reads "Merge".
      This reason comes before the untested-version one when both apply.
      The Status page then shows it in place of the version refusal, beside the version note.
      On an untested Immich version a live merge shows "Merging is off" with the version, the tested range, and the override.
-     The button is disabled.
+     The button is disabled and reads "Merge".
    - warnings, each counted and listed.
      They cover selected candidates that share a photo with the anchor, and named people among the sources.
      Immich keeps the anchor's name and copies a source's name only where the anchor has none.

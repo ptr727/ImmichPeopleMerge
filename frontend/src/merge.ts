@@ -69,8 +69,8 @@ export function mergeMode(status: Status): MergeModeInfo {
   let blocked: string | null = null;
   if (unknown) {
     const cause = status.key.present
-      ? "The API key's permissions could not be read (check the Immich URL and the key), so whether it holds person.merge is unknown"
-      : "No API key is set";
+      ? "The API key's permissions could not be read, so whether it holds person.merge is unknown"
+      : "No API key is set (set IMMICH_API_KEY or IMMICH_API_KEY_FILE)";
     blocked = `${cause}, so merging is off until that is resolved. Turn on Dry run in Settings to simulate meanwhile.`;
   } else if (!dryRun && !check.merge_allowed) {
     blocked = untestedReason(status.immich.version, check, "merging is off", remedy);

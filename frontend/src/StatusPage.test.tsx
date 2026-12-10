@@ -37,7 +37,7 @@ describe("Status page merge mode", () => {
 
   it("gives the key reason when no key is set", async () => {
     await showStatus({ ...status, key: { present: false, permissions: null, error: null } } as Status);
-    expect(screen.getByText(/No API key is set, so merging is off/)).toBeTruthy();
+    expect(screen.getByText(/No API key is set \(set IMMICH_API_KEY or IMMICH_API_KEY_FILE\), so merging is off/)).toBeTruthy();
     expect(screen.queryByText(/refused on this Immich version/)).toBeNull();
   });
 

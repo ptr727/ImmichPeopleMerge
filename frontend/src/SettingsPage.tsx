@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 import type { ApplyResult, ChangeRecord, FaceSetting, FaceSettingsDocument, Preview, Settings, Status } from "./types";
-import { ApiError, postJson, putJson } from "./api";
+import { ApiError, messageOf, postJson, putJson } from "./api";
 import { Card, Note, Row } from "./ui";
 import { useChanges, useFaceSettings } from "./useFaceSettings";
 import { usePolled } from "./usePolled";
@@ -61,7 +61,7 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
       setPreview(await postJson<Preview>("/api/face-settings/preview", { key: setting.key, value: parsed() }));
     } catch (e) {
       setPreview(null);
-      setError(e instanceof Error ? e.message : String(e));
+      setError(messageOf(e));
     } finally {
       setBusy(false);
     }
@@ -86,7 +86,7 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
         // A 409 means the preview no longer describes Immich; the server's detail says why.
         setError(e.message);
       } else {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(messageOf(e));
       }
     } finally {
       setBusy(false);
@@ -232,7 +232,7 @@ function ToolSettings({ onChanged }: { onChanged: () => void }) {
       refetch();
       onChanged();
     } catch (e) {
-      setPutError(e instanceof Error ? e.message : String(e));
+      setPutError(messageOf(e));
     } finally {
       setBusy(false);
     }
