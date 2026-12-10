@@ -308,7 +308,7 @@ class MergeRun:
     def _begin_write(self, items: list[dict[str, str]]) -> None:
         """Journal the ids about to be sent as in flight, and only then hold them in memory as in flight and unsent.
 
-        A face group journals its loose faces before its first request, so it costs one write rather than one a face.
+        A face group journals its loose faces before its first request, so it costs one write, not one per face.
         A crash may then list a face never sent as in flight, but never lists a face that was sent as unsent.
         """
         self._save(items)
