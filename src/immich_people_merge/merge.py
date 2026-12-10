@@ -205,6 +205,7 @@ class MergeRun:
         """The state document."""
         with self._lock:
             outcome, finished = self._outcome, self._finished_at
+            in_flight = list(self._in_flight)
         return {
             "run_id": str(self.journal_id),
             "journal_id": self.journal_id,
@@ -213,6 +214,8 @@ class MergeRun:
             "outcome": outcome,
             "anchor_id": self._anchor_id,
             **self.results(),
+            "in_flight": in_flight,
+            "unsent": [],
             "people": _people_summary(self._people),
             "started_at": self._started_at,
             "finished_at": finished,
@@ -626,6 +629,8 @@ def _journal_document(row: dict[str, Any], people: list[dict[str, Any]] | None) 
         "failed": results.get("failed", []),
         "not_attempted": results.get("not_attempted", []),
         "error": results.get("error"),
+        "in_flight": results.get("in_flight", []),
+        "unsent": results.get("unsent", []),
         "started_at": row["created_at"],
         "finished_at": row["finished_at"],
         **({} if people is None else {"people": people}),

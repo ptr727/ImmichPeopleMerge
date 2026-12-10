@@ -912,6 +912,9 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    So a crash leaves a true record of what may have reached Immich.
    At the end the run sets `outcome` and `finished_at`.
    At startup every row still without an outcome is set to `interrupted`.
+   That sweep keeps the row's `in_flight` list, the people and faces that may already be merged in Immich.
+   It also adds an `unsent` list, the payload's people and faces that were never sent and are not settled.
+   Both lists appear in the run's state document, so an admin can tell what to check in Immich and what to re-run.
 5. **People go first, in chunks of at most `merge_chunk_size` ids (default 50) one at a time** as `POST /people/merge` with `[anchor, ...chunk]`.
    Chunks never run concurrently, and only one run exists at a time.
    Immich makes the first id that passes its access check the target (section 12).

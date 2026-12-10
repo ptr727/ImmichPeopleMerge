@@ -134,18 +134,56 @@ def finish_merge(config_dir: Path, journal_id: int, outcome: str, results: dict[
     return finished
 
 
+def _unsent_ids(payload_json: str | None, results: dict[str, Any]) -> list[dict[str, str]]:
+    """The people and faces the journal payload lists that no results bucket accounts for, in payload order."""
+    try:
+        payload: Any = json.loads(payload_json) if payload_json else {}
+    except ValueError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    accounted: set[str] = set()
+    for bucket in ("merged", "failed", "not_attempted", "in_flight"):
+        for entry in results.get(bucket) or []:
+            if isinstance(entry, dict) and "id" in entry:
+                accounted.add(str(cast("dict[str, Any]", entry)["id"]))
+    unsent: list[dict[str, str]] = []
+    for key, kind in (("people", "person"), ("faces", "face")):
+        listed: Any = cast("dict[str, Any]", payload).get(key)
+        for entry in listed if isinstance(listed, list) else []:  # pyright: ignore[reportUnknownVariableType]
+            item_id: Any = cast("dict[str, Any]", entry).get("id") if isinstance(entry, dict) else None
+            if isinstance(item_id, str) and item_id not in accounted:
+                unsent.append({"id": item_id, "kind": kind})
+    return unsent
+
+
 def interrupt_open_merges(config_dir: Path) -> int:
     """Mark every journal row that never got an outcome as interrupted; return how many there were.
 
+    Each such row keeps its `in_flight` chunk, which may have reached Immich.
+    It gains an `unsent` list of the payload's people and faces that were neither sent nor settled.
     A missing state.db has nothing to sweep and is left uncreated.
     """
     if not (config_dir / "state.db").exists():
         return 0
     with closing(open_state(config_dir)) as conn, conn:
-        cursor = conn.execute(
-            "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ? WHERE outcome IS NULL", (_now(),)
-        )
-        return cursor.rowcount
+        open_rows = conn.execute(
+            "SELECT id, payload_json, results_json FROM merge_journal WHERE outcome IS NULL"
+        ).fetchall()
+        now = _now()
+        for journal_id, payload_json, results_json in open_rows:
+            try:
+                loaded: Any = json.loads(results_json) if results_json else {}
+            except ValueError:
+                loaded = {}
+            results: dict[str, Any] = cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else {}
+            results.setdefault("in_flight", [])
+            results["unsent"] = _unsent_ids(payload_json, results)
+            conn.execute(
+                "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ?, results_json = ? WHERE id = ?",
+                (now, json.dumps(results), journal_id),
+            )
+        return len(open_rows)
 
 
 _MERGE_COLUMNS = "id, created_at, finished_at, anchor_person_id, mode, outcome, results_json"

@@ -455,6 +455,30 @@ def test_startup_marks_open_journal_rows_interrupted(tmp_path: Path, corpus: Cor
     assert interrupt_open_merges(config) == 0
 
 
+def test_an_interrupted_run_names_the_in_flight_and_unsent_people(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    second_chunk = threading.Event()
+    release = threading.Event()
+
+    def hold_second_chunk(call: int, phase: str) -> None:
+        if (call, phase) == (2, "before"):
+            second_chunk.set()
+            assert release.wait(20)
+
+    live.stub.merge_hook = hold_second_chunk
+    sources = live.sources[:6]
+    run_id = live.start(sources).json()["run_id"]
+    assert second_chunk.wait(20)
+    restarted, _ = make_app(tmp_path, library_stub(corpus))
+    document = restarted.get(f"/api/merge/{run_id}").json()
+    release.set()
+    assert document["outcome"] == "interrupted"
+    assert ids_of(document["merged"]) == sources[:2]
+    assert ids_of(document["in_flight"]) == sources[2:4]
+    assert ids_of(document["unsent"]) == sources[4:]
+    assert {item["kind"] for item in document["in_flight"] + document["unsent"]} == {"person"}
+
+
 def test_an_older_run_is_served_from_the_journal(tmp_path: Path, corpus: Corpus) -> None:
     first = Live(tmp_path, corpus)
     document = first.run(first.sources[:3])
