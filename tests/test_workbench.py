@@ -4,7 +4,7 @@ import threading
 import time
 import weakref
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -39,6 +39,9 @@ class FailingSource:
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         raise AssertionError("not reached")
 
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        raise AssertionError("not reached")
+
     def load_assignments(self) -> AssignmentSnapshot:
         raise AssertionError("not reached")
 
@@ -53,6 +56,9 @@ class SlowSource:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()
@@ -81,6 +87,7 @@ def test_every_read_refuses_before_ready() -> None:
         lambda: bench.asset_faces("x"),
         lambda: bench.face("x"),
         lambda: bench.has_asset("x"),
+        lambda: bench.merge_view(["x"], ["y"]),
     ]
     for call in calls:
         with pytest.raises(NotReady):
@@ -135,6 +142,9 @@ class FlakySource:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()
@@ -398,6 +408,9 @@ class RecordingSource:
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
 
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
+
     def load_assignments(self) -> AssignmentSnapshot:
         snapshot = self.inner.load_assignments()
         self.seen.append(snapshot)
@@ -536,6 +549,9 @@ class StepSource:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         self.calls.append("assignments")
@@ -680,6 +696,9 @@ def test_a_face_that_vanishes_between_the_two_reads_is_left_out(corpus: Corpus) 
         def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
             return source.load_faces_by_id([face_id for face_id in face_ids if face_id != ids[-1]])
 
+        def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+            return source.load_person_faces(person_ids)
+
     racing = Racing()
     bench._source = racing  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
     edit = AssetEdit(90, 20, 10)
@@ -706,6 +725,9 @@ class ReleasedFirst:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()
@@ -780,6 +802,9 @@ class CheckpointSource:
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
 
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
+
     def load_assignments(self) -> AssignmentSnapshot:
         raise AssertionError("a cancelled load never reaches the assignments")
 
@@ -795,6 +820,19 @@ def test_cancel_stops_a_load_inside_the_faces_read(corpus: Corpus) -> None:
     assert source.checkpoints > 0
     with pytest.raises(NotReady):
         bench.people()
+
+
+def test_a_merge_view_lists_every_face_the_source_holds_for_a_person(corpus: Corpus) -> None:
+    person, other = corpus.largest_person[0], corpus.largest_person[1]
+    hidden = "f0f0f0f0-0000-4000-8000-000000000001"
+    bench = Workbench(FixtureSource(corpus.faces, corpus.assignments, outside_store={hidden: person}))
+    assert bench.load().state == "ready"
+    store_faces = [face for face, owner in corpus.assignments.face_person.items() if owner == person]
+    view = bench.merge_view([person, other, "missing"], [hidden])
+    assert view.people[person].face_ids == (*store_faces, hidden)
+    assert hidden not in view.people[other].face_ids
+    assert "missing" not in view.people
+    assert hidden not in view.faces
 
 
 def test_exhausted_capacity_on_a_merge_view_answers_not_ready(corpus: Corpus) -> None:
@@ -825,6 +863,9 @@ class ChangingDuringLoad:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()

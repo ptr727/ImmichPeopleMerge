@@ -378,6 +378,21 @@ def test_the_journal_payload_records_the_state_before_any_write(live: Live) -> N
     assert before["not_attempted"] == []
 
 
+def test_the_journal_records_every_face_of_a_person_not_only_the_store_faces(live: Live) -> None:
+    """A hidden face and a face on an archived asset belong to the person, but the store never loads either."""
+    person = live.sources[0]
+    hidden, archived = "f0f0f0f0-0000-4000-8000-000000000001", "f0f0f0f0-0000-4000-8000-000000000002"
+    library = live.stub.library
+    assert library is not None
+    library.outside_store.update({hidden: person, archived: person})
+    store_faces = [f for f, owner in live.corpus.assignments.face_person.items() if owner == person]
+    live.run([person])
+    ((_, outcome, _, payload, _),) = journal_rows(live.tmp_path / "cfg")
+    assert outcome == "completed"
+    assert json.loads(str(payload))["people"][0]["face_ids"] == [*store_faces, hidden, archived]
+    assert library.outside_store == {hidden: live.anchor, archived: live.anchor}
+
+
 def test_a_dry_run_setting_makes_no_write_and_ends_simulated(tmp_path: Path, corpus: Corpus) -> None:
     stub = library_stub(corpus)
     client, workbench = make_app(tmp_path, stub)

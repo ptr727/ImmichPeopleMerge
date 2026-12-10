@@ -119,7 +119,10 @@ class Searched:
 
 @dataclass(frozen=True)
 class MergePerson:
-    """A person as a merge sees it: the identity fields and every face, recorded before the person is merged."""
+    """A person as a merge sees it: the identity fields and every face, recorded before the person is merged.
+
+    `face_ids` is read from the source, so it holds the faces the store leaves out as well as the store faces.
+    """
 
     id: str
     name: str | None
@@ -451,23 +454,23 @@ class Workbench:
             return self._status
 
     def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str]) -> MergeView:
-        """Re-read assignments, then report the requested people and faces that still exist, as one step."""
+        """Re-read assignments, then report the requested people and faces that still exist, as one step.
+
+        A person's `face_ids` is every face the source holds for it, not only the store faces.
+        """
         with self._lock:
             store, _ = self._ready()
             if self._reread(store):
                 del store
                 raise NotReady(self._state, self._error)
+            assert self._source is not None
             rows = {pid: store.person_index[pid] for pid in person_ids if pid in store.person_index}
-            faces_of: dict[int, list[str]] = {row: [] for row in rows.values()}
-            if rows:
-                owned = np.flatnonzero(np.isin(store.face_person, np.fromiter(rows.values(), dtype=np.int32)))
-                for face_row, person_row in zip(owned.tolist(), store.face_person[owned].tolist(), strict=True):
-                    faces_of[person_row].append(store.face_ids[face_row])
+            faces_of: Mapping[str, Sequence[str]] = self._source.load_person_faces(list(rows)) if rows else {}
             people: dict[str, MergePerson] = {}
             for pid, row in rows.items():
                 record = store.people[row]
                 people[pid] = MergePerson(
-                    pid, record.name, record.is_hidden, record.feature_face_id, tuple(faces_of[row])
+                    pid, record.name, record.is_hidden, record.feature_face_id, tuple(faces_of.get(pid, ()))
                 )
             faces: dict[str, MergeFace] = {}
             for face_id in face_ids:

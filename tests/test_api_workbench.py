@@ -1,7 +1,7 @@
 import asyncio
 import io
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -81,6 +81,9 @@ def test_refresh_after_a_failed_load_restarts_it(tmp_path: Path, corpus: Corpus)
 
         def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
             return source.load_faces_by_id(face_ids)
+
+        def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+            return source.load_person_faces(person_ids)
 
         def load_assignments(self) -> AssignmentSnapshot:
             return source.load_assignments()
@@ -722,6 +725,9 @@ class GatedSource:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()
