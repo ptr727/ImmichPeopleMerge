@@ -68,6 +68,9 @@ const emptySelection = (owner: CandidatesResponse | null): Selection => ({
   rangeBase: null,
 });
 
+// Every selection edit outside a Shift range ends the range, so the next range starts from the edited selection.
+const withSelected = (base: Selection, selected: Set<string>): Selection => ({ ...base, selected, rangeBase: null });
+
 // What a finished run leaves of the selection, applied to the first result that follows it.
 interface Carry {
   anchorId: string;
@@ -310,11 +313,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     (row: Extract<Row, { type: "band" }>) => {
       const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
       const all = ids.length > 0 && ids.every((id) => scoped.selected.has(id));
-      update((base) => ({
-        ...base,
-        selected: all ? withoutIds(base.selected, ids) : withIds(base.selected, ids),
-        rangeBase: null,
-      }));
+      update((base) => withSelected(base, all ? withoutIds(base.selected, ids) : withIds(base.selected, ids)));
     },
     [visible, scoped.dismissed, scoped.selected, update],
   );
@@ -327,7 +326,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
         const dismissed = new Set(base.dismissed);
         if (dismissed.delete(candidate.id)) return { ...base, dismissed, rangeBase: null };
         dismissed.add(candidate.id);
-        return { ...base, dismissed, selected: withoutIds(base.selected, [candidate.id]), rangeBase: null };
+        return { ...withSelected(base, withoutIds(base.selected, [candidate.id])), dismissed };
       });
     },
     [visible, update],
@@ -429,7 +428,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
   const afterRun = (run: MergeRun) => {
     const kept = pruneMerged(scoped.selected, run);
-    update((base) => ({ ...base, selected: pruneMerged(base.selected, run), rangeBase: null }));
+    update((base) => withSelected(base, pruneMerged(base.selected, run)));
     setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
     setBanner({ anchorId, run, note: null });
     if (run.mode === "live") onMerged();
@@ -494,7 +493,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       }
       if (event.key === "Escape") {
         // Esc clears the selection first, and with nothing selected it goes back to the people browser.
-        if (scoped.selected.size > 0) update((base) => ({ ...base, selected: new Set(), rangeBase: null }));
+        if (scoped.selected.size > 0) update((base) => withSelected(base, new Set()));
         else onChangePerson();
         return;
       }
@@ -528,7 +527,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           const row = rows.find((candidate) => candidate.type === "band" && candidate.first === band.first);
           if (row?.type === "band") {
             const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
-            update((base) => ({ ...base, selected: withIds(base.selected, ids), rangeBase: null }));
+            update((base) => withSelected(base, withIds(base.selected, ids)));
           }
         }
       } else if (key === "x" || key === "X") {
