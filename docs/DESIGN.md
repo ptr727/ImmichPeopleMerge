@@ -190,7 +190,9 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
   The numpy, psycopg-binary, and Pillow manylinux wheels exist for both architectures, so arm64 compiles nothing under emulation.
   glibc's allocator suits a single process holding a 700 MB numpy matrix.
   Alpine was rejected because it is musl-based and its wheel coverage is riskier.
-- **Images for amd64 and arm64.**
+- **Images built from `main` are for amd64 and arm64.**
+  Every develop image, including the `X.Y.Z-g<sha>` prerelease tags, and every smoke-test image is amd64 only.
+  The shared build workflow chooses the platforms.
   The build stages are a Node frontend stage and a Python builder stage on the build platform, then a slim final stage.
 - **Settings and state live in `/config`.**
   `settings.json` holds the tool's settings and is applied live.
@@ -254,7 +256,7 @@ One container, one process.
 - **Backend:** Python 3.14, FastAPI with uvicorn, psycopg 3, numpy, httpx, Pillow, and pydantic.
   The vector math is exact and trivial in numpy.
 - **Frontend:** Vite, React, TypeScript, and Tailwind.
-  The plan adds Radix primitives (shadcn/ui), TanStack Query for fetch caching and cancellation, and TanStack Virtual for the grid.
+  TanStack Virtual draws the grid, and a superseded request is cancelled with an `AbortController`.
   The frontend is built to static files that the backend serves.
 - **State:** a SQLite database and a settings file in `/config`, plus a bounded image cache in `/cache`.
 
@@ -264,7 +266,7 @@ One container, one process.
 | --- | --- | --- |
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
-| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. |
 | `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Every id put in a path is checked as a UUID first. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
@@ -276,7 +278,7 @@ One container, one process.
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
 | `synthetic_images` | exists | Procedurally drawn photos for the synthetic corpus, used by the stub Immich |
 
-The frontend lives in `frontend/` and today holds a Status page.
+The frontend lives in `frontend/` and holds the workbench, people browser, inspector, lightbox, merge dialog, and the Status and Settings pages.
 
 ### Configuration and State
 
@@ -356,8 +358,8 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    It is deprecated since 3.2.0.
    It is the only 3.x response reporting a config file in use, which 3.x needs for the settings lock gate (section 6, Write Flow).
    A `null` or empty person name both mean unnamed.
-6. **Startup checks the schema, and every write to Immich checks the server version.**
-   A missing table or column stops the tool, naming it.
+6. **The status check verifies the schema, and every write to Immich checks the server version.**
+   A missing table or column is reported by `/api/status`, naming it.
    Each release carries the range of Immich versions its Tier 2 suite passed on, in `tested_versions.py`.
    The range is the inclusive span between the lowest and highest `reported` value in `tests/tier2/versions.json`, compared as major, minor, and patch integers.
    A test fails when the packaged range and the matrix disagree.
@@ -366,7 +368,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    A 4.0.0 release candidate reports `4.0.0`, the same as the final release.
    So the two cannot be told apart at runtime (`v4.0.0-rc.0` and `v4.0.0-rc.1` both report it).
    So the range does not try to.
-   On a version outside that range, browsing still works if the schema check passes, but every write to Immich is refused.
+   On a version outside that range, every write to Immich is refused.
    A live merge request is refused with 403 before anything is journaled.
    A settings preview or apply is refused with 409 before anything is journaled or sent.
    Each refusal names the version, the tested range, and `PEOPLEMERGE_ALLOW_UNTESTED_VERSION`.
@@ -596,7 +598,7 @@ A search re-reads assignments first, which is the re-read whenever an anchor is 
 The `/img` routes are registered before the frontend's catch-all route.
 The store loads on a background thread at startup.
 Face and asset lookups read an immutable snapshot and never wait for a search.
-Production wiring has no face source until phase 6, so its workbench stays `unconfigured` and says so.
+Production wiring uses `PostgresSource` once a database URL, an Immich URL, and an API key are set, at startup, and the workbench is `unconfigured` otherwise.
 
 ### Security
 
@@ -1154,7 +1156,8 @@ The copy runs its own Immich server, never the live one, and the tool uses a rea
 The first run is a dry run, with an API key lacking `person.merge`, which forces dry-run.
 
 - **What it proves:** the whole workflow on real unmerged faces at real scale, and real performance.
-  Merges are simulated in an in-memory overlay, so the same unmerged state returns on restart with no snapshot to take or store.
+  A dry run changes nothing in Immich, so the same unmerged state returns after every run with no snapshot to take or store.
+  The report is labeled "Simulated" and the selection stays in place.
 - **Settings writes** are proven on the copy before they are ever enabled against a live Immich.
 - **Data rule:** real faces never enter git, pull requests, or issues.
   Screenshots from this tier stay on the tester's own machine.
@@ -1299,7 +1302,6 @@ No `v4.0.0` tag existed yet.
 - **Box scaling onto real images** in Tier 2, on `preview` and `fullsize`, including rotated and edited assets.
 - **`fullsize` availability** for formats a browser cannot display from `original`.
 - **Immich's known merge race reports** (issues #31871, #29587, #31507) before choosing the chunk size.
-- **cp314 aarch64 wheels** for every dependency.
 
 ## 13. README Requirements
 
