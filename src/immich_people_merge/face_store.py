@@ -103,20 +103,37 @@ class FaceSource(Protocol):
         """Load only the named faces, as the store appends them. A face that has vanished is left out."""
         ...
 
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        """Every face id of each named person, by person, including the faces the store leaves out.
+
+        Those include hidden faces and faces with no embedding, such as an EXIF face. They also include faces on an
+        asset off the timeline, such as an archived, trashed, or locked one. A merge journals them all, since a face
+        missing from the journal cannot be added after the merge.
+        """
+        ...
+
     def load_assignments(self) -> AssignmentSnapshot: ...
 
 
 class FixtureSource:
     """A `FaceSource` over snapshots held in memory. Replace `assignments` to simulate a merge.
 
-    `faces` is the whole database. A load returns the faces the current assignments list, in a copy that the store
-    may normalize in place. The copy is followed by `spare_rows` rows of spare capacity.
+    `faces` holds every face a store could load. A load returns the faces the current assignments list, in a copy
+    that the store may normalize in place. The copy is followed by `spare_rows` rows of spare capacity.
+    `outside_store` maps each face the store never loads, such as a hidden one, to its person.
     """
 
-    def __init__(self, faces: FaceSnapshot, assignments: AssignmentSnapshot, spare_rows: int = 0) -> None:
+    def __init__(
+        self,
+        faces: FaceSnapshot,
+        assignments: AssignmentSnapshot,
+        spare_rows: int = 0,
+        outside_store: Mapping[str, str] | None = None,
+    ) -> None:
         self.faces = faces
         self.assignments = assignments
         self.spare_rows = spare_rows
+        self.outside_store: Mapping[str, str] = outside_store or {}
 
     def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
         checkpoint()
@@ -124,6 +141,9 @@ class FixtureSource:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self._select(list(face_ids), 0)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> dict[str, list[str]]:
+        return faces_by_person(person_ids, [self.assignments.face_person, self.outside_store])
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.assignments
@@ -149,6 +169,16 @@ class FixtureSource:
             image_sizes=np.asarray(faces.image_sizes, dtype=np.int32)[keep],
             assets=assets,
         )
+
+
+def faces_by_person(person_ids: Sequence[str], owners: Sequence[Mapping[str, str | None]]) -> dict[str, list[str]]:
+    """Group the faces of the named people by person, from face-to-person maps read in order."""
+    faces: dict[str, list[str]] = {person_id: [] for person_id in person_ids}
+    for owner_of in owners:
+        for face_id, person_id in owner_of.items():
+            if person_id in faces:
+                faces[person_id].append(face_id)
+    return faces
 
 
 def _normalize(rows: FloatMatrix) -> None:

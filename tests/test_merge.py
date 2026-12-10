@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -196,12 +197,12 @@ def test_the_anchor_vanishing_between_chunks_sends_nothing_more(tmp_path: Path, 
     real = live.workbench.merge_view
     reads: list[int] = []
 
-    def watching(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+    def watching(people: list[str], faces: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
         # The reads are: the request, before chunk 1, after chunk 1, and before chunk 2.
         reads.append(1)
         if len(reads) == 4:
             vanish(live)
-        return real(people, faces)
+        return real(people, faces, every_face_of=every_face_of)
 
     live.workbench.merge_view = watching  # type: ignore[method-assign]
     document = live.run(live.sources[:6])
@@ -270,9 +271,9 @@ def test_loose_faces_verify_in_groups_of_fifty(tmp_path: Path, corpus: Corpus) -
     reads: list[int] = []
     real = workbench.merge_view
 
-    def counting(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+    def counting(people: list[str], faces: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
         reads.append(len(faces))
-        return real(people, faces)
+        return real(people, faces, every_face_of=every_face_of)
 
     workbench.merge_view = counting  # type: ignore[method-assign]
     response = client.post("/api/merge", json={"anchor_id": anchor, "face_ids": loose})
@@ -310,8 +311,8 @@ def test_a_face_gone_after_its_call_is_failed_and_the_run_continues(live: Live) 
     faces = live.loose[:3]
     real = live.workbench.merge_view
 
-    def without_second(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
-        view = real(people, wanted)
+    def without_second(people: list[str], wanted: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
+        view = real(people, wanted, every_face_of=every_face_of)
         if live.writes():
             view = dataclasses.replace(view, faces={k: v for k, v in view.faces.items() if k != faces[1]})
         return view
@@ -376,6 +377,21 @@ def test_the_journal_payload_records_the_state_before_any_write(live: Live) -> N
     assert all(face["asset_id"] for face in before["faces"])
     assert before["assignment_generation"] == 0
     assert before["not_attempted"] == []
+
+
+def test_the_journal_records_every_face_of_a_person_not_only_the_store_faces(live: Live) -> None:
+    """A hidden face and a face on an archived asset belong to the person, but the store never loads either."""
+    person = live.sources[0]
+    hidden, archived = "f0f0f0f0-0000-4000-8000-000000000001", "f0f0f0f0-0000-4000-8000-000000000002"
+    library = live.stub.library
+    assert library is not None
+    library.outside_store.update({hidden: person, archived: person})
+    store_faces = [f for f, owner in live.corpus.assignments.face_person.items() if owner == person]
+    live.run([person])
+    ((_, outcome, _, payload, _),) = journal_rows(live.tmp_path / "cfg")
+    assert outcome == "completed"
+    assert json.loads(str(payload))["people"][0]["face_ids"] == [*store_faces, hidden, archived]
+    assert library.outside_store == {hidden: live.anchor, archived: live.anchor}
 
 
 def test_a_dry_run_setting_makes_no_write_and_ends_simulated(tmp_path: Path, corpus: Corpus) -> None:
@@ -716,11 +732,11 @@ def test_an_unexpected_failure_ends_the_run_with_the_chunk_unverified(tmp_path: 
     real = live.workbench.merge_view
     reads: list[int] = []
 
-    def breaking(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+    def breaking(people: list[str], faces: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
         reads.append(1)
         if len(reads) == 3:
             raise RuntimeError("the database went away")
-        return real(people, faces)
+        return real(people, faces, every_face_of=every_face_of)
 
     live.workbench.merge_view = breaking  # type: ignore[method-assign]
     document = live.run(live.sources[:4])
@@ -735,12 +751,12 @@ def test_the_anchor_vanishing_during_a_face_group_fails_the_group(live: Live) ->
     real = live.workbench.merge_view
     reads: list[int] = []
 
-    def watching(people: list[str], faces: list[str]):  # type: ignore[no-untyped-def]
+    def watching(people: list[str], faces: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
         # The reads are: the request, before the group, and after the group.
         reads.append(1)
         if len(reads) == 3:
             vanish(live)
-        return real(people, faces)
+        return real(people, faces, every_face_of=every_face_of)
 
     live.workbench.merge_view = watching  # type: ignore[method-assign]
     faces = live.loose[:3]
@@ -803,9 +819,9 @@ def test_stopping_a_run_known_only_to_the_journal_changes_nothing(tmp_path: Path
 
 
 def test_unmerged_reports_a_gone_person_whose_faces_are_elsewhere() -> None:
-    person = MergePerson("p", None, False, None, ("f1", "f2"))
+    person = MergePerson("p", None, False, None, ("f1", "f2", "hidden"))
     faces = {"f1": MergeFace("f1", "a", "anchor"), "f2": MergeFace("f2", "a", None)}
-    assert _unmerged(person, {}, faces, "anchor") == "1 of its 2 faces are not on the anchor"
+    assert _unmerged(person, {}, faces, "anchor") == "1 of its 2 store faces are not on the anchor"
     assert _unmerged(person, {"p": person}, faces, "anchor") == "the person still exists"
     assert _unmerged(person, {}, {"f1": faces["f1"], "f2": MergeFace("f2", "a", "anchor")}, "anchor") is None
 
@@ -878,11 +894,11 @@ def test_a_face_assigned_after_the_request_is_skipped_not_moved(live: Live) -> N
     real = live.workbench.merge_view
     reads: list[int] = []
 
-    def watching(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
+    def watching(people: list[str], wanted: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
         reads.append(1)
         if len(reads) == 2:
             live.stub.library.face_person[faces[1]] = live.sources[5]  # type: ignore[union-attr]
-        return real(people, wanted)
+        return real(people, wanted, every_face_of=every_face_of)
 
     live.workbench.merge_view = watching  # type: ignore[method-assign]
     document = live.run(faces=faces)
@@ -898,9 +914,9 @@ def test_a_face_gone_before_its_group_is_not_attempted(live: Live) -> None:
     real = live.workbench.merge_view
     reads: list[int] = []
 
-    def watching(people: list[str], wanted: list[str]):  # type: ignore[no-untyped-def]
+    def watching(people: list[str], wanted: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
         reads.append(1)
-        view = real(people, wanted)
+        view = real(people, wanted, every_face_of=every_face_of)
         if len(reads) == 2:
             view = dataclasses.replace(view, faces={k: v for k, v in view.faces.items() if k != faces[1]})
         return view
