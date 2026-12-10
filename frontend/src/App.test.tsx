@@ -97,21 +97,39 @@ describe("Status page", () => {
     expect(screen.getByText(/version could not be read/)).toBeTruthy();
   });
 
+  const settingsGated = (allowWrites: boolean, adminPermissions: string[]): Status => ({
+    ...status,
+    settings: { ...status.settings, allow_immich_config_writes: allowWrites },
+    immich: { ...status.immich, version: "9.9.9" },
+    admin_key: { present: true, permissions: adminPermissions, error: null },
+    modes: { ...status.modes, settings_readable: true, settings_writable: false },
+    version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+  });
+
   it("names the version gate as the reason readable settings cannot be changed", async () => {
     window.location.hash = "#/status";
-    const gated: Status = {
-      ...status,
-      immich: { ...status.immich, version: "9.9.9" },
-      admin_key: { present: true, permissions: ["adminConfig.read", "adminConfig.update"], error: null },
-      modes: { ...status.modes, settings_readable: true, settings_writable: false },
-      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
-    };
+    const gated = settingsGated(true, ["adminConfig.read", "adminConfig.update"]);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
     render(<App />);
     await waitFor(() => expect(screen.getByText("Settings read-only")).toBeTruthy());
     const note = screen.getByText(/so Immich settings can be read but not changed/).textContent;
     expect(note).toContain("Immich 9.9.9 is outside the tested range 3.4.2 to 4.0.0");
     expect(note).toContain("PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true");
+  });
+
+  it("puts the writes toggle and the missing permission ahead of the version gate", async () => {
+    window.location.hash = "#/status";
+    const toggledOff = settingsGated(false, ["adminConfig.read", "adminConfig.update"]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(toggledOff) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/changes are turned off in this tool's settings/)).toBeTruthy());
+    expect(screen.queryByText(/so Immich settings can be read but not changed/)).toBeNull();
+    cleanup();
+    const readOnlyKey = settingsGated(true, ["adminConfig.read"]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(readOnlyKey) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Immich settings can be read but not changed.")).toBeTruthy());
+    expect(screen.queryByText(/so Immich settings can be read but not changed/)).toBeNull();
   });
 
   it("shows an error banner when the request fails", async () => {

@@ -14,7 +14,7 @@ from typing import Any, Literal, Protocol
 
 from immich_people_merge import state
 from immich_people_merge.immich_client import BulkIdResult, ImmichError, check_uuid, has_permission
-from immich_people_merge.tested_versions import judge
+from immich_people_merge.tested_versions import write_refusal
 from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
 
 Mode = Literal["live", "dry_run"]
@@ -492,6 +492,12 @@ class MergeManager:
         self._current: MergeRun | None = None
         state.interrupt_open_merges(environment.config_dir)
 
+    def _server_version_or_none(self) -> str | None:
+        try:
+            return self._env.server_version()
+        except MergeRefused:
+            return None
+
     def start(self, anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]) -> dict[str, Any]:
         """Validate, classify, journal, and start a run; answer its state document or raise MergeRefused."""
         anchor, people, faces = _validate(anchor_id, person_ids, face_ids)
@@ -506,15 +512,11 @@ class MergeManager:
                     mode = "dry_run"
                 elif faces and not has_permission(permissions, "face.update"):
                     raise MergeRefused(403, "The API key lacks face.update, which assigning faces needs")
-            if mode == "live" and not self._env.allow_untested_version:
+            if mode == "live":
                 # The version is read at this run's start, never cached, so a restart of the stack costs nothing.
-                try:
-                    version: str | None = self._env.server_version()
-                except MergeRefused:
-                    version = None
-                verdict = judge(version, override=False)
-                if not verdict.writes_allowed:
-                    raise MergeRefused(403, verdict.refusal())
+                refusal = write_refusal(self._server_version_or_none, self._env.allow_untested_version)
+                if refusal is not None:
+                    raise MergeRefused(403, refusal)
             view = self._workbench.merge_view([anchor, *people], faces)
             if anchor not in view.people:
                 raise MergeRefused(404, f"{anchor} is not in the face store")

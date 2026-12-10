@@ -29,7 +29,7 @@ from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_s
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
-from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge
+from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge, write_refusal
 from immich_people_merge.workbench import (
     NamedFilter,
     NotLoading,
@@ -213,22 +213,18 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
         client.close()
 
 
-def _version_refusal(deps: Dependencies) -> str | None:
-    """Why the Immich version refuses every write, or None; read on each request, as a merge run reads it."""
+def _server_version_or_none(deps: Dependencies) -> str | None:
+    """The Immich version read now, or None when it cannot be read; a merge run reads it the same way."""
     env = deps.env
-    if env.allow_untested_version:
+    if env.immich_url is None:
         return None
-    version: str | None = None
-    if env.immich_url is not None:
-        client = deps.client_factory(env.immich_url, env.api_key)
-        try:
-            version = client.server_version()
-        except ImmichError:
-            version = None
-        finally:
-            client.close()
-    verdict = judge(version, override=False)
-    return None if verdict.writes_allowed else verdict.refusal()
+    client = deps.client_factory(env.immich_url, env.api_key)
+    try:
+        return client.server_version()
+    except ImmichError:
+        return None
+    finally:
+        client.close()
 
 
 def _gates(deps: Dependencies) -> Gates:
@@ -240,7 +236,7 @@ def _gates(deps: Dependencies) -> Gates:
         writes_allowed=deps.settings.get().allow_immich_config_writes,
         admin_error=admin_error,
         user_error=user_error,
-        version_refusal=_version_refusal(deps),
+        version_refusal=write_refusal(lambda: _server_version_or_none(deps), deps.env.allow_untested_version),
     )
 
 

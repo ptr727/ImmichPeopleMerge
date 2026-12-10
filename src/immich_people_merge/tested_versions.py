@@ -1,6 +1,7 @@
 """The range of Immich versions the Tier 2 suite has passed on, and the verdict for a server version."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 Version = tuple[int, int, int]
@@ -68,3 +69,11 @@ class VersionVerdict:
 def judge(version: str | None, override: bool) -> VersionVerdict:
     """Return the verdict for a server version and the override setting."""
     return VersionVerdict(version=version, in_range=in_tested_range(version), override=override)
+
+
+def write_refusal(read_version: Callable[[], str | None], override: bool) -> str | None:
+    """Why the server version refuses every write, or None; the version is read only while the override is off."""
+    if override:
+        return None
+    verdict = judge(read_version(), override=False)
+    return None if verdict.writes_allowed else verdict.refusal()

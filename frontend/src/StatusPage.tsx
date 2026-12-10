@@ -8,10 +8,15 @@ const number = new Intl.NumberFormat("en-US");
 
 function settingsMode(status: Status): { label: string; text: string } {
   const { modes, version_check: check } = status;
+  const { permissions } = status.admin_key;
+  const canUpdate = permissions !== null && (permissions.includes("all") || permissions.includes("adminConfig.update"));
   if (modes.settings_writable) {
     return { label: "Settings read-write", text: "Immich settings can be read and changed from here." };
   }
-  if (modes.settings_readable && !check.merge_allowed) {
+  if (modes.settings_readable && canUpdate && !status.settings.allow_immich_config_writes) {
+    return { label: "Settings read-only", text: "Immich settings can be read, but changes are turned off in this tool's settings." };
+  }
+  if (modes.settings_readable && canUpdate && !check.merge_allowed) {
     return {
       label: "Settings read-only",
       text: `${versionSubject(status.immich.version)} the tested range ${check.tested_lowest} to ${check.tested_highest}, so Immich settings can be read but not changed. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.`,

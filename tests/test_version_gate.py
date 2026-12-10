@@ -17,6 +17,7 @@ from immich_people_merge.tested_versions import (
     in_tested_range,
     judge,
     parse_version,
+    write_refusal,
 )
 
 VERSIONS_FILE = Path(__file__).parent / "tier2" / "versions.json"
@@ -59,6 +60,16 @@ def test_the_verdict_names_the_version_the_range_and_the_variable() -> None:
     assert "PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true" in detail
     assert "merges and settings changes alike" in detail
     assert "could not be read" in judge(None, override=False).refusal()
+
+
+def test_write_refusal_reads_the_version_only_without_the_override() -> None:
+    def unread() -> str | None:
+        raise AssertionError("the override skips the read")
+
+    assert write_refusal(unread, override=True) is None
+    assert write_refusal(lambda: "4.0.0", override=False) is None
+    assert write_refusal(lambda: "4.1.0", override=False) == judge("4.1.0", override=False).refusal()
+    assert write_refusal(lambda: None, override=False) == judge(None, override=False).refusal()
 
 
 @pytest.mark.parametrize(
