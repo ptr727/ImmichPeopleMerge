@@ -911,10 +911,14 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    It also holds the ids that were not attempted with their reasons.
    This is the recovery record and the basis for future undo.
    `results_json` holds what the run has done so far.
-   It is rewritten before and after every chunk and every face group, listing the ids about to be sent as in flight.
+   It is rewritten before and after every chunk, listing the ids about to be sent as in flight.
+   A face group is rewritten before each face request, listing only the faces whose requests have started as in flight.
    So a crash leaves a true record of what may have reached Immich.
    At the end the run sets `outcome` and `finished_at`.
    At startup every row still without an outcome is set to `interrupted`.
+   That sweep keeps the row's `in_flight` list, the people and faces that may already be merged in Immich.
+   It also adds an `unsent` list, the payload's people and faces that were never sent and are not settled.
+   Both lists appear in the run's state document, so an admin can tell what to check in Immich and what to re-run.
 5. **People go first, in chunks of at most `merge_chunk_size` ids (default 50) one at a time** as `POST /people/merge` with `[anchor, ...chunk]`.
    Chunks never run concurrently, and only one run exists at a time.
    Immich makes the first id that passes its access check the target (section 12).

@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from immich_people_merge.state import (
@@ -79,6 +80,31 @@ def test_interrupt_sweep_marks_only_open_rows(tmp_path: Path) -> None:
     outcomes = {item["journal_id"]: item["outcome"] for item in list_merges(tmp_path)}
     assert outcomes == {open_id: "interrupted", done_id: "simulated"}
     assert interrupt_open_merges(tmp_path) == 0
+
+
+def test_interrupt_sweep_lists_the_faces_and_people_never_sent(tmp_path: Path) -> None:
+    payload = {"people": [{"id": "p1"}, {"id": "p2"}, {"id": "p3"}], "faces": [{"id": "f1"}, {"id": "f2"}]}
+    results = {"merged": [{"id": "p1", "kind": "person"}], "in_flight": [{"id": "p2", "kind": "person"}]}
+    journal_id, _ = start_merge(tmp_path, "a", payload, "live", results)
+    assert interrupt_open_merges(tmp_path) == 1
+    row = get_merge(tmp_path, journal_id)
+    assert row is not None
+    assert row["results"]["in_flight"] == [{"id": "p2", "kind": "person"}]
+    assert row["results"]["unsent"] == [
+        {"id": "p3", "kind": "person"},
+        {"id": "f1", "kind": "face"},
+        {"id": "f2", "kind": "face"},
+    ]
+
+
+def test_interrupt_sweep_marks_a_legacy_row_with_no_results(tmp_path: Path) -> None:
+    journal_id, _ = start_merge(tmp_path, "a", {}, "live", {})
+    with closing(open_state(tmp_path)) as conn, conn:
+        conn.execute("UPDATE merge_journal SET results_json = NULL, payload_json = NULL WHERE id = ?", (journal_id,))
+    assert interrupt_open_merges(tmp_path) == 1
+    row = get_merge(tmp_path, journal_id)
+    assert row is not None
+    assert (row["outcome"], row["results"]["unsent"]) == ("interrupted", [])
 
 
 def test_interrupt_sweep_leaves_a_missing_database_uncreated(tmp_path: Path) -> None:

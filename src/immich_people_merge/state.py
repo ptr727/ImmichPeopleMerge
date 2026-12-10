@@ -134,18 +134,40 @@ def finish_merge(config_dir: Path, journal_id: int, outcome: str, results: dict[
     return finished
 
 
+def _unsent_ids(payload: dict[str, Any], results: dict[str, Any]) -> list[dict[str, str]]:
+    """The people and faces the journal payload lists that no results bucket accounts for, in payload order."""
+    buckets = ("merged", "failed", "not_attempted", "in_flight")
+    accounted = {entry["id"] for bucket in buckets for entry in results.get(bucket, [])}
+    return [
+        {"id": entry["id"], "kind": kind}
+        for key, kind in (("people", "person"), ("faces", "face"))
+        for entry in payload.get(key, [])
+        if entry["id"] not in accounted
+    ]
+
+
 def interrupt_open_merges(config_dir: Path) -> int:
     """Mark every journal row that never got an outcome as interrupted; return how many there were.
 
+    Each such row keeps its `in_flight` chunk, which may have reached Immich.
+    It gains an `unsent` list of the payload's people and faces that were neither sent nor settled.
     A missing state.db has nothing to sweep and is left uncreated.
     """
     if not (config_dir / "state.db").exists():
         return 0
     with closing(open_state(config_dir)) as conn, conn:
-        cursor = conn.execute(
-            "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ? WHERE outcome IS NULL", (_now(),)
-        )
-        return cursor.rowcount
+        open_rows = conn.execute(
+            "SELECT id, payload_json, results_json FROM merge_journal WHERE outcome IS NULL"
+        ).fetchall()
+        now = _now()
+        for journal_id, payload_json, results_json in open_rows:
+            results: dict[str, Any] = json.loads(results_json) if results_json else {}
+            results["unsent"] = _unsent_ids(json.loads(payload_json) if payload_json else {}, results)
+            conn.execute(
+                "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ?, results_json = ? WHERE id = ?",
+                (now, json.dumps(results), journal_id),
+            )
+        return len(open_rows)
 
 
 _MERGE_COLUMNS = "id, created_at, finished_at, anchor_person_id, mode, outcome, results_json"

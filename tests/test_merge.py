@@ -395,15 +395,16 @@ def test_gone_and_reassigned_ids_are_not_attempted_and_never_sent(live: Live) ->
 
 
 class Pause:
-    """Holds the first merge request until released, so a test can act while a run is in flight."""
+    """Holds the numbered merge request, the first by default, until released, so a test can act mid-run."""
 
-    def __init__(self, stub: StubImmich) -> None:
+    def __init__(self, stub: StubImmich, call: int = 1) -> None:
+        self.call = call
         self.reached = threading.Event()
         self.release = threading.Event()
         stub.merge_hook = self
 
     def __call__(self, call: int, phase: str) -> None:
-        if (call, phase) == (1, "before"):
+        if (call, phase) == (self.call, "before"):
             self.reached.set()
             assert self.release.wait(20)
 
@@ -453,6 +454,62 @@ def test_startup_marks_open_journal_rows_interrupted(tmp_path: Path, corpus: Cor
     assert document["merged"] == [{"id": "x", "kind": "person"}]
     assert client.get("/api/merge/current").status_code == 404
     assert interrupt_open_merges(config) == 0
+
+
+def test_an_interrupted_run_names_the_in_flight_and_unsent_people(tmp_path: Path, corpus: Corpus) -> None:
+    live = Live(tmp_path, corpus, chunk=2)
+    pause = Pause(live.stub, call=2)
+    sources = live.sources[:6]
+    run_id = live.start(sources).json()["run_id"]
+    try:
+        assert pause.reached.wait(20)
+        running = live.client.get(f"/api/merge/{run_id}").json()
+        assert (running["state"], ids_of(running["in_flight"]), ids_of(running["unsent"])) == (
+            "running",
+            sources[2:4],
+            sources[4:],
+        )
+        restarted, _ = make_app(tmp_path, library_stub(corpus))
+        document = restarted.get(f"/api/merge/{run_id}").json()
+    finally:
+        pause.release.set()
+        wait_done(live.client, run_id)
+    assert document["outcome"] == "interrupted"
+    assert ids_of(document["merged"]) == sources[:2]
+    assert ids_of(document["in_flight"]) == sources[2:4]
+    assert ids_of(document["unsent"]) == sources[4:]
+    assert {item["kind"] for item in document["in_flight"] + document["unsent"]} == {"person"}
+
+
+def test_an_interrupted_face_group_names_the_faces_never_sent(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = Live(tmp_path, corpus)
+    faces = live.loose[:3]
+    reached = threading.Event()
+    release = threading.Event()
+    real = ImmichClient.reassign_face
+
+    def reassign(self: ImmichClient, person_id: str, face_id: str) -> dict[str, Any]:
+        if face_id == faces[1]:
+            reached.set()
+            assert release.wait(20)
+        return real(self, person_id, face_id)
+
+    monkeypatch.setattr(ImmichClient, "reassign_face", reassign)
+    run_id = live.start(faces=faces).json()["run_id"]
+    try:
+        assert reached.wait(20)
+        running = live.client.get(f"/api/merge/{run_id}").json()
+        assert (ids_of(running["in_flight"]), ids_of(running["unsent"])) == (faces[:2], faces[2:])
+        restarted, _ = make_app(tmp_path, library_stub(corpus))
+        document = restarted.get(f"/api/merge/{run_id}").json()
+    finally:
+        release.set()
+        wait_done(live.client, run_id)
+    assert document["outcome"] == "interrupted"
+    assert (ids_of(document["in_flight"]), ids_of(document["unsent"])) == (faces[:2], faces[2:])
+    assert {item["kind"] for item in document["in_flight"] + document["unsent"]} == {"face"}
 
 
 def test_an_older_run_is_served_from_the_journal(tmp_path: Path, corpus: Corpus) -> None:
