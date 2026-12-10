@@ -84,5 +84,5 @@ def test_a_signal_cleans_up_then_ends_the_script_by_that_signal(sent: signal.Sig
         assert "left over after the run" in output
     finally:
         if process.poll() is None:
-            process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout=10)

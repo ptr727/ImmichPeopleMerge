@@ -25,9 +25,10 @@ def on_signal(signum: int, frame: types.FrameType | None) -> None:
 
 
 def install_signal_handlers(signals: Sequence[signal.Signals] = DEFAULT_SIGNALS) -> None:
-    """Install on_signal, leaving a SIGINT that was inherited as ignored ignored."""
+    """Install on_signal, leaving any signal that was inherited as ignored ignored."""
     for sig in signals:
-        if sig == signal.SIGINT and signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        current = signal.getsignal(sig)
+        if current is signal.SIG_IGN or (sig == signal.SIGINT and current is not signal.default_int_handler):
             continue
         signal.signal(sig, on_signal)
 
@@ -38,8 +39,8 @@ def reraise_signal(name: str) -> int:
     The status is 130 on Windows. Where the signal does not end the process, such as PID 1, it is 128 plus the number.
     """
     signum = received[0] if received else int(signal.SIGINT)
-    print(f"{name}: interrupted by {signal.Signals(signum).name}", file=sys.stderr)
     with contextlib.suppress(OSError):
+        print(f"{name}: interrupted by {signal.Signals(signum).name}", file=sys.stderr)
         sys.stdout.flush()
         sys.stderr.flush()
     if sys.platform == "win32":

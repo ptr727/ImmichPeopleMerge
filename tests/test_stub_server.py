@@ -1,4 +1,5 @@
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -60,13 +61,15 @@ def test_bad_corpus_choice_exits_two() -> None:
     assert run_script("--corpus", "huge").returncode == 2
 
 
-def start(stub_port: int, app_port: int) -> subprocess.Popen[str]:
+def start(stub_port: int, app_port: int, tmpdir: Path | None = None) -> subprocess.Popen[str]:
+    env = {**os.environ, "TMPDIR": str(tmpdir)} if tmpdir else None
     return subprocess.Popen(
         [sys.executable, str(SCRIPT), "--stub-port", str(stub_port), "--app-port", str(app_port)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        env=env,
     )
 
 
@@ -87,9 +90,9 @@ def wait_ready(app_port: int, process: subprocess.Popen[str]) -> dict[str, objec
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM to a process there")
 @pytest.mark.parametrize("sent", [signal.SIGTERM, signal.SIGINT])
-def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals) -> None:
+def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, tmp_path: Path) -> None:
     stub_port, app_port = free_port(), free_port()
-    process = start(stub_port, app_port)
+    process = start(stub_port, app_port, tmp_path)
     try:
         status = wait_ready(app_port, process)
         assert status["faces"] == 584
@@ -111,12 +114,14 @@ def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals) -> No
         version = json.loads(fetch(f"http://127.0.0.1:{stub_port}/api/server/version", stub_server.MAIN_KEY)[1])
         assert version["major"] == 3
         assert fetch(f"http://127.0.0.1:{stub_port}/api/server/version")[0] == 401
+        assert list(tmp_path.glob("stub-server-*"))
         process.send_signal(sent)
         assert process.wait(timeout=20) == -sent
         assert process.stderr is not None
         errors = process.stderr.read()
         assert f"interrupted by {sent.name}" in errors
         assert "Traceback" not in errors
+        assert list(tmp_path.glob("stub-server-*")) == []
     finally:
         if process.poll() is None:
             process.kill()

@@ -39,11 +39,14 @@ def test_handler_ignores_a_signal_that_interrupts_itself(received: list[int]) ->
     assert received == [signal.SIGTERM]
 
 
-def test_an_ignored_sigint_stays_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_every_ignored_signal_stays_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     installed: dict[int, Any] = {}
-    monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_IGN)
+    ignored = {signal.SIGINT, signal.SIGHUP}
+    monkeypatch.setattr(
+        signal, "getsignal", lambda sig: signal.SIG_IGN if sig in ignored else signal.default_int_handler
+    )
     monkeypatch.setattr(signal, "signal", lambda sig, handler: installed.setdefault(sig, handler))
-    interrupt.install_signal_handlers()
+    interrupt.install_signal_handlers((signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
     assert installed == {signal.SIGTERM: interrupt.on_signal}
 
 
@@ -79,3 +82,20 @@ def test_reraise_returns_the_status_where_the_signal_cannot_end_the_process(
     monkeypatch.setattr(signal, "signal", lambda _sig, _handler: None)
     assert interrupt.reraise_signal("tool") == 128 + signal.SIGTERM
     assert "tool: interrupted by SIGTERM" in capsys.readouterr().err
+
+
+def test_reraise_survives_a_closed_error_stream(monkeypatch: pytest.MonkeyPatch, received: list[int]) -> None:
+    class Broken:
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError
+
+        def flush(self) -> None:
+            raise BrokenPipeError
+
+    sent: list[int] = []
+    received.append(signal.SIGTERM)
+    monkeypatch.setattr(sys, "stderr", Broken())
+    monkeypatch.setattr(interrupt.os, "kill", lambda _pid, sig: sent.append(sig))
+    monkeypatch.setattr(signal, "signal", lambda _sig, _handler: None)
+    assert interrupt.reraise_signal("tool") == 128 + signal.SIGTERM
+    assert sent == [signal.SIGTERM]
