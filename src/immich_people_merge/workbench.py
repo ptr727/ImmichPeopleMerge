@@ -591,6 +591,7 @@ class Workbench:
             image_width=int(store.image_sizes[row][0]),
             image_height=int(store.image_sizes[row][1]),
             photo_date=asset.local_datetime,
+            edit=self._asset_edits.get(asset.id),
         )
 
     def person_faces(self, person_id: str, near: datetime | None = None, limit: int = 100) -> PersonFaces:
