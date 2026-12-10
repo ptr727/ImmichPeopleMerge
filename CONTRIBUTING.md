@@ -1,4 +1,4 @@
-# Contributing to ImmichPeopleMerge
+# Contributing to ImmichPeopleMerge <!-- omit from toc -->
 
 Issues and pull requests are welcome from people and from AI agents.
 Both are held to the same bar, and the guidance below applies to both.
@@ -7,7 +7,7 @@ The sections for agents add what an agent most often gets wrong.
 This project is itself built mostly by an AI coding agent under a human maintainer, as the [README][readme-built] explains.
 So agent contributions are expected, and they are judged on whether they are correct, verified, and honest about both.
 
-## Table of Contents
+## Table of Contents <!-- omit from toc -->
 
 - [Before You Start](#before-you-start)
 - [Writing an Issue](#writing-an-issue)

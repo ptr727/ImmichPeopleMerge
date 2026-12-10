@@ -1,0 +1,33 @@
+{
+    "folders": [
+        { "path": "." }
+    ],
+    "settings": {
+        "markdown.extension.toc.levels": "2..3",
+        "files.trimTrailingWhitespace": true,
+        "[markdown]": { "files.trimTrailingWhitespace": false },
+        "[plaintext]": { "files.trimTrailingWhitespace": false },
+        "[python]": {
+            "editor.defaultFormatter": "charliermarsh.ruff",
+            "editor.formatOnSave": true,
+            "editor.codeActionsOnSave": { "source.organizeImports": "explicit" }
+        },
+        "files.encoding": "utf8",
+        "git.alwaysSignOff": true
+    },
+    "extensions": {
+        "recommendations": [
+            "charliermarsh.ruff",
+            "davidanson.vscode-markdownlint",
+            "dbaeumer.vscode-eslint",
+            "editorconfig.editorconfig",
+            "fanaticpythoner.better-todo-tree",
+            "ms-azuretools.vscode-docker",
+            "ms-python.mypy-type-checker",
+            "ms-python.python",
+            "ms-python.vscode-pylance",
+            "streetsidesoftware.code-spell-checker",
+            "yzhang.markdown-all-in-one"
+        ]
+    }
+}
