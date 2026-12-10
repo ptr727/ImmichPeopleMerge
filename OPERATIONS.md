@@ -143,7 +143,7 @@ Each script and `frontend/e2e/run.sh` lists its options with `--help`.
 
 - `src/immich_people_merge/` holds the backend, and `frontend/` holds the frontend the backend serves once built.
 - `tests/` holds the pytest suite and the stub Immich.
-- `tests/tier2/` holds the Tier 2 suite, its Compose file, its version list, and its corpus manifest.
+- `tests/tier2/` holds the Tier 2 suite, its Compose files, its version list, and its corpus manifest.
 - `frontend/e2e/` holds the Playwright specs and `run.sh`.
 - `scripts/` holds the Tier 2 driver, the corpus fetch, and the candidate benchmark.
 - `Docker/` holds the Dockerfile, the example `compose.yml`, and the Docker Hub README.
