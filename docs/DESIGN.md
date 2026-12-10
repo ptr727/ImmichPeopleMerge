@@ -598,7 +598,7 @@ A search re-reads assignments first, which is the re-read whenever an anchor is 
 The `/img` routes are registered before the frontend's catch-all route.
 The store loads on a background thread at startup.
 Face and asset lookups read an immutable snapshot and never wait for a search.
-Production wiring uses `PostgresSource` once a database URL, an Immich URL, and an API key are set, and the workbench stays `unconfigured` until then.
+Production wiring uses `PostgresSource` once a database URL, an Immich URL, and an API key are set, at startup, and the workbench is `unconfigured` otherwise.
 
 ### Security
 
