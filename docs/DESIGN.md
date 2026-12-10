@@ -523,7 +523,7 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | --- | --- |
 | `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, `error`, or `cancelled`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation |
 | `POST /api/store/cancel` | Body `{}`, a JSON object with no fields, so a cross-site form post is refused with 422. Sets a flag that the load thread checks between its steps (faces, assignments, the store, publishing). It returns the document, which still reads `loading` until the thread notices. A load that saw the flag publishes nothing and the state becomes `cancelled`. Outside `loading` it answers 409. |
-| `POST /api/refresh` | Re-reads assignments and returns the same document. In the `error` and `cancelled` states it restarts the background load instead and returns the document, which then reads `loading`. In `loading` and `unconfigured` it answers 503. |
+| `POST /api/refresh` | Body `{}`, the same empty JSON object as the cancel request, so a cross-site form post is refused with 422. Re-reads assignments and returns the same document. In the `error` and `cancelled` states it restarts the background load instead and returns the document, which then reads `loading`. In `loading` and `unconfigured` it answers 503. |
 | `GET /api/people?q=&limit=&offset=&named=&hidden=&min_faces=&sort=` | `{total, people}` for people with at least one face, where `total` counts the filtered set and `people` is the page. `q` matches a name substring or an id prefix. `limit` is 1 to 500 with a default of 50, and `offset` is 0 or more. `named` is `named`, `unnamed`, or `all` (default). `hidden` is a bool that defaults to true and means hidden people are included. `min_faces` is 1 or more. `sort=name` (the default) puts named people first by name and then unnamed by face count. `sort=faces` is face count descending with ties by name. Any other value answers 422. Each person has `id`, `name`, `is_hidden`, `face_count`, and `thumbnail_face_id`, which is the feature face when Immich has one, else the first face. |
 | `GET /api/people/{id}` | One person of the same shape |
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
@@ -537,7 +537,8 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | `GET /img/face/{faceId}?s=` | The face crop. `s` is 160 or 320 and any other value answers 422. |
 | `GET /img/asset/{assetId}?size=` | The asset proxy. `size` is `preview` or `fullsize`. |
 
-The merge and stop bodies are pydantic models, so a request whose content type is not JSON is refused with 422 before anything runs.
+The merge body and the empty bodies of cancel, refresh, and stop are pydantic models.
+A request whose content type is not JSON is refused with 422 before anything runs.
 That is the cross-site form guard, since version 1 has no login.
 
 A search re-reads assignments first, which is the re-read whenever an anchor is selected (Database Reads).

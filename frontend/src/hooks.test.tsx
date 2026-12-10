@@ -184,10 +184,12 @@ describe("useStore cancel and refresh", () => {
 
   it("aborts a refresh that is waiting and stops showing it as in progress", async () => {
     let signal: AbortSignal | undefined;
+    let refreshInit: RequestInit | undefined;
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
         if (url === "/api/refresh") {
+          refreshInit = init;
           signal = init?.signal ?? undefined;
           return new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
         }
@@ -198,6 +200,7 @@ describe("useStore cancel and refresh", () => {
     await waitFor(() => expect(result.current.data?.state).toBe("cancelled"));
     act(() => result.current.refresh());
     expect(result.current.refreshing).toBe(true);
+    expect(refreshInit).toMatchObject({ method: "POST", body: "{}", headers: { "Content-Type": "application/json" } });
     act(() => result.current.cancelRefresh());
     expect(signal?.aborted).toBe(true);
     expect(result.current.refreshing).toBe(false);

@@ -55,7 +55,7 @@ export function useStore(): StoreState {
     refreshAbort.current = controller;
     setRefreshing(true);
     setCancelSent(false);
-    fetch("/api/refresh", { method: "POST", signal: controller.signal })
+    fetch("/api/refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error(`Refresh failed with HTTP ${response.status}`);
         return response.json() as Promise<StoreStatus>;

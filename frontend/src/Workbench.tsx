@@ -81,7 +81,7 @@ const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 // A refresh failure is reported rather than hidden, and the search runs again either way.
 function postRefresh(): Promise<string | null> {
-  return fetch("/api/refresh", { method: "POST" }).then(
+  return fetch("/api/refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(
     (response) => (response.ok ? null : `Refresh failed with HTTP ${response.status}`),
     (error: unknown) => (error instanceof Error ? error.message : String(error)),
   );
