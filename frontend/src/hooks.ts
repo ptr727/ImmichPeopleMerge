@@ -67,11 +67,20 @@ export function useStore(): StoreState {
           setRound((previous) => previous + 1);
           return { status: data, error: null };
         },
-        (error: unknown): RefreshResult => {
+        (error: unknown): RefreshResult | Promise<RefreshResult> => {
           if (isAbort(error)) return { status: null, error: null };
           const message = messageOf(error);
-          setState((previous) => ({ data: previous.data, error: message }));
-          return { status: null, error: message };
+          return getJson<StoreStatus>("/api/store").then(
+            (data): RefreshResult => {
+              setState({ data, error: message });
+              setRound((previous) => previous + 1);
+              return { status: data, error: message };
+            },
+            (): RefreshResult => {
+              setState((previous) => ({ data: previous.data, error: message }));
+              return { status: null, error: message };
+            },
+          );
         },
       )
       .finally(() => {

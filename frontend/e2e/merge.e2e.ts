@@ -42,6 +42,58 @@ async function faceLabels(page: Page): Promise<string[]> {
   return [...drawn, ...tucked];
 }
 
+const LOADING_STORE = { state: "loading", error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
+
+async function stoppedRun(page: Page, reload: boolean): Promise<void> {
+  await putSetting(MERGE, "merge_chunk_size", 1);
+  let anchor = "";
+  let far: CandidateSummary[] = [];
+  for (const person of await laterPeople(MERGE)) {
+    const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person" && !candidate.name && candidate.best_distance > 0.4);
+    if (found.length >= 3) {
+      anchor = person.id;
+      far = found.slice(0, 4);
+      break;
+    }
+  }
+  expect(anchor).not.toBe("");
+  await openAll(page, MERGE, anchor);
+  const slider = await page.getByTestId("slider-value").textContent();
+  for (const candidate of far) await revealAndSelect(page, candidate.id);
+  await page.keyboard.press("m");
+  await dialog(page).getByRole("button", { name: `Merge ${far.length} people` }).click();
+  await expect(page.getByTestId("merge-progress-text")).toContainText(/chunk 1 of \d+/);
+  await page.getByRole("button", { name: "Stop after this chunk" }).click();
+  await expect(page.getByTestId("merge-headline")).toHaveText("Merge was stopped before it finished", { timeout: 30_000 });
+  const ids = (section: string) => page.getByTestId(section).locator("[data-item-id]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-item-id") ?? ""));
+  const merged = await ids("report-merged");
+  const left = await ids("report-not-attempted");
+  expect(merged.length).toBeGreaterThanOrEqual(1);
+  expect(left.length).toBeGreaterThanOrEqual(1);
+
+  let reloading = reload;
+  if (reload) {
+    await page.route("**/api/refresh", (route) => route.fulfill({ status: 503, json: { detail: { state: "loading", error: null } } }));
+    await page.route("**/api/store", (route) => (reloading ? route.fulfill({ json: LOADING_STORE }) : route.continue()));
+  }
+  await page.getByRole("button", { name: "Close" }).click();
+  if (reload) {
+    await expect(page.getByTestId("store-panel")).toBeVisible();
+    reloading = false;
+    await expect(page.getByTestId("store-panel")).toBeHidden({ timeout: 10_000 });
+  }
+  await expect(page.getByTestId("merge-banner")).toContainText("Merge stopped:");
+  for (const id of merged) await expect(page.locator(`[data-candidate-id="${id}"]`)).toHaveCount(0);
+
+  await expect(page.getByTestId("selected-count")).toHaveText(`${left.length} selected`);
+  await expect(page.getByTestId("slider-value")).toHaveText(slider ?? "");
+  await page.keyboard.press("m");
+  await expect(dialog(page).getByTestId("contact-sheet")).toHaveAttribute("data-count", String(left.length));
+  await expect(dialog(page).getByTestId("merge-summary")).toContainText(`${left.length} ${left.length === 1 ? "person" : "people"}`);
+  await page.keyboard.press("Escape");
+  await expect(dialog(page)).toBeHidden();
+}
+
 async function inspect(page: Page, id: string): Promise<void> {
   await page.mouse.move(0, 0);
   await page.locator(`[data-candidate-id="${id}"]`).hover();
@@ -109,10 +161,9 @@ test.describe("merge flow on the dry-run stub", () => {
     await dialog(page).getByRole("button", { name: "Simulate merge" }).click();
     await expect(page.getByTestId("merge-headline")).toHaveText("Simulated merge completed");
 
-    const loading = { state: "loading", error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
     let reloading = true;
-    await page.route("**/api/refresh", (route) => route.fulfill({ json: loading }));
-    await page.route("**/api/store", (route) => (reloading ? route.fulfill({ json: loading }) : route.continue()));
+    await page.route("**/api/refresh", (route) => route.fulfill({ json: LOADING_STORE }));
+    await page.route("**/api/store", (route) => (reloading ? route.fulfill({ json: LOADING_STORE }) : route.continue()));
     let searches = 0;
     page.on("request", (request) => {
       if (request.url().includes("/api/candidates")) searches += 1;
@@ -280,42 +331,11 @@ test.describe("merge flow on the live stub", () => {
   });
 
   test("a stopped run keeps the slider, so the people it did not reach stay in view and in the next merge", async ({ page }) => {
-    await putSetting(MERGE, "merge_chunk_size", 1);
-    let anchor = "";
-    let far: CandidateSummary[] = [];
-    for (const person of await laterPeople(MERGE)) {
-      const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person" && !candidate.name && candidate.best_distance > 0.4);
-      if (found.length >= 3) {
-        anchor = person.id;
-        far = found.slice(0, 4);
-        break;
-      }
-    }
-    expect(anchor).not.toBe("");
-    await openAll(page, MERGE, anchor);
-    const slider = await page.getByTestId("slider-value").textContent();
-    for (const candidate of far) await revealAndSelect(page, candidate.id);
-    await page.keyboard.press("m");
-    await dialog(page).getByRole("button", { name: `Merge ${far.length} people` }).click();
-    await expect(page.getByTestId("merge-progress-text")).toContainText(/chunk 1 of \d+/);
-    await page.getByRole("button", { name: "Stop after this chunk" }).click();
-    await expect(page.getByTestId("merge-headline")).toHaveText("Merge was stopped before it finished", { timeout: 30_000 });
-    const ids = (section: string) => page.getByTestId(section).locator("[data-item-id]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-item-id") ?? ""));
-    const merged = await ids("report-merged");
-    const left = await ids("report-not-attempted");
-    expect(merged.length).toBeGreaterThanOrEqual(1);
-    expect(left.length).toBeGreaterThanOrEqual(1);
-    await page.getByRole("button", { name: "Close" }).click();
-    await expect(page.getByTestId("merge-banner")).toContainText("Merge stopped:");
-    for (const id of merged) await expect(page.locator(`[data-candidate-id="${id}"]`)).toHaveCount(0);
+    await stoppedRun(page, false);
+  });
 
-    await expect(page.getByTestId("selected-count")).toHaveText(`${left.length} selected`);
-    await expect(page.getByTestId("slider-value")).toHaveText(slider ?? "");
-    await page.keyboard.press("m");
-    await expect(dialog(page).getByTestId("contact-sheet")).toHaveAttribute("data-count", String(left.length));
-    await expect(dialog(page).getByTestId("merge-summary")).toContainText(`${left.length} ${left.length === 1 ? "person" : "people"}`);
-    await page.keyboard.press("Escape");
-    await expect(dialog(page)).toBeHidden();
+  test("a stopped run whose refresh meets a reloading store keeps its report, selection, and slider once the store is ready", async ({ page }) => {
+    await stoppedRun(page, true);
   });
 
   test("a reload during a slowed run reattaches to its progress view, whatever anchor is open", async ({ page }) => {

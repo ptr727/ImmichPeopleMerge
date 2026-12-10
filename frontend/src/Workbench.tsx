@@ -78,6 +78,13 @@ interface Carry {
   slider: number;
 }
 
+type Banner = { anchorId: string; run: MergeRun; note: string | null };
+
+interface RunEnd {
+  carry: Carry | null;
+  banner: Banner | null;
+}
+
 type Dialog = { kind: "confirm" } | { kind: "run"; run: MergeRun; readOnly: boolean };
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
@@ -132,9 +139,11 @@ interface AnchorViewProps {
   // A live run moved people, so the browser's listing is out of date.
   onMerged: () => void;
   refresh: () => Promise<RefreshResult>;
+  kept: RunEnd | null;
+  onKeep: (kept: RunEnd | null) => void;
 }
 
-function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh }: AnchorViewProps) {
+function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh, kept, onKeep }: AnchorViewProps) {
   const fetched = useCandidates(anchorId);
   const { error, loading, retry } = fetched;
   const data = fetched.data;
@@ -165,8 +174,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh 
   const [help, setHelp] = useState(false);
   const [reveal, setReveal] = useState<Reveal | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [banner, setBanner] = useState<{ anchorId: string; run: MergeRun; note: string | null } | null>(null);
-  const [carry, setCarry] = useState<Carry | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(() => (kept?.banner?.anchorId === anchorId ? kept.banner : null));
+  const [carry, setCarry] = useState<Carry | null>(() => (kept?.carry?.anchorId === anchorId ? kept.carry : null));
+  useEffect(() => onKeep({ carry: carry?.owner === null ? carry : null, banner }), [carry, banner, onKeep]);
 
   const [gridEl, setGridEl] = useState<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -816,12 +826,17 @@ function AttachedRun({ onMerged, refresh }: { onMerged: () => void; refresh: () 
 interface ReadyProps {
   status: Status | null;
   refresh: () => Promise<RefreshResult>;
+  kept: RunEnd | null;
+  onKeep: (kept: RunEnd | null) => void;
 }
 
-function Ready({ status, refresh }: ReadyProps) {
+function Ready({ status, refresh, kept, onKeep }: ReadyProps) {
   const route = useRoute();
   const browser = usePeopleBrowser();
   const { anchor, mode, open, close } = route;
+  useEffect(() => {
+    if (anchor === null) onKeep(null);
+  }, [anchor, onKeep]);
   if (anchor === null) {
     return (
       <>
@@ -830,11 +845,12 @@ function Ready({ status, refresh }: ReadyProps) {
       </>
     );
   }
-  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} refresh={refresh} />;
+  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} refresh={refresh} kept={kept} onKeep={onKeep} />;
 }
 
 export default function Workbench({ status }: { status: Status | null }) {
   const store = useStore();
+  const [kept, setKept] = useState<RunEnd | null>(null);
   const ready = store.data?.state === "ready";
   useEffect(() => {
     if (ready) clearJsonCache();
@@ -853,5 +869,5 @@ export default function Workbench({ status }: { status: Status | null }) {
       />
     );
   }
-  return <Ready status={status} refresh={store.refresh} />;
+  return <Ready status={status} refresh={store.refresh} kept={kept} onKeep={setKept} />;
 }
