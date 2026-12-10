@@ -818,9 +818,9 @@ def test_stopping_a_run_known_only_to_the_journal_changes_nothing(tmp_path: Path
 
 
 def test_unmerged_reports_a_gone_person_whose_faces_are_elsewhere() -> None:
-    person = MergePerson("p", None, False, None, ("f1", "f2"))
+    person = MergePerson("p", None, False, None, ("f1", "f2", "hidden"))
     faces = {"f1": MergeFace("f1", "a", "anchor"), "f2": MergeFace("f2", "a", None)}
-    assert _unmerged(person, {}, faces, "anchor") == "1 of its 2 faces are not on the anchor"
+    assert _unmerged(person, {}, faces, "anchor") == "1 of its 2 store faces are not on the anchor"
     assert _unmerged(person, {"p": person}, faces, "anchor") == "the person still exists"
     assert _unmerged(person, {}, {"f1": faces["f1"], "f2": MergeFace("f2", "a", "anchor")}, "anchor") is None
 

@@ -459,12 +459,16 @@ class MergeRun:
 def _unmerged(
     person: MergePerson, people: dict[str, MergePerson], faces: dict[str, MergeFace], anchor_id: str
 ) -> str | None:
-    """Why a person that Immich reported merged is not, or None when it is gone and its faces are on the anchor."""
+    """Why a person that Immich reported merged is not, or None when it is gone and its store faces are on the anchor.
+
+    Only the faces the re-read holds are checked, so the count names those, not every face the journal recorded.
+    """
     if person.id in people:
         return "the person still exists"
-    off = [face for face in person.face_ids if face in faces and faces[face].person_id != anchor_id]
+    checked = [face for face in person.face_ids if face in faces]
+    off = [face for face in checked if faces[face].person_id != anchor_id]
     if off:
-        return f"{len(off)} of its {len(person.face_ids)} faces are not on the anchor"
+        return f"{len(off)} of its {len(checked)} store faces are not on the anchor"
     return None
 
 
