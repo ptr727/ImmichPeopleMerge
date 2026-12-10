@@ -65,7 +65,8 @@ The hooks in `.pre-commit-config.yaml` run ruff, mypy, the prose gate, and the l
 
 The [README](./README.md#setup) Setup section gives every step, from the read-only database role to turning off dry run.
 An upgrade pulls the new image and starts the service again, and `/config` and `/cache` carry over.
-A new version can read a table the read-only role was not granted, and README Setup step 1 gives each grant it needs.
+A new version can need a table the read-only role was not granted.
+The Status page then names that table, and README Setup step 1 gives each grant the tool needs.
 Stop the tool while Immich is upgraded across a major version, and check the Status page once it is back.
 
 ### Review the UI Against the Stub
@@ -155,7 +156,8 @@ Untrusted input is checked once, where it enters.
   FastAPI and pydantic check each parameter and body against its declared type and bounds.
   A person, face, or asset id in a request is looked up in the face store before it is used.
   An unknown one answers 404, or is skipped as gone in a merge, and is never sent to Immich.
-  An id that reaches an Immich route path or a SQL parameter passes `check_uuid()` first.
+  A person, face, asset, or owner id that reaches an Immich route path or a query against Immich's database passes `check_uuid()` first.
+  A merge run id is read only as a decimal number.
   `/img/asset` proxies only assets the face store holds, and the frontend route serves only files inside the static directory.
   A settings change is validated by the `Settings` model before it is written, and an Immich setting change against that setting's type and bounds.
 - **Text Immich users enter is untrusted display data**, such as person names, file names, and descriptions.
@@ -167,7 +169,6 @@ Untrusted input is checked once, where it enters.
 - **Image content Immich serves is untrusted**, since a photo can come from anyone.
   Pillow decodes previews to cut face crops, and `/img/asset` passes on only the image content types `DISPLAYABLE_TYPES` names.
 - **Upstream images and packages** that the build and the test harnesses pull are untrusted downloads.
-  `uv.lock` and `frontend/package-lock.json` pin each package by hash, and each image is named by a tag or a digest.
 - **The Tier 2 corpus images are untrusted downloads.** `scripts/tier2_corpus.py` checks each against the SHA-256 in `tests/tier2/corpus.json`, on download and on every cache read.
 
 The rest is trusted, so it is guarded only against a realistic mistake that would fail silently or destructively.
@@ -192,7 +193,7 @@ The rest is trusted, so it is guarded only against a realistic mistake that woul
 Search these before writing a helper that does the same job.
 
 - `check_uuid()` in `src/immich_people_merge/immich_client.py` returns a UUID's canonical form or refuses the value.
-  It is the check for every id that reaches an Immich route path or a SQL parameter.
+  It is the check for every id that reaches an Immich route path or a query against Immich's database.
 - `has_permission()` in `src/immich_people_merge/immich_client.py` reads a key's permission list, where `all` grants every permission.
 - `ImmichClient` in `src/immich_people_merge/immich_client.py` is the app's one REST client for Immich, and its `_object()` refuses a response body that is not a JSON object.
 - `src/immich_people_merge/immich_schema.py` holds every query the app runs against Immich's tables, and `src/immich_people_merge/state.py` the only one holding SQL against `state.db`.
