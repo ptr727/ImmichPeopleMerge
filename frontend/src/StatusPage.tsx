@@ -1,4 +1,4 @@
-import { type MergeModeInfo, mergeMode } from "./merge";
+import { type MergeModeInfo, mergeMode, versionSubject } from "./merge";
 import RecentMerges from "./RecentMerges";
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
@@ -35,7 +35,7 @@ function mergeText(mode: MergeModeInfo): { label: string; text: string } {
     return { label: "Merge refused", text: mode.blocked };
   }
   if (mode.dryRun) {
-    return { label: "Dry-run", text: `Merges are only simulated. ${mode.reason ?? ""}`.trim() };
+    return { label: "Dry-run", text: `Merges are only simulated. ${mode.reason}` };
   }
   return { label: "Merge enabled", text: "Merges are sent to Immich." };
 }
@@ -58,7 +58,7 @@ function KeyCard({ status }: { status: Status }) {
       <Note>{merge.text}</Note>
       {!status.version_check.merge_allowed && mode.blocked === null && (
         <Note>
-          {status.immich.version === null ? "The Immich version could not be read, so it cannot be checked against" : `Immich ${status.immich.version} is outside`}{" "}
+          {versionSubject(status.immich.version)}{" "}
           the tested range {status.version_check.tested_lowest} to {status.version_check.tested_highest}, so live merging is refused. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.
         </Note>
       )}

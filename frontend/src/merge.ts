@@ -43,9 +43,13 @@ export interface MergeModeInfo {
 const grants = (permissions: readonly string[] | null, permission: string): boolean =>
   permissions !== null && (permissions.includes("all") || permissions.includes(permission));
 
+export function versionSubject(version: string | null): string {
+  return version === null ? "The Immich version could not be read, so it cannot be checked against" : `Immich ${version} is outside`;
+}
+
 function untestedReason(version: string | null, check: Status["version_check"]): string {
   const range = `${check.tested_lowest} to ${check.tested_highest}`;
-  const subject = version === null ? "The Immich version could not be read, so it cannot be checked against" : `Immich ${version} is outside`;
+  const subject = versionSubject(version);
   return `${subject} the range this release was tested on (${range}), so merging is off. Turn on Dry run in Settings to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.`;
 }
 
