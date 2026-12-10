@@ -38,7 +38,8 @@ frontend/e2e/run.sh --no-large
 ```
 
 `frontend/e2e/run.sh` runs a stub Immich and Playwright in containers on a network it creates for the run and removes after it.
-`--no-large` skips the large corpus, its scale test, and its screenshots, as CI does, since those are judged by eye rather than gated.
+`--no-large` skips the large corpus and the specs that need it, as CI does.
+Run without it before pushing a change those specs cover.
 `frontend/e2e/run.sh --help` lists the other options.
 
 The Tier 2 suite runs the tool against a real, disposable Immich, and also needs Docker:
@@ -88,7 +89,7 @@ Copy the images and the machine learning model revision into it from that versio
 A release candidate reports the version it leads to, so `v4.0.0-rc.1` reports `4.0.0`.
 Add its matrix line to `.github/workflows/test-immich-tier2.yml`.
 `TESTED_LOWEST` and `TESTED_HIGHEST` in `src/immich_people_merge/tested_versions.py` mirror the lowest and highest `reported` value in `tests/tier2/versions.json`, and a test keeps them equal.
-Where the new version widens the tested range, update the range the README's Requirements section states.
+Update the tested versions and the range the README's Requirements section states.
 Run `scripts/tier2.py` against the new version before the change merges.
 
 ## Backup and Recovery
@@ -118,8 +119,7 @@ Check those in Immich before merging them again.
   It also names any table the database role cannot read, and why `settings.json` could not be read.
 - **`/healthz`** is the endpoint the container health check probes.
 - **A failed browser spec** reports its error in the run's output.
-  `frontend/e2e/run.sh` writes the run's screenshots and traces to `frontend/test-results`, or the directory `--out` names.
-  CI uploads that directory as the `playwright-test-results` artifact when the frontend job fails.
+  CI uploads `frontend/test-results` as the `playwright-test-results` artifact when the frontend job fails.
 - **A Tier 2 run** logs every wait as met, timed out, or the check itself failing, so a stalled run names its wait.
 
 ## Tool Usage
@@ -166,6 +166,8 @@ Untrusted input is checked once, where it enters.
   Its links and image URLs are built from ids and the configured Immich URL, never from a name.
 - **Image content Immich serves is untrusted**, since a photo can come from anyone.
   Pillow decodes previews to cut face crops, and `/img/asset` passes on only the image content types `DISPLAYABLE_TYPES` names.
+- **Upstream images and packages** that the build and the test harnesses pull are untrusted downloads.
+  `uv.lock` and `frontend/package-lock.json` pin each package by hash, and each image is named by a tag or a digest.
 - **The Tier 2 corpus images are untrusted downloads.** `scripts/tier2_corpus.py` checks each against the SHA-256 in `tests/tier2/corpus.json`, on download and on every cache read.
 
 The rest is trusted, so it is guarded only against a realistic mistake that would fail silently or destructively.
@@ -181,7 +183,8 @@ The rest is trusted, so it is guarded only against a realistic mistake that woul
   The Status page's schema check names a missing table or column.
   Ids read from the database are cast from `uuid` columns.
 - **`state.db` and the face crop cache** are written only by the tool, from values checked where they entered.
-  A cache key is built from a face store id, its crop plan, and a fixed crop size.
+  The person names the merge journal keeps stay untrusted display data, as above.
+  A cache key is built from a face store id, its crop plan, and a crop size the route accepts only from `FACE_SIZES`.
 - **Repository content**, including `tests/tier2/versions.json`, `tests/tier2/corpus.json`, and the arguments a developer passes to the scripts.
 
 ### Consolidated Primitives
