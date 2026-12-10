@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT } from "./env";
-import { cards, openWorkbench, people, pickAnchor } from "./helpers";
+import { candidateCount, cards, openWorkbench, people, pickAnchor } from "./helpers";
 
 const THUMB = 16;
 
@@ -224,8 +224,19 @@ test("scrolling under a resting pointer never swaps the inspector", async ({ pag
   expect(await inspector.getAttribute("data-candidate")).toBe(shown);
 });
 
+async function anchors(count: number, minimum = 8, maxFaces = 5000): Promise<string[]> {
+  const found: string[] = [];
+  for (const person of await people(BASE, 50)) {
+    if (person.face_count > maxFaces) continue;
+    if ((await candidateCount(BASE, person.id)) < minimum) continue;
+    found.push(person.id);
+    if (found.length === count) return found;
+  }
+  throw new Error(`fewer than ${count} anchors with enough candidates`);
+}
+
 test("switching A to B to A drops the selection made on A", async ({ page }) => {
-  const [first, second] = await people(BASE, 20).then((list) => list.map((person) => person.id));
+  const [first, second] = await anchors(2);
   await openWorkbench(page, BASE, first);
   await page.locator('[data-index="0"]').focus();
   await page.keyboard.press("a");
