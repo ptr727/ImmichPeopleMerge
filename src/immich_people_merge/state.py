@@ -134,27 +134,16 @@ def finish_merge(config_dir: Path, journal_id: int, outcome: str, results: dict[
     return finished
 
 
-def _unsent_ids(payload_json: str | None, results: dict[str, Any]) -> list[dict[str, str]]:
+def _unsent_ids(payload: dict[str, Any], results: dict[str, Any]) -> list[dict[str, str]]:
     """The people and faces the journal payload lists that no results bucket accounts for, in payload order."""
-    try:
-        payload: Any = json.loads(payload_json) if payload_json else {}
-    except ValueError:
-        return []
-    if not isinstance(payload, dict):
-        return []
-    accounted: set[str] = set()
-    for bucket in ("merged", "failed", "not_attempted", "in_flight"):
-        for entry in results.get(bucket) or []:
-            if isinstance(entry, dict) and "id" in entry:
-                accounted.add(str(cast("dict[str, Any]", entry)["id"]))
-    unsent: list[dict[str, str]] = []
-    for key, kind in (("people", "person"), ("faces", "face")):
-        listed: Any = cast("dict[str, Any]", payload).get(key)
-        for entry in listed if isinstance(listed, list) else []:  # pyright: ignore[reportUnknownVariableType]
-            item_id: Any = cast("dict[str, Any]", entry).get("id") if isinstance(entry, dict) else None
-            if isinstance(item_id, str) and item_id not in accounted:
-                unsent.append({"id": item_id, "kind": kind})
-    return unsent
+    buckets = ("merged", "failed", "not_attempted", "in_flight")
+    accounted = {entry["id"] for bucket in buckets for entry in results.get(bucket, [])}
+    return [
+        {"id": entry["id"], "kind": kind}
+        for key, kind in (("people", "person"), ("faces", "face"))
+        for entry in payload.get(key, [])
+        if entry["id"] not in accounted
+    ]
 
 
 def interrupt_open_merges(config_dir: Path) -> int:
@@ -172,13 +161,8 @@ def interrupt_open_merges(config_dir: Path) -> int:
         ).fetchall()
         now = _now()
         for journal_id, payload_json, results_json in open_rows:
-            try:
-                loaded: Any = json.loads(results_json) if results_json else {}
-            except ValueError:
-                loaded = {}
-            results: dict[str, Any] = cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else {}
-            results.setdefault("in_flight", [])
-            results["unsent"] = _unsent_ids(payload_json, results)
+            results: dict[str, Any] = json.loads(results_json) if results_json else {}
+            results["unsent"] = _unsent_ids(json.loads(payload_json) if payload_json else {}, results)
             conn.execute(
                 "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ?, results_json = ? WHERE id = ?",
                 (now, json.dumps(results), journal_id),
