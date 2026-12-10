@@ -64,8 +64,10 @@ describe("Status page", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
     expect(screen.queryByText(/only simulated/)).toBeNull();
-    expect(screen.getAllByText(/Immich 9\.9\.9 is outside the range this release was tested on/).length).toBe(1);
-    expect(screen.queryByText(/outside the tested range/)).toBeNull();
+    expect(screen.getByText("Live merges are refused on this Immich version.")).toBeTruthy();
+    const notes = screen.getAllByText(/Immich 9\.9\.9 is outside the range this release was tested on/);
+    expect(notes.length).toBe(1);
+    expect(notes[0].textContent).toContain("Turn on Dry run in Settings to simulate merges");
   });
 
   it("keeps the dry-run badge and the version note when dry run is on and the version is untested", async () => {
@@ -77,7 +79,8 @@ describe("Status page", () => {
     };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Immich 9\.9\.9 is outside the tested range/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Immich 9\.9\.9 is outside the range this release was tested on/)).toBeTruthy());
+    expect(screen.getByText(/so live merging is refused\. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true/)).toBeTruthy();
     expect(screen.queryByText("Merge refused")).toBeNull();
     expect(screen.getByText(/Dry run is on in Settings/)).toBeTruthy();
   });
@@ -95,6 +98,44 @@ describe("Status page", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
     expect(screen.getByText(/version could not be read/)).toBeTruthy();
+  });
+
+  const settingsGated = (allowWrites: boolean, adminPermissions: string[]): Status => ({
+    ...status,
+    settings: { ...status.settings, allow_immich_config_writes: allowWrites },
+    immich: { ...status.immich, version: "9.9.9" },
+    admin_key: { present: true, permissions: adminPermissions, error: null },
+    modes: { ...status.modes, settings_readable: true, settings_writable: false },
+    version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+  });
+
+  it("names the version gate as the reason readable settings cannot be changed", async () => {
+    window.location.hash = "#/status";
+    const gated = settingsGated(true, ["adminConfig.read", "adminConfig.update"]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Settings read-only")).toBeTruthy());
+    expect(screen.getByText("Immich settings can be read, but changes are refused on this Immich version.")).toBeTruthy();
+    const notes = screen.getAllByText(/Immich 9\.9\.9 is outside/);
+    expect(notes.length).toBe(1);
+    expect(notes[0].textContent).toBe(
+      "Immich 9.9.9 is outside the range this release was tested on (3.4.2 to 4.0.0), so live merging and settings changes are refused. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.",
+    );
+  });
+
+  it("puts the writes toggle and the missing permission ahead of the version gate", async () => {
+    window.location.hash = "#/status";
+    const toggledOff = settingsGated(false, ["adminConfig.read", "adminConfig.update"]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(toggledOff) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/changes are turned off in this tool's settings/)).toBeTruthy());
+    expect(screen.queryByText(/settings changes are refused/)).toBeNull();
+    cleanup();
+    const readOnlyKey = settingsGated(true, ["adminConfig.read"]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(readOnlyKey) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Immich settings can be read but not changed.")).toBeTruthy());
+    expect(screen.queryByText(/settings changes are refused/)).toBeNull();
   });
 
   it("shows an error banner when the request fails", async () => {

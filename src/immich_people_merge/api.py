@@ -25,11 +25,11 @@ from immich_people_merge.immich_client import (
     has_permission,
 )
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
-from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face
+from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face, plan_crop
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
-from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge
+from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge, write_refusal
 from immich_people_merge.workbench import (
     NamedFilter,
     NotLoading,
@@ -49,7 +49,8 @@ KEY_CANNOT_READ_USER = (
 FACE_SIZES = (160, 320)
 # Only raster types a browser displays safely are relayed, so a proxied image can never carry script.
 DISPLAYABLE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/avif", "image/gif")
-FACE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+# A face crop changes when its asset is rotate-edited in Immich, so a browser revalidates it against its ETag.
+FACE_CACHE_CONTROL = "no-cache"
 ASSET_CACHE_CONTROL = "private, max-age=86400"
 
 
@@ -58,6 +59,10 @@ class ImmichApi(SettingsClient, Protocol):
 
     def server_version(self) -> str:
         """Return the server version."""
+        ...
+
+    def server_version_or_none(self) -> str | None:
+        """Return the server version, or None when it cannot be read."""
         ...
 
     def my_user(self) -> dict[str, Any]:
@@ -76,8 +81,8 @@ class ImmichApi(SettingsClient, Protocol):
         """Put one face on a person."""
         ...
 
-    def asset_image(self, asset_id: str, size: str) -> ImageBytes:
-        """Fetch an asset image."""
+    def asset_image(self, asset_id: str, size: str, edited: bool = False) -> ImageBytes:
+        """Fetch an asset image, the edited one when `edited`."""
         ...
 
     def stream_asset_image(self, asset_id: str, size: str) -> AbstractContextManager[tuple[str, Iterator[bytes]]]:
@@ -163,17 +168,18 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
         "modes": {
             "merge_enabled": has_permission(key_perms, "person.merge")
             and not settings.dry_run
-            and verdict.merge_allowed,
+            and verdict.writes_allowed,
             "settings_readable": has_permission(admin_perms, "adminConfig.read"),
             "settings_writable": has_permission(admin_perms, "adminConfig.update")
-            and settings.allow_immich_config_writes,
+            and settings.allow_immich_config_writes
+            and verdict.writes_allowed,
         },
         "version_check": {
             "tested_lowest": format_version(TESTED_LOWEST),
             "tested_highest": format_version(TESTED_HIGHEST),
             "in_range": verdict.in_range,
             "override": verdict.override,
-            "merge_allowed": verdict.merge_allowed,
+            "merge_allowed": verdict.writes_allowed,
         },
         "database": {
             "reachable": database.reachable,
@@ -212,6 +218,18 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
         client.close()
 
 
+def _server_version_or_none(deps: Dependencies) -> str | None:
+    """The Immich version read now with the main key, or None when it cannot be read."""
+    env = deps.env
+    if env.immich_url is None:
+        return None
+    client = deps.client_factory(env.immich_url, env.api_key)
+    try:
+        return client.server_version_or_none()
+    finally:
+        client.close()
+
+
 def _gates(deps: Dependencies) -> Gates:
     admin, admin_error = _permissions(deps, deps.env.admin_api_key, "admin key")
     user, user_error = _permissions(deps, deps.env.api_key, "API key")
@@ -221,6 +239,7 @@ def _gates(deps: Dependencies) -> Gates:
         writes_allowed=deps.settings.get().allow_immich_config_writes,
         admin_error=admin_error,
         user_error=user_error,
+        version_refusal=write_refusal(lambda: _server_version_or_none(deps), deps.env.allow_untested_version),
     )
 
 
@@ -413,16 +432,6 @@ def create_app(deps: Dependencies) -> FastAPI:
         finally:
             client.close()
 
-    def server_version() -> str:
-        """The server's version as Immich reports it now."""
-        client = immich_client()
-        try:
-            return client.server_version()
-        except ImmichError as error:
-            raise MergeRefused(502, f"Reading the Immich version: {error}") from error
-        finally:
-            client.close()
-
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
         return current.dry_run, current.merge_chunk_size
@@ -434,7 +443,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             tool_settings,
             key_permissions,
             lambda: ApiExecutor(immich_client()),
-            server_version,
+            lambda: _server_version_or_none(deps),
             deps.env.allow_untested_version,
         ),
     )
@@ -636,24 +645,29 @@ def create_app(deps: Dependencies) -> FastAPI:
         }
 
     @app.get("/img/face/{face_id}")
-    def face_image(face_id: str, s: int = 160) -> Response:  # pyright: ignore[reportUnusedFunction]
+    def face_image(request: Request, face_id: str, s: int = 160) -> Response:  # pyright: ignore[reportUnusedFunction]
         if s not in FACE_SIZES:
             raise HTTPException(status_code=422, detail="s must be 160 or 320")
         try:
             face = workbench.face(face_id)
         except UnknownIdError as error:
             raise _not_found(error) from error
-        headers = {"Cache-Control": FACE_CACHE_CONTROL}
+        plan = plan_crop((face.image_width, face.image_height), face.edit)
+        # The URL names the face and size, so the plan alone tells one crop of it from another.
+        etag = f'"{plan.key}"'
+        headers = {"Cache-Control": FACE_CACHE_CONTROL, "ETag": etag}
+        if etag in (tag.strip() for tag in request.headers.get("if-none-match", "").split(",")):
+            return Response(status_code=304, headers=headers)
         cache = face_cache()
-        key = f"{face.id}-{s}.jpg"
+        key = f"{face.id}-{plan.key}-{s}.jpg"
         cached = cache.get(key)
         if cached is not None:
             return Response(cached, media_type="image/jpeg", headers=headers)
         client = immich_client()
         try:
             check_image_size(face.id, face.image_width, face.image_height)
-            preview = client.asset_image(face.asset_id, "preview")
-            crop = crop_face(preview.content, face.box, (face.image_width, face.image_height), s, face.id)
+            preview = client.asset_image(face.asset_id, "preview", edited=plan.edited)
+            crop = crop_face(preview.content, face.box, (face.image_width, face.image_height), s, face.id, plan.turn)
         except ImmichError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
         except (OSError, ValueError) as error:

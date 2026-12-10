@@ -70,9 +70,9 @@ It never writes to the database.
 
 ### Requirements
 
-- Immich 3.4.2 to 4.0.0, the range the tool allows live merges on.
+- Immich 3.4.2 to 4.0.0, the range the tool writes to Immich on.
   It was tested on 3.4.2 and on a 4.0.0 release candidate.
-  On another version you can browse and dry-run, but a live merge is refused until you set `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true`.
+  On another version you can browse and dry-run, but a live merge or a settings change is refused until you set `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true`.
 - Docker with Compose, on the host that runs Immich's own compose project.
 - An Immich API key, and access to Immich's Postgres to create a read-only role.
 
@@ -85,15 +85,18 @@ The user and database names below are Immich's defaults, `DB_USERNAME` and `DB_D
 docker compose exec database psql -U postgres -d immich
 ```
 
-Create the role with `SELECT` on the five tables the tool reads, and nothing else.
+Create the role with `SELECT` on the tables the tool reads, and nothing else.
 Choose your own password.
 
 ```sql
 CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
 GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
 GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
-GRANT SELECT ON face_search, asset_face, person, asset, system_metadata TO peoplemerge_ro;
+GRANT SELECT ON face_search, asset_face, person, asset, asset_edit, system_metadata TO peoplemerge_ro;
 ```
+
+A role created for an earlier version of the tool also needs `GRANT SELECT ON asset_edit TO peoplemerge_ro;`, since the tool reads rotate edits to show faces upright.
+The Status page names any table the role cannot read.
 
 ### 2. Create the API Key
 
@@ -175,7 +178,7 @@ The tool keeps a journal of every run, listed under Recent merges on the Status 
 | `PEOPLEMERGE_CONFIG_DIR` | Directory for `settings.json` and `state.db` | `/config` |
 | `PEOPLEMERGE_CACHE_DIR` | Face crop cache directory | `/cache` |
 | `PEOPLEMERGE_STATIC_DIR` | Directory the app serves the built frontend from | `/app/static` |
-| `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` allows live merges on an Immich version outside the tested range | unset |
+| `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` allows live merges and settings changes on an Immich version outside the tested range | unset |
 
 `/config` holds `settings.json` and the `state.db` journal, and `/cache` holds the face crop cache.
 Stop the tool while you upgrade Immich across a major version, and check the Status page once it is back.

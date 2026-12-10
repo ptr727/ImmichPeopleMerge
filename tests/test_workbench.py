@@ -1,9 +1,11 @@
+import contextlib
 import itertools
 import threading
 import time
 import weakref
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -11,6 +13,7 @@ import pytest
 from support import KEY, URL, library_stub
 
 from immich_people_merge.face_store import (
+    AssetEdit,
     AssignmentSnapshot,
     FaceSnapshot,
     FaceSource,
@@ -164,6 +167,44 @@ def test_a_failed_load_can_start_again(corpus: Corpus) -> None:
     assert broken.status().state == "ready"
 
 
+@pytest.mark.parametrize("restart", [Workbench.start, Workbench.refresh], ids=["start", "refresh"])
+def test_concurrent_restarts_start_one_load(
+    corpus: Corpus, monkeypatch: pytest.MonkeyPatch, restart: Callable[[Workbench], object]
+) -> None:
+    release = threading.Event()
+    source = StepSource(FixtureSource(corpus.faces, corpus.assignments), release)
+    bench = Workbench(FailingSource())
+    assert bench.load().state == "error"
+    bench._source = source  # pyright: ignore[reportPrivateUsage]
+    begin = bench._begin_background_load  # pyright: ignore[reportPrivateUsage]
+    entered: list[str] = []
+    both_in = threading.Barrier(2)
+
+    def held_begin() -> None:
+        """Wait for the other restart, which only an unserialized state check lets in."""
+        entered.append(threading.current_thread().name)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_in.wait(0.5)
+        begin()
+
+    def call() -> None:
+        """Restart, where a refresh that finds the other caller's load already running is refused."""
+        with contextlib.suppress(NotReady):
+            restart(bench)
+
+    monkeypatch.setattr(bench, "_begin_background_load", held_begin)
+    callers = [threading.Thread(target=call) for _ in range(2)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(10)
+    release.set()
+    assert bench.wait(10)
+    assert bench.status().state == "ready"
+    assert len(entered) == 1
+    assert source.calls == ["faces", "assignments"]
+
+
 def test_people_order_named_first_then_by_face_count(corpus: Corpus) -> None:
     bench = loaded(corpus)
     page = bench.people(limit=500)
@@ -296,6 +337,30 @@ def test_search_rereads_assignments_after_a_merge(corpus: Corpus) -> None:
     assert after.anchor_faces == before.anchor_faces + absorbed.face_count
     assert bench.status().assignment_generation == generation + 1
     assert bench.status().people == len(corpus.assignments.people) - 1
+
+
+def test_a_faces_rotate_edit_is_read_at_load_and_follows_every_refresh(corpus: Corpus) -> None:
+    face_id = corpus.faces.face_ids[0]
+    asset_id = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    edit = AssetEdit(270, 30, 40)
+    source = FixtureSource(corpus.faces, replace(corpus.assignments, asset_edits={asset_id: edit}))
+    bench = Workbench(source)
+    assert bench.load().state == "ready"
+    generation = bench.status().assignment_generation
+    assert bench.face(face_id).edit == edit
+    person = corpus.assignments.face_person[face_id]
+    assert person is not None
+    rows = bench.person_faces(person, limit=10_000).faces
+    assert {row.id: row.edit for row in rows}[face_id] == edit
+    assert all(row.edit == (edit if row.asset_id == asset_id else None) for row in rows)
+    published = bench._lookup  # pyright: ignore[reportPrivateUsage]
+    assert published is not None
+    source.assignments = corpus.assignments
+    assert bench.refresh().assignment_generation == generation
+    assert bench.face(face_id).edit is None
+    # A reader still holding the earlier snapshot sees that read's faces and edits together.
+    assert published.face(face_id).edit == edit
+    assert all(row.edit is None for row in bench.person_faces(person, limit=10_000).faces)
 
 
 def test_refresh_rereads_without_searching(corpus: Corpus) -> None:
@@ -617,11 +682,13 @@ def test_a_face_that_vanishes_between_the_two_reads_is_left_out(corpus: Corpus) 
 
     racing = Racing()
     bench._source = racing  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
-    source.assignments = corpus.assignments
+    edit = AssetEdit(90, 20, 10)
+    source.assignments = replace(corpus.assignments, asset_edits={bench.face(ids[0]).asset_id: edit})
     bench.refresh()
     with pytest.raises(UnknownIdError):
         bench.face(ids[-1])
     assert bench.status().state == "ready"
+    assert bench.face(ids[0]).edit == edit
 
 
 class ReleasedFirst:

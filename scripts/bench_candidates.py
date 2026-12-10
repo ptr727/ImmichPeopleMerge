@@ -6,11 +6,12 @@ collect it. The targets are under 5 s for the 2,000-face anchor and under 20 s f
 
 import argparse
 import resource
+import sys
 import time
 
 import numpy as np
 
-from immich_people_merge import synthetic
+from immich_people_merge import interrupt, synthetic
 from immich_people_merge.candidates import DEFAULT_BUDGET, DEFAULT_MAX_EXEMPLARS, CandidateEngine
 from immich_people_merge.face_store import FaceStore, FixtureSource
 
@@ -21,7 +22,7 @@ def peak_rss_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cap", type=float, default=0.6)
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET)
@@ -52,7 +53,8 @@ def main() -> None:
             f"{len(result.candidates):>12} {result.seconds:>12.2f} {TARGETS[identity]:>12.0f} {peak_rss_mb():>12.0f}"
         )
     print(f"numpy {np.__version__}, cap {args.cap}, budget {args.budget:g}, max exemplars {args.max_exemplars}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(interrupt.run_interruptible(main, "bench_candidates"))

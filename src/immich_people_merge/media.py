@@ -5,10 +5,12 @@ import os
 import re
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image
 
+from immich_people_merge.face_store import AssetEdit
 from immich_people_merge.immich_client import ImmichError
 
 CACHE_MAX_BYTES = 2 * 1024**3
@@ -18,6 +20,57 @@ NEUTRAL_GRAY = (128, 128, 128)
 JPEG_QUALITY = 85
 EVICT_TO_FRACTION = 0.9
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# Raised whenever the crop rules change, so no cached crop or browser revalidation outlives the rules that made it.
+CROP_RULES_VERSION = 1
+# The transpose that turns an image clockwise by each quarter turn, as Immich turns a rotate edit.
+_CLOCKWISE = {
+    90: Image.Transpose.ROTATE_270,
+    180: Image.Transpose.ROTATE_180,
+    270: Image.Transpose.ROTATE_90,
+}
+
+
+@dataclass(frozen=True)
+class CropPlan:
+    """Which preview a face is cut from, and how far the cut square is turned clockwise to match the edited photo.
+
+    `angle` is the asset's rotate edit, 0 for none. `edited` picks Immich's edited preview over the unedited one.
+    """
+
+    edited: bool
+    angle: int
+
+    @property
+    def turn(self) -> int:
+        """Degrees to turn the crop clockwise. A crop from the edited preview already shows the edit."""
+        return 0 if self.edited else self.angle
+
+    @property
+    def key(self) -> str:
+        """A cache key part that changes whenever the crop would: after an edit made later in Immich, or new rules."""
+        return f"r{CROP_RULES_VERSION}-{'e' if self.edited else 'u'}{self.angle}"
+
+
+def plan_crop(image_size: tuple[int, int], edit: AssetEdit | None) -> CropPlan:
+    """Decide which space a stored box is in from its stored image size and the asset's rotate edit.
+
+    On Immich 3.4.2 a face detected before a rotate edit keeps a box in the unedited preview. One detected after the
+    edit has a box in the edited preview. A 90 or 270 degree edit swaps the preview's width and height. So on a
+    photo that is not square, an edited-space box has the orientation of the asset's size after the edit. No
+    stored field tells the two spaces apart for a 180 degree edit, so such a box is taken as unedited, as Immich
+    itself assumes.
+    """
+    if edit is None or edit.angle not in _CLOCKWISE:
+        return CropPlan(edited=False, angle=0)
+    width, height = image_size
+    if (
+        edit.angle in (90, 270)
+        and width != height
+        and edit.width != edit.height
+        and (width > height) == (edit.width > edit.height)
+    ):
+        return CropPlan(edited=True, angle=edit.angle)
+    return CropPlan(edited=False, angle=edit.angle)
 
 
 def check_image_size(face_id: str, width: int, height: int) -> None:
@@ -27,14 +80,20 @@ def check_image_size(face_id: str, width: int, height: int) -> None:
 
 
 def crop_face(
-    preview: bytes, box: tuple[int, int, int, int], image_size: tuple[int, int], size: int, face_id: str = "unknown"
+    preview: bytes,
+    box: tuple[int, int, int, int],
+    image_size: tuple[int, int],
+    size: int,
+    face_id: str = "unknown",
+    turn: int = 0,
 ) -> bytes:
     """Cut a square around a stored face box out of a preview image and return it as a JPEG of size x size.
 
-    The box and image_size are in the original image's coordinates, so the box is scaled by the ratio of the
-    fetched image to image_size. Part of the square outside the image is neutral gray and the square is never
-    shifted, so the face stays centered. The preview is taken as the sensor stored it, with no EXIF transpose.
-    Whether rotated assets land on their boxes is still to be verified against real photos in Tier 2.
+    The box is in the pixels of the preview face detection read, and image_size is that preview's size. So the box
+    is scaled by the ratio of the fetched image to image_size. Immich bakes the EXIF orientation into a preview's
+    pixels, so the preview is used as it is, with no EXIF transpose. Part of the square outside the image is
+    neutral gray and the square is never shifted, so the face stays centered. The square is then turned clockwise
+    by `turn`, which is 0, 90, 180, or 270. That is how a box from before a rotate edit is shown as the edited photo.
     """
     check_image_size(face_id, image_size[0], image_size[1])
     with Image.open(io.BytesIO(preview)) as opened:
@@ -49,6 +108,8 @@ def crop_face(
     inside = (max(left, 0), max(top, 0), min(left + side, fetched_width), min(top + side, fetched_height))
     if inside[0] < inside[2] and inside[1] < inside[3]:
         canvas.paste(image.crop(inside), (inside[0] - left, inside[1] - top))
+    if turn:
+        canvas = canvas.transpose(_CLOCKWISE[turn])
     out = io.BytesIO()
     canvas.resize((size, size), Image.Resampling.LANCZOS).save(out, "JPEG", quality=JPEG_QUALITY)
     return out.getvalue()

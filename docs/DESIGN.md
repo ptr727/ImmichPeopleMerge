@@ -84,6 +84,16 @@ Large counts of small clusters are its normal case, not an edge case.
   Asset image sizes are `thumbnail`, `preview`, `fullsize`, and `original`.
 - **A merge is irreversible.**
   The server moves the faces, deletes the merged person, and offers no undo endpoint.
+- **A face box lives in the pixels of the preview detection read.**
+  The `asset_face` row stores that preview's size as `imageWidth` and `imageHeight`.
+  A preview has the EXIF orientation baked into its pixels and carries no Orientation tag, so a box needs no EXIF transpose.
+- **A rotate edit leaves faces alone.**
+  `PUT /assets/{id}/edits` neither moves nor deletes boxes and does not rerun detection.
+  A face detected before the edit keeps its box in the unedited preview.
+  A detection that runs after the edit reads the edited preview (`asset_file."isEdited"`) and stores its box there, unturned.
+  Immich itself treats every box as pre-edit and turns it through the edit, so it shows such a box off the face.
+  A 90 degree edit turns the photo clockwise (`server/src/utils/transform.ts` at tag v3.4.2), and an asset holds at most one rotate edit.
+  These findings come from a measurement maintained outside this repository and from reading the server code.
 - **The `person` table has no id column.**
   It is keyed by `"personGroupId"` and `"ownerId"`.
 - **Upstream contribution is closed to this work.**
@@ -134,6 +144,8 @@ Verifying 4.0.0 final is a follow-up after the beta release rather than a step b
 - **`AssetMediaSize` drops `original`** in favor of `GET /assets/{id}/original`.
 - **List endpoints move to keyset cursor pagination** (#32458), and which endpoints is not stated.
 - **Face detection now runs on edited previews** (#33778), and person thumbnails follow editor rotation (#33270).
+  A detection on 4.0 stores its box in the pre-edit space, so the crop rules in section 5 Images hold for 3.4.2 only.
+  Supporting 4.0 needs a compatibility check of them, tracked in #37.
 - **Nothing in 4.0 improves merging.**
   There is no limit change, no bulk merge, no face review, and no supported integration path for third-party tools.
   The team says it will slow development after 4.0.
@@ -197,6 +209,7 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
 - **A Face Settings explorer is part of version 1.**
   It is read-write but gated.
   A write needs an admin key with `adminConfig.update`, an in-app toggle that is on, and a config that is not file-managed.
+  It also needs an Immich version in the tested range, as every write does.
   Each write is diffed, re-read before the write, verified after (exactly one field changed), and journaled.
 - **Jobs are explained and deep-linked, never started.**
   The only start endpoint, `PUT /jobs/{name}`, is deprecated.
@@ -283,7 +296,7 @@ The container health check probes the port `load_environment` returns.
 | `PEOPLEMERGE_CACHE_DIR` | Image cache directory | `/cache` |
 | `PEOPLEMERGE_PORT` | Listen port | `8080` |
 | `PEOPLEMERGE_STATIC_DIR` | Built frontend files | `/app/static` |
-| `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` lifts the untested-version merge gate (section 5, Compatibility Rules item 6). Any other value leaves it on | unset |
+| `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` lifts the untested-version gate on every write to Immich, merges and settings changes alike (section 5, Compatibility Rules item 6). Any other value leaves it on | unset |
 
 A secret read from `NAME_FILE` wins over `NAME`.
 The `Environment` representation reports only whether each secret is set.
@@ -332,7 +345,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    - server version and features, current user, and key permissions (`GET /api-keys/me`),
    - `POST /people/merge`,
    - `PUT /faces/{personId}` to put a loose face on a person,
-   - asset images (`GET /assets/{id}/thumbnail` with `size` and `edited=false`, and `GET /assets/{id}/original` where `fullsize` redirects to it),
+   - asset images (`GET /assets/{id}/thumbnail` with `size` and `edited`, and `GET /assets/{id}/original` where `fullsize` redirects to it),
    - `GET /admin/config`, `PUT /admin/config`, `GET /admin/config/defaults`, and in 4.0 `GET /admin/config/fields`,
    - `GET /users/me/preferences` and `PUT /users/me/preferences`,
    - `GET /queues`.
@@ -341,9 +354,9 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
 5. **Only non-deprecated endpoints are used**, always with a JSON content type.
    The one exception is `GET /server/features` on 3.x, called only where `GET /admin/config/fields` is absent.
    It is deprecated since 3.2.0.
-   It is the only 3.x response reporting a config file in use, which 3.x needs for the write gate below.
+   It is the only 3.x response reporting a config file in use, which 3.x needs for the settings lock gate (section 6, Write Flow).
    A `null` or empty person name both mean unnamed.
-6. **Startup checks the schema, and each merge run checks the server version.**
+6. **Startup checks the schema, and every write to Immich checks the server version.**
    A missing table or column stops the tool, naming it.
    Each release carries the range of Immich versions its Tier 2 suite passed on, in `tested_versions.py`.
    The range is the inclusive span between the lowest and highest `reported` value in `tests/tier2/versions.json`, compared as major, minor, and patch integers.
@@ -353,15 +366,21 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    A 4.0.0 release candidate reports `4.0.0`, the same as the final release.
    So the two cannot be told apart at runtime (`v4.0.0-rc.0` and `v4.0.0-rc.1` both report it).
    So the range does not try to.
-   On a version outside that range, browsing still works if the schema check passes.
-   A live merge request is refused with 403 before anything is journaled, and the detail names the version, the tested range, and `PEOPLEMERGE_ALLOW_UNTESTED_VERSION`.
+   On a version outside that range, browsing still works if the schema check passes, but every write to Immich is refused.
+   A live merge request is refused with 403 before anything is journaled.
+   A settings preview or apply is refused with 409 before anything is journaled or sent.
+   Each refusal names the version, the tested range, and `PEOPLEMERGE_ALLOW_UNTESTED_VERSION`.
    A server version that cannot be read is treated the same way.
    A dry run is still allowed, since it sends nothing to Immich.
    The variable set to `true` lifts the refusal, and then the version is not read at all.
-   The version is read from Immich at the start of each run, never once at startup.
+   The version is read from Immich at the start of each merge run, and for each explorer load, settings preview, and settings apply.
+   It is never read once at startup and kept.
    So a stack restart that brings Immich up after this tool cannot leave the tool stuck.
    `/api/status` reports the tested range, whether the current version is inside it, and whether the override is set, as `version_check`.
+   Its `merge_allowed` field covers every write despite its name, and `modes.settings_writable` is false whenever `merge_allowed` is.
    The merge confirmation dialog shows the reason and disables the live merge button.
+   The explorer shows the same reason as each setting's write block.
+   The Status page shows it once, in the API key card under the merge mode.
 7. **Tier 2 runs against every supported version** (section 8), starting with 3.4.2 and `v4.0.0-rc.1`.
 
 ### Database Reads (read-only)
@@ -372,9 +391,11 @@ The required schema in `immich_schema` is verified against Immich 3.4.2.
 - `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "sourceType", "deletedAt", "isVisible", "ownerId")`
 - `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden", "thumbnailPath")`
 - `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height, "isEdited")`
+- `asset_edit("assetId", action, parameters)`
 - `system_metadata(key, value)`, which the schema check requires, though no query reads it.
 
-All five tables are identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column on 2026-12-06.
+Every table above is identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column.
+`asset_edit` was compared on 2026-12-10 and the others on 2026-12-06.
 The recognition distance shown as a marker on the slider comes from `GET /admin/config` through `/api/face-settings`, not from the database.
 
 Faces are read with the filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
@@ -382,6 +403,12 @@ A face is read when `asset_face."deletedAt"` is null, `asset_face."isVisible"` i
 `isVisible` is false only for a face outside an edited photo's crop.
 
 The status counts are faces, people, named people, and loose faces.
+
+The rotate edits of the owner's assets are read with the assignments, one row per edited asset.
+Each row holds the edit's angle and the asset's `width` and `height`, which are the size after orientation and edits.
+A size Immich has not recorded reads as 0 by 0.
+An edit changes how a face is cropped and not which faces exist, so a changed edit does not move the assignment generation.
+The face image route reads the edits without the lock, from the mapping the last assignments read replaced.
 
 Every query is scoped to one owner, the owner of the API key.
 The app passes `PostgresSource` a resolver that looks up the key's current user, and the source calls it at the start of the first load.
@@ -495,13 +522,34 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 - `GET /img/face/{faceId}?s=160|320` returns a square crop with about 40 percent padding.
   The side is 1.4 times the longer box edge, centered on the box center.
   Where the square leaves the image it is filled with neutral gray, and it is never shifted.
-  It is cut server-side from the Immich `preview` image, fetched with `edited=false`, by scaling the stored box by the fetched size over `imageWidth` and `imageHeight`.
-  The stored box and those dimensions are in the original image's coordinates, even when detection ran on an edited preview.
-  The unedited image is the original image scaled, so plain scaling maps the box onto it.
-  Immich's thumbnail route defaults `edited` to false, and the client sends it explicitly anyway.
-  The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
-  EXIF orientation is not applied, and rotated assets are still to verify in Tier 2.
-  Face ids are immutable, so responses carry `Cache-Control: public, max-age=31536000, immutable` and sit in a size-bounded disk cache under `/cache/faces`.
+  It is cut server-side from an Immich `preview` image, by scaling the stored box by the fetched size over `imageWidth` and `imageHeight`.
+  The box is in the preview's own pixels, which already carry the EXIF orientation, so no EXIF transpose is applied.
+- **The crop follows the asset's rotate edit on 3.4.2**, so a face shows upright as the edited photo does (section 2).
+  A box with no edit, or one from before the edit, is cut from the unedited preview (`edited=false`) and turned clockwise by the edit's angle.
+  The clockwise direction is read from `server/src/utils/transform.ts` at tag v3.4.2, and the Tier 2 check in #6 confirms it on a real asset.
+  A box detected after the edit is cut from the edited preview (`edited=true`) as it is.
+  A 90 or 270 degree edit swaps the preview's width and height, which tells the two spaces apart on a photo that is not square.
+  A box whose stored size has the orientation of the asset's size after the edit is in the edited space.
+  No stored field tells the two spaces apart for a 180 degree edit.
+  Such a box is taken as pre-edit, which is what Immich itself assumes.
+  A box detected after an edit stays in that edit's space.
+  Where the edit is later changed, such as from 90 to 270 degrees, or removed, that box is cut wrong with no warning.
+  No stored field tells this case apart either.
+  A square photo, or an asset with no recorded size, is taken as pre-edit too.
+  The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
+  Only rotate edits are read, so a box detected after a crop edit is cut from the uncropped preview, off the face, tracked in #85.
+  The verify views show the unedited preview, so a box detected after an edit lands off the face there.
+  Showing them upright on a rotate-edited asset is tracked in #84.
+  These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
+- The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
+  It sits in a size-bounded disk cache under `/cache/faces`.
+  Its key names the face id, the size, the crop rules version, and the preview and angle the crop used.
+  So an edit made later in Immich, read at the next assignments read, gets a new cache entry rather than the old crop.
+  The frontend's face URL carries `v` from `frontend/src/api.ts`, which the server ignores.
+  It exists once, to get past the crops the 0.1 releases served as immutable for a year.
+  A later change to the crop rules raises `CROP_RULES_VERSION` in `media` instead, which both the ETag and the cache key carry.
+  Responses carry `Cache-Control: no-cache` and an `ETag` naming the crop rules version, the preview, and the angle.
+  A request whose `If-None-Match` matches that tag answers 304 with no Immich call.
   The cache is 2 GiB by default and writes atomically.
   Once over the bound it evicts the oldest entries by mtime down to 90 percent.
   A hit refreshes an entry's mtime.
@@ -531,7 +579,7 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
 | `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`. Each is as in the candidate engine's output with ISO 8601 dates, including `in_cap_distances` and `known_companions`. |
 | `GET /api/assets/{id}/faces` | Every face on the asset with its box, image size, person id, name, and hidden flag |
-| `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request with faces meets a key lacking `face.update`. 409 while a run is active, 502 when the key's permissions cannot be read, and 503 until the store is ready. |
+| `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request meets an untested Immich version (Compatibility Rules item 6), or one with faces meets a key lacking `face.update`. 409 while a run is active, 502 when the key's permissions cannot be read, and 503 until the store is ready. |
 | `GET /api/merge/current` | The running run's state document, else 404 |
 | `GET /api/merge/{run_id}` | A run's state document, from memory for a run started since the process began and else from the journal. 404 for an unknown id. |
 | `POST /api/merge/{run_id}/stop` | Body `{}`. Asks the run to stop after its current chunk or face group and answers the state document, which a finished run answers unchanged. 404 for an unknown id. |
@@ -560,7 +608,7 @@ Production wiring has no face source until phase 6, so its workbench stays `unco
   CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
   GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
   GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
-  GRANT SELECT ON face_search, asset_face, person, asset, system_metadata TO peoplemerge_ro;
+  GRANT SELECT ON face_search, asset_face, person, asset, asset_edit, system_metadata TO peoplemerge_ro;
   ```
 
 - **Two keys with separate powers.**
@@ -580,7 +628,7 @@ Production wiring has no face source until phase 6, so its workbench stays `unco
 - **Admin key permissions:**
   The key must belong to an admin, since every admin config route and `GET /queues` require one.
   `adminConfig.read` shows live settings.
-  `adminConfig.update` plus the in-app toggle enables settings writes.
+  `adminConfig.update` plus the in-app toggle enables settings writes on an Immich version in the tested range.
   `queue.read` shows queue status.
 - **The container runs non-root with a read-only root filesystem** and writable volumes only for `/config` and `/cache`.
 - **Version 1 has no login of its own.**
@@ -640,11 +688,12 @@ Merging does not depend on recognition settings, so the explorer presents Reset 
 
 ### Write Flow
 
-A write is possible only when all three gates hold.
+A write is possible only when all four gates hold.
 
 1. The admin key has `adminConfig.update`.
 2. The `allow_immich_config_writes` setting is on.
-3. The field is not locked.
+3. The Immich version is inside the tested range, or `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true` is set (section 5, Compatibility Rules item 6).
+4. The field is not locked.
    On 4.0 a field whose `GET /admin/config/fields` entry has `isEditable` false is locked, since the config file or an environment variable sets it.
    On 3.x, where that route is absent, `GET /server/features` reporting `configFile` locks every field, because Immich then refuses every `PUT /admin/config`.
    A failed read of either leaves the field locked with that reason, rather than read as 3.x or as unlocked.
@@ -1049,7 +1098,7 @@ It is torn down after the run.
   It also covers real merges through the real API, key-permission handling, the journal, and the settings write flow against a real config.
 - **Version matrix:** the same run against each supported Immich version, starting with 3.4.2 and `v4.0.0-rc.1` (then 4.0.0).
   Each run uses the database image that version's Compose file names.
-  This catches schema drift and removed endpoints, and it sets the tested range the startup check enforces.
+  This catches schema drift and removed endpoints, and it sets the tested range the version gate on writes enforces.
 
 **Running the harness:**
 
@@ -1197,15 +1246,17 @@ No `v4.0.0` tag existed yet.
   The API sets no maximum on the number of ids, so the chunk size is the tool's own choice.
   A merge never writes the target's `faceAssetId`, so merging into a named person keeps its feature photo.
   It copies a source's name and birth date only where the target has none.
-- **`GET /assets/{id}/thumbnail?size=thumbnail|preview|fullsize&edited=false`** needs `asset.view`.
-  `edited` defaults to false and returns the unedited image, so the stored face boxes map onto it by plain scaling.
+- **`GET /assets/{id}/thumbnail?size=thumbnail|preview|fullsize&edited=true|false`** needs `asset.view`.
+  `edited` defaults to false and returns the unedited image, and true returns the image with the asset's edits applied.
+  Which of the two a face box maps onto by scaling depends on the asset's rotate edit (section 5 Images).
   `fullsize` may answer with a redirect to `/assets/{id}/original`, which needs `asset.download`.
   An unknown asset answers 400.
 - **`PUT /faces/{personId}` needs `face.update`** and returns the person's DTO.
   An unknown person or face answers 400 "Not found or no ... access".
 - **`asset_face."isVisible"`** is false only for a face outside an edited photo's crop, and Immich's own face counts exclude it (section 5).
-- **Face boxes are stored in original image coordinates.**
-  Detection on an edited preview maps its box back through the edits before storing it (section 5, Images).
+- **A face box is stored in the pixels of the preview detection read**, with that preview's size as `imageWidth` and `imageHeight` (section 2).
+  A detection that runs after an edit reads the edited preview and stores its box there without turning it back.
+  So the crop picks its preview by the box's space (section 5, Images).
 - **Detection and recognition `force`.**
   Detection with `force` undefined queues every asset and keeps existing faces, which is the UI's Refresh, and "Reset" sends `true` and "Missing" `false`.
   `false` queues only assets never processed, and `true` deletes machine learning faces first.
@@ -1226,7 +1277,7 @@ No `v4.0.0` tag existed yet.
   A field set by the file or the environment is locked, and a write that changes a locked field is refused with 400.
 - **`GET /admin/config/fields` (4.0 only)** needs `adminConfig.read` and returns an array.
   Each element holds the field's key, environment variable name, effective value, its sources lowest priority first, and `isEditable`.
-- **The `asset` read and the `system_metadata` table** are identical at both tags (section 5).
+- **The `asset` read and the `asset_edit` and `system_metadata` tables** are identical at both tags (section 5).
 
 ### Still to Verify
 
@@ -1274,11 +1325,12 @@ The README explains the settings below, what each does to the data, and the reas
   Document what the page shows, that it never starts a job, and how to run the follow-up jobs in Immich.
 - **The gated write toggle.**
   Document that settings writes need the `allow_immich_config_writes` setting on, an admin key with `adminConfig.update`, and a config that is not file-managed.
+  Document that they also need an Immich version in the tested range.
   Document the diff, verify, and journal steps.
 - **The two keys.**
   Document the main key and the optional admin key, their permissions, and that a key without `person.merge` forces dry-run.
 - **Configuration:** the environment variables, `settings.json` fields, and the `/config` and `/cache` volumes.
 - **Security:** no login of its own, so it belongs on a trusted network behind a reverse proxy.
 - **Safety:** dry-run mode, the merge journal, and that an Immich merge cannot be undone in version 1.
-- **Upgrades:** stop the tool during an Immich major upgrade, and expect merging to stay off on an untested version.
+- **Upgrades:** stop the tool during an Immich major upgrade, and expect merges and settings changes to stay off on an untested version.
 - **Screenshots** from the synthetic corpus only.

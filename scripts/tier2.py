@@ -32,6 +32,8 @@ from typing import Any, cast
 import httpx
 import psycopg
 
+from immich_people_merge import interrupt
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tier2_corpus
 
@@ -144,8 +146,13 @@ def load_versions() -> dict[str, VersionSpec]:
     return versions
 
 
-def docker(*args: str, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    """Run one docker command to completion under a bound, capturing its output."""
+def docker(
+    *args: str, timeout: float, env: dict[str, str] | None = None, new_session: bool = False
+) -> subprocess.CompletedProcess[str]:
+    """Run one docker command to completion under a bound, capturing its output.
+
+    A command in a session of its own does not receive the Ctrl-C that reaches this script's process group.
+    """
     return subprocess.run(
         ["docker", *args],
         capture_output=True,
@@ -153,6 +160,7 @@ def docker(*args: str, timeout: float, env: dict[str, str] | None = None) -> sub
         timeout=timeout,
         env=env,
         check=False,
+        start_new_session=new_session,
     )
 
 
@@ -178,9 +186,18 @@ class Stack:
             self._files += ["-f", str(COMPOSE_ML_FILE)]
         self.started = False
 
-    def compose(self, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    def compose(
+        self, *args: str, timeout: float | None = None, new_session: bool = False
+    ) -> subprocess.CompletedProcess[str]:
         return docker(
-            "compose", "-p", self.project, *self._files, *args, timeout=timeout or self.timeout, env=self._env
+            "compose",
+            "-p",
+            self.project,
+            *self._files,
+            *args,
+            timeout=timeout or self.timeout,
+            env=self._env,
+            new_session=new_session,
         )
 
     def up(self) -> None:
@@ -200,7 +217,7 @@ class Stack:
         """Remove the project's containers, network, and volumes, then prove nothing carrying its name remains."""
         if not self.started:
             return
-        result = self.compose("down", "-v", "--remove-orphans", "--timeout", "10", timeout=180)
+        result = self.compose("down", "-v", "--remove-orphans", "--timeout", "10", timeout=180, new_session=True)
         if result.returncode != 0:
             log(f"compose down reported: {result.stderr.strip()[-400:]}")
         leftovers = self.leftovers()
@@ -217,7 +234,7 @@ class Stack:
             ("network", ["network", "ls", "--filter", label, "--format", "{{.Name}}"]),
             ("volume", ["volume", "ls", "--filter", label, "--format", "{{.Name}}"]),
         ):
-            result = docker(*command, timeout=60)
+            result = docker(*command, timeout=60, new_session=True)
             if result.returncode != 0:
                 raise HarnessError(f"could not list {kind}s to prove teardown: {result.stderr.strip()[-300:]}")
             found += [f"{kind} {line}" for line in result.stdout.split() if line]
@@ -469,13 +486,20 @@ class RunResult:
 
 
 def one_run(
-    spec: VersionSpec, min_faces: int, args: argparse.Namespace, corpus: tier2_corpus.Corpus, paths: dict[str, Path]
+    spec: VersionSpec,
+    min_faces: int,
+    args: argparse.Namespace,
+    corpus: tier2_corpus.Corpus,
+    paths: dict[str, Path],
+    results: list[RunResult],
 ) -> RunResult:
+    """Prepare, test, and tear down one project; a signal that lands only in teardown still records this result."""
     started = time.monotonic()
     stack = Stack(spec, f"m{min_faces}", args.command_timeout)
     log(f"run {spec.name} with minimum recognized faces {min_faces}: project {stack.project}")
     note = ""
     code = 1
+    cut_short = False
     try:
         stack.up()
         immich_url = f"http://127.0.0.1:{stack.host_port('immich-server', 2283)}"
@@ -516,6 +540,9 @@ def one_run(
         library.identities = name_clusters(connect, immich, corpus, library.assets)
         with tempfile.TemporaryDirectory(prefix="ipm-tier2-state-") as scratch:
             code = run_suite(library, args.pytest_args, Path(scratch) / "corpus-state.json", args.suite_timeout)
+    except KeyboardInterrupt:
+        cut_short = True
+        raise
     except HarnessError as error:
         note = str(error)
         log(f"harness failure: {note}")
@@ -523,33 +550,46 @@ def one_run(
         note = f"timed out running {error.cmd[:3] if isinstance(error.cmd, list) else error.cmd}"  # pyright: ignore[reportUnknownMemberType]
         log(note)
     finally:
-        with signal_guard():
-            try:
-                stack.down()
-            except (HarnessError, subprocess.TimeoutExpired) as error:
-                note = f"{note}; {error}".strip("; ")
-                code = code or 1
-                log(f"teardown problem: {error}")
+        try:
+            with signal_guard():
+                try:
+                    stack.down()
+                except (HarnessError, subprocess.TimeoutExpired) as error:
+                    note = f"{note}; {error}".strip("; ")
+                    code = code or 1
+                    log(f"teardown problem: {error}")
+        except KeyboardInterrupt:
+            if not cut_short:
+                results.append(RunResult(spec.name, min_faces, time.monotonic() - started, code, note))
+            raise
     return RunResult(spec.name, min_faces, time.monotonic() - started, code, note)
-
-
-class Interrupted(BaseException):
-    """A termination signal, as an exception so the teardown in a `finally` runs."""
-
-
-def _raise_interrupted(signum: int, _frame: types.FrameType | None) -> None:
-    raise Interrupted(signal.Signals(signum).name)
 
 
 @contextlib.contextmanager
 def signal_guard() -> Iterator[None]:
-    """Ignore signals while teardown runs, so a second Ctrl-C cannot leave the project behind."""
-    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    """Hold signals while teardown runs, then raise the first one that arrived during it.
+
+    A second Ctrl-C then cannot leave the project behind, and a first one is not lost.
+    """
+    arrived: list[int] = []
+
+    def hold(signum: int, _frame: types.FrameType | None) -> None:
+        if not arrived:
+            arrived.append(signum)
+
+    previous = {
+        sig: signal.signal(sig, hold)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(sig) is not signal.SIG_IGN
+    }
     try:
         yield
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    if arrived and not interrupt.received:
+        interrupt.received.append(arrived[0])
+        raise KeyboardInterrupt
 
 
 def build_parser(versions: dict[str, VersionSpec]) -> argparse.ArgumentParser:
@@ -600,8 +640,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     settings = args.min_faces or [1, 3]
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, _raise_interrupted)
     corpus = tier2_corpus.load_manifest(args.manifest)
     paths = tier2_corpus.fetch_all(corpus, args.cache_dir)
     log(f"corpus: {len(paths)} images verified")
@@ -609,10 +647,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for name in chosen:
             for min_faces in settings:
-                results.append(one_run(versions[name], min_faces, args, corpus, paths))
-    except Interrupted as stop:
-        log(f"interrupted by {stop}")
-        return 130
+                results.append(one_run(versions[name], min_faces, args, corpus, paths, results))
     finally:
         for result in results:
             status = "pass" if result.exit_code == 0 and not result.note else "FAIL"
@@ -623,4 +658,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(interrupt.run_interruptible(main, "tier2", (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)))

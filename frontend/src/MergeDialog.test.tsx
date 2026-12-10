@@ -1,14 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { faceUrl } from "./api";
 import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
+import { IdleObserver } from "./testStubs";
 import type { Candidate, MergeRun } from "./types";
-
-// jsdom has no layout, so the contact sheet's size observer is a no-op.
-class IdleObserver {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", IdleObserver);
@@ -152,9 +147,9 @@ describe("MergeDialog", () => {
       render(<MergeDialog confirm={null} initialRun={finished} readOnly lookup={new Map()} onClose={vi.fn()} />);
       const [ada, unnamed, grace] = rows();
       expect(ada.textContent).toContain("Ada Example");
-      expect(ada.querySelector("img")?.getAttribute("src")).toBe("/img/face/face-a?s=160");
+      expect(ada.querySelector("img")?.getAttribute("src")).toBe(faceUrl("face-a", 160));
       expect(unnamed.textContent).toContain("Unnamed person");
-      expect(unnamed.querySelector("img")?.getAttribute("src")).toBe("/img/face/face-b?s=160");
+      expect(unnamed.querySelector("img")?.getAttribute("src")).toBe(faceUrl("face-b", 160));
       expect(grace.textContent).toContain("Grace Example");
       expect(grace.querySelector("img")).toBeNull();
       expect(grace.querySelector("[data-testid=report-placeholder]")).not.toBeNull();

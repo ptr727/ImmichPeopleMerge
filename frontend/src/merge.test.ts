@@ -6,6 +6,7 @@ import {
   headline,
   mergeMode,
   mergeWarnings,
+  untestedReason,
   outcomeLabel,
   progressFraction,
   progressText,
@@ -110,6 +111,16 @@ describe("mergeMode", () => {
     const untested = { in_range: false, merge_allowed: false };
     const mode = mergeMode({ ...status(["person.merge"], false, untested), immich: { version: null } } as unknown as Status);
     expect(mode.blocked).toContain("could not be read");
+  });
+
+  it("words the untested-version reason once, with each caller's consequence and remedy", () => {
+    const check = { ...inRange, in_range: false, merge_allowed: false };
+    expect(untestedReason("4.1.0", check, "settings changes are refused", "Set the override.")).toBe(
+      "Immich 4.1.0 is outside the range this release was tested on (3.4.2 to 4.0.0), so settings changes are refused. Set the override.",
+    );
+    expect(untestedReason(null, check, "merging is off", "Set the override.")).toBe(
+      "The Immich version could not be read, so it cannot be checked against the range this release was tested on (3.4.2 to 4.0.0), so merging is off. Set the override.",
+    );
   });
 
   it("never blocks a dry run, and never blocks when the override allows merging", () => {

@@ -18,7 +18,14 @@ from typing import Any, cast
 import httpx
 import numpy as np
 
-from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, FixtureSource, PersonRecord
+from immich_people_merge.face_store import (
+    AssetEdit,
+    AssignmentSnapshot,
+    FaceSnapshot,
+    FaceSource,
+    FixtureSource,
+    PersonRecord,
+)
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import render_asset
 
@@ -80,6 +87,8 @@ class Library:
     face_person: dict[str, str | None]
     asset_rows: dict[str, int]
     asset_sizes: dict[str, tuple[int, int]]
+    # The edited image is the unedited one turned clockwise by the edit's angle, as Immich turns it.
+    asset_edits: dict[str, AssetEdit] = field(default_factory=lambda: {})
 
     @classmethod
     def from_corpus(cls, corpus: Corpus) -> Library:
@@ -125,7 +134,9 @@ class _LibrarySource:
                 PersonRecord(person_id, person.name, person.is_hidden, person.feature_face_id)
                 for person_id, person in self._library.people.items()
             ]
-            return AssignmentSnapshot(people=people, face_person=dict(self._library.face_person))
+            return AssignmentSnapshot(
+                people=people, face_person=dict(self._library.face_person), asset_edits=dict(self._library.asset_edits)
+            )
 
 
 @dataclass
@@ -364,6 +375,7 @@ class StubImmich:
         with self.lock:
             dimensions = self.library.asset_sizes.get(asset_id)
             row = self.library.asset_rows.get(asset_id)
+            edit = self.library.asset_edits.get(asset_id)
         if dimensions is None or row is None:
             return _error(400, "Not found or no asset.view access")
         if asset_id in self.image_fail_ids:
@@ -374,8 +386,11 @@ class StubImmich:
         if route == "thumbnail":
             scale = THUMBNAIL_EDGES[size] / max(width, height)
             width, height = max(1, round(width * scale)), max(1, round(height * scale))
+        image = render_asset(self.library.corpus, row, width, height)
+        if edit is not None and request.url.params.get("edited") == "true":
+            image = image.rotate(-edit.angle, expand=True)
         out = io.BytesIO()
-        render_asset(self.library.corpus, row, width, height).save(out, "JPEG", quality=80)
+        image.save(out, "JPEG", quality=80)
         return httpx.Response(200, content=out.getvalue(), headers={"content-type": IMAGE_TYPE})
 
     def _key_info(self, record: KeyRecord) -> httpx.Response:

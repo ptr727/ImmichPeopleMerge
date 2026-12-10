@@ -1,4 +1,4 @@
-import { type MergeModeInfo, mergeMode, versionSubject } from "./merge";
+import { grants, type MergeModeInfo, mergeMode, untestedReason } from "./merge";
 import RecentMerges from "./RecentMerges";
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
@@ -6,14 +6,23 @@ import type { StatusState } from "./useStatus";
 
 const number = new Intl.NumberFormat("en-US");
 
-function settingsMode(modes: Status["modes"]): { label: string; text: string } {
+function settingsMode(status: Status): { label: string; text: string; versionGated: boolean } {
+  const { modes } = status;
+  const canUpdate = grants(status.admin_key.permissions, "adminConfig.update");
+  const readOnly = (text: string, versionGated = false) => ({ label: "Settings read-only", text, versionGated });
   if (modes.settings_writable) {
-    return { label: "Settings read-write", text: "Immich settings can be read and changed from here." };
+    return { label: "Settings read-write", text: "Immich settings can be read and changed from here.", versionGated: false };
+  }
+  if (modes.settings_readable && canUpdate && !status.settings.allow_immich_config_writes) {
+    return readOnly("Immich settings can be read, but changes are turned off in this tool's settings.");
+  }
+  if (modes.settings_readable && canUpdate && !status.version_check.merge_allowed) {
+    return readOnly("Immich settings can be read, but changes are refused on this Immich version.", true);
   }
   if (modes.settings_readable) {
-    return { label: "Settings read-only", text: "Immich settings can be read but not changed." };
+    return readOnly("Immich settings can be read but not changed.");
   }
-  return { label: "Settings unavailable", text: "No admin API key with settings permission is configured." };
+  return { label: "Settings unavailable", text: "No admin API key with settings permission is configured.", versionGated: false };
 }
 
 function ImmichCard({ status }: { status: Status }) {
@@ -32,7 +41,7 @@ function ImmichCard({ status }: { status: Status }) {
 
 function mergeText(mode: MergeModeInfo): { label: string; text: string } {
   if (mode.blocked !== null) {
-    return { label: "Merge refused", text: mode.blocked };
+    return { label: "Merge refused", text: "Live merges are refused on this Immich version." };
   }
   if (mode.dryRun) {
     return { label: "Dry-run", text: `Merges are only simulated. ${mode.reason}` };
@@ -42,9 +51,15 @@ function mergeText(mode: MergeModeInfo): { label: string; text: string } {
 
 function KeyCard({ status }: { status: Status }) {
   const { key, modes } = status;
-  const settings = settingsMode(modes);
+  const settings = settingsMode(status);
   const mode = mergeMode(status);
   const merge = mergeText(mode);
+  const check = status.version_check;
+  const refused = settings.versionGated ? "live merging and settings changes are refused" : "live merging is refused";
+  const remedy =
+    mode.blocked === null
+      ? "Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this."
+      : "Turn on Dry run in Settings to simulate merges, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.";
   return (
     <Card title="API key">
       <Row label="Present">
@@ -56,12 +71,7 @@ function KeyCard({ status }: { status: Status }) {
         <Badge ok={!mode.dryRun && mode.blocked === null}>{merge.label}</Badge>
       </Row>
       <Note>{merge.text}</Note>
-      {!status.version_check.merge_allowed && mode.blocked === null && (
-        <Note>
-          {versionSubject(status.immich.version)}{" "}
-          the tested range {status.version_check.tested_lowest} to {status.version_check.tested_highest}, so live merging is refused. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.
-        </Note>
-      )}
+      {!check.merge_allowed && <Note>{untestedReason(status.immich.version, check, refused, remedy)}</Note>}
       <Row label="Settings mode">
         <Badge ok={modes.settings_readable}>{settings.label}</Badge>
       </Row>

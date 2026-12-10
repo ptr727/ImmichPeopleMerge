@@ -1,5 +1,8 @@
 """Builders shared by the tests that run the app against a stub library."""
 
+import signal
+import socket
+from collections.abc import Mapping
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -15,6 +18,30 @@ from immich_people_merge.workbench import Workbench
 URL = "http://immich-server.example.invalid:2283"
 KEY = "user-key"
 ALL_PERMISSIONS = ["person.read", "person.merge", "face.read", "face.update", "asset.view", "asset.download"]
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def default_signals() -> None:
+    """Restore the default signals in a child, which an ignored disposition of pytest's own would pass on."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def isolated_environment(base: Mapping[str, str], tmp_path: Path) -> dict[str, str]:
+    """A copy of base without the variables that configure the app, with its directories under tmp_path."""
+    kept = {
+        name: value for name, value in base.items() if not name.startswith(("IMMICH_", "DATABASE_URL", "PEOPLEMERGE_"))
+    }
+    return {
+        **kept,
+        "PEOPLEMERGE_CONFIG_DIR": str(tmp_path / "config"),
+        "PEOPLEMERGE_CACHE_DIR": str(tmp_path / "cache"),
+    }
 
 
 def library_stub(corpus: Corpus, permissions: list[str] | None = None) -> StubImmich:

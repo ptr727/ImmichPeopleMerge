@@ -40,17 +40,16 @@ export interface MergeModeInfo {
   blocked: string | null;
 }
 
-const grants = (permissions: readonly string[] | null, permission: string): boolean =>
+export const grants = (permissions: readonly string[] | null, permission: string): boolean =>
   permissions !== null && (permissions.includes("all") || permissions.includes(permission));
 
-export function versionSubject(version: string | null): string {
+function versionSubject(version: string | null): string {
   return version === null ? "The Immich version could not be read, so it cannot be checked against" : `Immich ${version} is outside`;
 }
 
-function untestedReason(version: string | null, check: Status["version_check"]): string {
+export function untestedReason(version: string | null, check: Status["version_check"], consequence: string, remedy: string): string {
   const range = `${check.tested_lowest} to ${check.tested_highest}`;
-  const subject = versionSubject(version);
-  return `${subject} the range this release was tested on (${range}), so merging is off. Turn on Dry run in Settings to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.`;
+  return `${versionSubject(version)} the range this release was tested on (${range}), so ${consequence}. ${remedy}`;
 }
 
 // The server decides the mode at the start of a run from the same two inputs, so this only announces it in advance.
@@ -61,7 +60,8 @@ export function mergeMode(status: Status): MergeModeInfo {
   if (status.settings.dry_run) reason = "Dry run is on in Settings.";
   else if (dryRun) reason = "The API key lacks person.merge.";
   const check = status.version_check;
-  const blocked = dryRun || check.merge_allowed ? null : untestedReason(status.immich.version, check);
+  const remedy = "Turn on Dry run in Settings to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.";
+  const blocked = dryRun || check.merge_allowed ? null : untestedReason(status.immich.version, check, "merging is off", remedy);
   // An unreadable permission list is left to the server, which answers 502 or 403 with its own words.
   return { dryRun, reason, canAssignFaces: dryRun || permissions === null || grants(permissions, "face.update"), blocked };
 }
