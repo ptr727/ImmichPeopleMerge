@@ -42,6 +42,7 @@ jobs:
               - 'Docker/Dockerfile'
               - 'pyproject.toml'
               - 'uv.lock'
+              - 'README.md'
               - '.python-version'
               - 'version.json'
               - '.dockerignore'
