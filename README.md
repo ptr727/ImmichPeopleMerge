@@ -167,7 +167,7 @@ The tool keeps a journal of every run, listed under Recent merges on the Status 
 | `PEOPLEMERGE_PORT` | Listen port inside the container | `8080` |
 | `PEOPLEMERGE_CONFIG_DIR` | Directory for `settings.json` and `state.db` | `/config` |
 | `PEOPLEMERGE_CACHE_DIR` | Face crop cache directory | `/cache` |
-| `PEOPLEMERGE_STATIC_DIR` | Built frontend files, set by the image | `/app/static` |
+| `PEOPLEMERGE_STATIC_DIR` | Where the image puts the built frontend files | `/app/static` |
 | `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` allows live merges on an Immich version outside the tested range | unset |
 
 `/config` holds `settings.json` and the `state.db` journal, and `/cache` holds the face crop cache.
