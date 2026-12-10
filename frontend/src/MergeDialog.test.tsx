@@ -190,6 +190,15 @@ describe("MergeDialog", () => {
       expect(unsent.textContent).toContain("Grace Example");
     });
 
+    it("does not say a dry run's in-flight people may be merged in Immich", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      const interrupted: MergeRun = { ...finished, mode: "dry_run", outcome: "interrupted", in_flight: [{ id: "bbbbbbbb-2", kind: "person" }] };
+      render(<MergeDialog confirm={null} initialRun={interrupted} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      const inFlight = screen.getByTestId("report-in-flight");
+      expect(inFlight.textContent).toContain("In flight when interrupted");
+      expect(inFlight.textContent).not.toContain("merged in Immich");
+    });
+
     it("omits the in-flight and unsent lists when a run has none", () => {
       vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
       render(<MergeDialog confirm={null} initialRun={{ ...finished, in_flight: [], unsent: [] }} readOnly lookup={new Map()} onClose={vi.fn()} />);
