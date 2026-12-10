@@ -4,12 +4,213 @@ How this repository is run.
 
 ## Local Verification
 
+Run the Python checks, the frontend checks, and the browser specs below before every push, not only the checks for the files a change touches.
+CI runs the Python checks on every pull request.
+It runs the frontend checks and browser specs when a pull request touches a path the frontend job's filter names.
+
+In the repository root, the Python checks:
+
+```shell
+uv run ruff format --check
+uv run ruff check
+uv run mypy
+uv run pytest
+```
+
+mypy is the type checker CI runs, configured by `[tool.mypy]` in `pyproject.toml`.
+pyright runs only in the editor, through Pylance.
+`pytest` skips the Tier 2 suite unless `scripts/tier2.py` set its environment.
+It skips the database-gated tests unless `PEOPLEMERGE_TEST_DATABASE_URL` is set, so a plain run needs neither Docker nor a database.
+
+In `frontend/`, the frontend checks:
+
+```shell
+npm ci
+npm run lint
+npm run typecheck
+npm test -- --run
+npm run build
+```
+
+From the repository root, the browser specs, which need Docker:
+
+```shell
+frontend/e2e/run.sh --no-large
+```
+
+`frontend/e2e/run.sh` runs a stub Immich and Playwright in containers on a network it creates for the run and removes after it.
+`--no-large` skips the large corpus and the specs that need it, as CI does.
+Run without it before pushing a change those specs cover.
+`frontend/e2e/run.sh --help` lists the other options.
+
+The Tier 2 suite runs the tool against a real, disposable Immich, and also needs Docker:
+
+```shell
+uv run python scripts/tier2.py
+```
+
+`scripts/tier2.py` starts a Compose project of its own for each Immich version in `tests/tier2/versions.json` and each minimum-faces setting, runs `pytest -m tier2` against it, and removes it.
+It covers the SQL and the schema check against a real Immich schema, and the settings write flow.
+It also covers real merges and loose-face assignment through the real API.
+No pull request job runs it, since `.github/workflows/test-immich-tier2.yml` runs it weekly and on dispatch only.
+So run it before pushing a change to what it covers.
+`--version` and `--min-faces` narrow a run, and `uv run python scripts/tier2.py --help` lists the other options.
+
+CI also runs markdownlint, cspell over `README.md` and `HISTORY.md`, actionlint, editorconfig-checker, shellcheck, shfmt, and the fleet prose gate, from the hub's reusable validate workflow.
+`uv run --no-project python hub_fetch_run.py scripts/docker_lint.py` runs the Docker-hosted linters among them from this checkout.
+The hooks in `.pre-commit-config.yaml` run ruff, mypy, the prose gate, and the line-ending gate on each commit, once `uv tool install pre-commit` and then `pre-commit install` have enabled them.
+
 ## Runbooks
+
+### Install or Upgrade a Deployment
+
+The [README](./README.md#setup) Setup section gives every step, from the read-only database role to turning off dry run.
+An upgrade pulls the new image and starts the service again, and `/config` and `/cache` carry over.
+A new version can need a table the read-only role was not granted.
+The Status page then names that table, and README Setup step 1 gives each grant the tool needs.
+Stop the tool while Immich is upgraded across a major version, and check the Status page once it is back.
+
+### Review the UI Against the Stub
+
+Install and build the frontend in `frontend/` with `npm ci` and `npm run build`.
+Then serve the stub Immich and the app wired to it from the repository root:
+
+```shell
+uv run python tests/stub_server.py --corpus small
+```
+
+The stub holds a synthetic library, and the app starts in dry run, so a merge changes nothing.
+`--live` starts the app with dry run off, and a merge made through the stub then shows in the next search.
+`uv run python tests/stub_server.py --help` lists the other options.
+Never point a test or a review at a live Immich library, since the tool can merge people.
+
+### Add a Tested Immich Version
+
+The "Running the harness" list in `docs/DESIGN.md` section 8 names the files a new version's entry touches.
+An entry in `tests/tier2/versions.json` is keyed by the version name without the `v`, and also carries its `tag` and the `reported` version its server reports.
+A release candidate reports the version it leads to, so `4.0.0-rc.1` reports `4.0.0`.
+`TESTED_LOWEST` and `TESTED_HIGHEST` in `src/immich_people_merge/tested_versions.py` mirror the lowest and highest `reported` value in `tests/tier2/versions.json`.
+The version gate on writes reads them, and a test keeps them equal to the file.
+Then run the whole Local Verification set, since tests pin the tested range, and run `scripts/tier2.py` against the new version.
+Update the tested versions and the range the README's Requirements section states.
 
 ## Backup and Recovery
 
+The tool keeps its state in two directories, and never writes to Immich's database.
+
+- `/config` holds `settings.json` and `state.db`, and is the one directory to back up.
+- `/cache` holds face crops only.
+  Deleting its contents while the tool is stopped is safe, since a missing crop is cut again from Immich's preview.
+  Keep the directory itself, since the example Compose file refuses to start without it.
+
+`settings.json` is recreated with its defaults, dry run on, when it is missing.
+While it cannot be read, the tool keeps the last good settings and the Status page says why.
+
+`state.db` holds the merge journal, the log of Immich settings changes, and the log of the tool's own settings changes.
+It is created, and migrated to the current schema, when the tool starts.
+
+A merge in Immich cannot be undone, and the journal is the record of what a run sent.
+At startup, every run the journal holds with no outcome is marked interrupted.
+Such a run keeps its in-flight chunk, which may have reached Immich, and lists the people and faces it never sent.
+Check those in Immich before merging them again.
+
 ## Logs and Debugging
+
+- **The container log** is uvicorn's log at info level, with a line per request, on the container's standard output and standard error.
+- **The Status page** shows whether the tool reached Immich and the database, which permissions each key carries, and whether merges are live.
+  It also names any table the database role cannot read, and why `settings.json` could not be read.
+- **`/healthz`** is the endpoint the container health check probes.
+- **A failed browser spec** reports its error in the run's output.
+  CI uploads `frontend/test-results` as the `playwright-test-results` artifact when the frontend job fails.
+- **A Tier 2 run** logs every wait as met, timed out, or the check itself failing, so a stalled run names its wait.
 
 ## Tool Usage
 
+- **uv** manages the Python project.
+  `uv run` syncs the environment from `uv.lock` before it runs a command.
+- **npm** manages the frontend in `frontend/`.
+  `npm ci` installs from `frontend/package-lock.json`.
+- **Docker** builds the image from the repository root with `docker build -f Docker/Dockerfile -t immichpeoplemerge:dev .`, and runs the browser specs and the Tier 2 stacks.
+- **`scripts/tier2.py`** runs the Tier 2 suite, as Local Verification describes.
+- **`scripts/tier2_corpus.py`** downloads and verifies the Tier 2 photo corpus alone, run as `uv run python scripts/tier2_corpus.py fetch`.
+- **`scripts/bench_candidates.py`** times the candidate engine on the large synthetic corpus.
+  It is a measurement, not a test, so pytest does not collect it.
+- **`tests/stub_server.py`** serves the stub Immich and the app, for the browser specs and manual review.
+
+Each script and `frontend/e2e/run.sh` lists its options with `--help`.
+
 ## Configuration Layout
+
+- `src/immich_people_merge/` holds the backend, and `frontend/` holds the frontend the backend serves once built.
+- `tests/` holds the pytest suite and the stub Immich.
+- `tests/tier2/` holds the Tier 2 suite, its Compose files, its version list, and its corpus manifest.
+- `frontend/e2e/` holds the Playwright specs and `run.sh`.
+- `scripts/` holds the Tier 2 driver, the corpus fetch, and the candidate benchmark.
+- `Docker/` holds the Dockerfile, the example `compose.yml`, and the Docker Hub README.
+- `docs/DESIGN.md` is the design, and the README's Configuration section documents the tool's configuration.
+
+### Trusted and Untrusted Inputs
+
+Each untrusted input below names the check it gets where it enters, or says it gets none.
+
+- **Every HTTP request to the app is untrusted.** The app has no login, so whoever reaches its port controls each request's path, query, headers, and body.
+  FastAPI and Pydantic check each parameter and body against its declared type and bounds.
+  A person, face, or asset id in a request is looked up in the face store before it is used.
+  An unknown one answers 404, or is skipped as gone in a merge, and is never sent to Immich.
+  A person, face, asset, or owner id that reaches an Immich route path or a query against Immich's database passes `check_uuid()` first.
+  A merge run id is read only as a decimal number.
+  `/img/asset` proxies only assets the face store holds, and the frontend route serves only files inside the static directory.
+  A settings change is validated by the `Settings` model before it is written.
+  An Immich setting change is checked against that setting's type and bounds.
+- **Text Immich users enter is untrusted display data**, such as person names, file names, and descriptions.
+  Immich can be multi-user, so such a string can come from another account.
+  Such text is rendered only as text, and never used as markup, a URL, or a path.
+  The face store reads person names, and the Settings page shows Immich's own setting values, such as the recognition model name.
+  The frontend renders such text only as React text and attribute values, with no raw HTML.
+  Its links and image URLs are built from ids and the configured Immich URL, never from a name.
+- **Image content Immich serves is untrusted**, since a photo can come from anyone.
+  Pillow decodes previews to cut face crops, and a preview it cannot decode answers 502.
+  `/img/asset` passes on an image only when its content type is one `DISPLAYABLE_TYPES` lists.
+- **Upstream images and packages** that the build and the test harnesses pull are untrusted downloads.
+  A package installed from `uv.lock` or `frontend/package-lock.json` is checked against the lockfile's hash.
+  An image is pulled by its tag or digest, with no check of its own.
+  `frontend/e2e/run.sh` installs uv by version from PyPI, with no hash check.
+- **The Tier 2 corpus images are untrusted downloads.** `scripts/tier2_corpus.py` checks each against the SHA-256 in `tests/tier2/corpus.json`, on download and on every cache read.
+
+The rest is trusted, so it is guarded only against a realistic mistake that would fail silently or destructively.
+
+- **Environment variables and the secret files they name** are set by whoever deploys the tool.
+  A secret file wins over the plain variable, and an invalid `PEOPLEMERGE_PORT` stops startup with an error naming it.
+- **`settings.json`** is written by the tool and by hand.
+  A hand edit is checked by the `Settings` model when read, and an unreadable file keeps the last good settings.
+- **Immich's API responses and database rows are trusted for their shape and integrity**, other than the user-entered text and the image content above.
+  They come from the Immich the deployment points the tool at.
+  Their shape can change between Immich versions, so the client refuses invalid JSON and a body that is not the object or list it expects.
+  The binary `COPY` reader refuses a row it cannot decode.
+  The Status page's schema check names a missing table or column.
+  Ids read from the database are cast from `uuid` columns.
+- **`state.db` and the face crop cache** are written only by the tool, from values checked where they entered.
+  The person names the merge journal keeps stay untrusted display data, as above.
+  A cache key is built from a face store id, its crop plan, and a crop size the route accepts only from `FACE_SIZES`.
+- **Repository content**, including `tests/tier2/versions.json`, `tests/tier2/corpus.json`, and the arguments a developer passes to the scripts.
+
+### Consolidated Primitives
+
+Search these before writing a helper that does the same job.
+
+- `check_uuid()` in `src/immich_people_merge/immich_client.py` returns a UUID's canonical form or refuses the value.
+  It is the check for every id that reaches an Immich route path or a query against Immich's database.
+- `has_permission()` in `src/immich_people_merge/immich_client.py` reads a key's permission list, where `all` grants every permission.
+- `ImmichClient` in `src/immich_people_merge/immich_client.py` is the app's one REST client for Immich, and its `_object()` refuses a response body that is not a JSON object.
+- `src/immich_people_merge/immich_schema.py` holds every query the app runs against Immich's tables, and `src/immich_people_merge/state.py` the only one holding SQL against `state.db`.
+- `read_secret()` in `src/immich_people_merge/config.py` reads a secret from `NAME_FILE` or `NAME`.
+- `SettingsStore` in `src/immich_people_merge/config.py` is the app's one reader and writer of `settings.json`, and reloads it when its mtime changes.
+- `ImageCache` in `src/immich_people_merge/media.py` is the size-bounded disk cache, evicting the oldest entries first.
+- `write_refusal()` in `src/immich_people_merge/tested_versions.py` is the version gate that merges and settings writes both check.
+- `run_interruptible()` in `src/immich_people_merge/interrupt.py` handles SIGINT and SIGTERM for the entry point, the scripts, and the stub server.
+- `grants()` in `frontend/src/merge.ts` is the frontend's reading of a key's permission list, with the same `all` rule as `has_permission()`.
+- `faceUrl()`, `assetUrl()`, and `immichLink()` in `frontend/src/api.ts` build the face and asset image URLs and the workbench's Immich links, from ids and the configured Immich URL.
+- `tests/stub_immich.py` is the stub Immich, and `tests/support.py` builds the app against it for tests.
+
+Atomic file replacement is not consolidated yet.
+`write_settings()` in `src/immich_people_merge/config.py`, `ImageCache.put()` in `src/immich_people_merge/media.py`, and `scripts/tier2_corpus.py` each write a temporary file and replace the target.
