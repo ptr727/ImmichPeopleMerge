@@ -108,10 +108,22 @@ describe("MergeDialog", () => {
     const blocked: ConfirmInfo = { ...info, mode: { ...info.mode, blocked: reason } };
     render(<MergeDialog confirm={blocked} initialRun={null} lookup={new Map()} onClose={vi.fn()} />);
     expect(screen.getByTestId("merge-blocked").textContent).toContain(reason);
-    const button = screen.getByRole("button", { name: "Merge 1 person" }) as HTMLButtonElement;
+    const button = screen.getByRole("button", { name: "Merge" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     fireEvent.click(button);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("announces no merge when the key is unknown and dry run is off", () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const reason = "No API key is set, so merging is off until that is resolved.";
+    const blocked: ConfirmInfo = { ...info, mode: { ...info.mode, blocked: reason } };
+    render(<MergeDialog confirm={blocked} initialRun={null} lookup={new Map()} onClose={vi.fn()} />);
+    const text = screen.getByTestId("merge-summary").textContent ?? "";
+    expect(text).toContain("Selected to merge into this person:");
+    expect(text).not.toContain("will be");
+    expect(screen.queryByRole("button", { name: /^Merge \d/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Simulate/ })).toBeNull();
   });
 
   describe("a report opened from history", () => {

@@ -40,8 +40,8 @@ export function detailText(body: unknown, status: number): string {
   return `The server answered HTTP ${status}`;
 }
 
-export async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+async function sendJson<T>(method: "POST" | "PUT", url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
   const text = await response.text();
   let parsed: unknown;
   try {
@@ -52,6 +52,10 @@ export async function postJson<T>(url: string, body: unknown, signal?: AbortSign
   if (!response.ok) throw new ApiError(response.status, detailText(parsed, response.status));
   return parsed as T;
 }
+
+export const postJson = <T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> => sendJson<T>("POST", url, body, signal);
+
+export const putJson = <T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> => sendJson<T>("PUT", url, body, signal);
 
 export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal });
