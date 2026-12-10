@@ -3,7 +3,7 @@
 # Build from the repository root: docker build -f Docker/Dockerfile -t immichpeoplemerge:dev .
 
 # Frontend assets are platform independent, so they build once on the build platform.
-FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend
+FROM --platform=$BUILDPLATFORM node:25-alpine AS frontend
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
