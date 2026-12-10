@@ -38,7 +38,7 @@ extend-exclude = ["hub_fetch_run.py"]
 select = ["E", "W", "F", "I", "B", "UP", "N", "SIM", "RUF"]
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "scripts"]
 strict = ["src"]
 
 [tool.mypy]

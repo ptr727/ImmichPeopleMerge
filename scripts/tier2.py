@@ -412,9 +412,10 @@ def name_clusters(
     taken: set[str] = set()
     for label, display in corpus.identities.items():
         # Ties go to the lowest id, so a rerun on the same data names the same person.
-        ranked = sorted(
-            (person for person in counts[label] if person not in taken), key=lambda p: (-counts[label][p], p)
-        )
+        ranked = [
+            person
+            for _, person in sorted((-count, person) for person, count in counts[label].items() if person not in taken)
+        ]
         if not ranked:
             log(f"identity {label}: no person holds a portrait face, so nothing is named")
             named[label] = {"name": display, "person_id": None, "faces": 0}
@@ -547,7 +548,7 @@ def one_run(
         note = str(error)
         log(f"harness failure: {note}")
     except subprocess.TimeoutExpired as error:
-        note = f"timed out running {error.cmd[:3] if isinstance(error.cmd, list) else error.cmd}"  # pyright: ignore[reportUnknownMemberType]
+        note = f"timed out running {error.cmd[:3] if isinstance(error.cmd, list) else error.cmd}"
         log(note)
     finally:
         try:
