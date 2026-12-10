@@ -120,11 +120,13 @@ test("Enter on a card adds faces, and U tags unknown faces", async ({ page }) =>
   await page.getByRole("button", { name: "Change person" }).click();
   await expect(page.getByTestId("people-browser")).toBeVisible();
   const person = await searchFor(page, anchor);
+  const unknownMode = new RegExp(`anchor=${anchor}&mode=unknown`);
   await expect(async () => {
+    if (unknownMode.test(page.url())) return;
     await person.focus();
     await expect(person).toBeFocused({ timeout: 1000 });
     await page.keyboard.press("u");
-    await expect(page).toHaveURL(new RegExp(`anchor=${anchor}&mode=unknown`), { timeout: 1000 });
+    await expect(page).toHaveURL(unknownMode, { timeout: 1000 });
   }).toPass();
   await cards(page).first().waitFor();
   expect(await chipState(page)).toEqual({ unnamedOnly: "true", kind: "Both" });
