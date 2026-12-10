@@ -230,15 +230,20 @@ class Workbench:
                 return
             self._begin_background_load()
 
-    def _begin_background_load(self) -> None:
-        """Start the load thread with a fresh cancel flag. Caller holds `_transition`.
+    def _begin_loading(self) -> threading.Event:
+        """Enter the loading state and return the new load's fresh cancel flag. Caller holds `_transition`.
 
         The settled event is cleared before the state reads `loading`, since `wait()` does not take the lock.
         """
         self._settled.clear()
         self._set_state("loading", None)
         self._cancel = threading.Event()
-        self._thread = threading.Thread(target=self._load, args=(self._cancel,), name="face-store-load", daemon=True)
+        return self._cancel
+
+    def _begin_background_load(self) -> None:
+        """Start the load thread. Caller holds `_transition`."""
+        cancel = self._begin_loading()
+        self._thread = threading.Thread(target=self._load, args=(cancel,), name="face-store-load", daemon=True)
         self._thread.start()
 
     def load(self) -> StoreStatus:
@@ -246,9 +251,7 @@ class Workbench:
         with self._transition:
             if self._source is None or self._state in ("loading", "ready"):
                 return self._status
-            self._settled.clear()
-            self._set_state("loading", None)
-            cancel = self._cancel = threading.Event()
+            cancel = self._begin_loading()
         self._load(cancel)
         return self._status
 
