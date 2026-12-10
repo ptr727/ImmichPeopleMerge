@@ -1,7 +1,7 @@
 # Example service for any Immich installation.
 # Place it beside Immich's own docker-compose.yml so the service names `immich-server` and `database` resolve.
 # Run it with the same project: docker compose -f docker-compose.yml -f compose.yml up -d
-# See the repository README for how to create the read-only database role and the API key.
+# The README's Setup section gives every step, from the database role to the directories owned by uid 1000.
 services:
   immich-people-merge:
     image: ptr727/immichpeoplemerge:latest
@@ -25,26 +25,39 @@ services:
       # Secrets are read from files, so they never appear in the container environment.
       IMMICH_API_KEY_FILE: /run/secrets/immich_api_key
       # Optional: an admin key that only reads or changes Immich settings.
+      # Uncomment this line and both immich_admin_api_key entries below together.
       # IMMICH_ADMIN_API_KEY_FILE: /run/secrets/immich_admin_api_key
       DATABASE_URL_FILE: /run/secrets/immich_database_url
     secrets:
       - immich_api_key
       - immich_database_url
+      # - immich_admin_api_key
     volumes:
       # Settings and state.
-      - ./config:/config
+      - type: bind
+        source: ./config
+        target: /config
+        bind:
+          create_host_path: false
       # Thumbnail and embedding cache.
-      - ./cache:/cache
+      - type: bind
+        source: ./cache
+        target: /cache
+        bind:
+          create_host_path: false
 
 # The files are plain text, one value each, readable by uid 1000.
 # The API key file holds an Immich API key with user.read, person.read, face.read, asset.read, and asset.view.
+# Zooming to the original resolution also needs asset.download.
 # The userPreference.read and userPreference.update permissions let the Settings page show and change your People preferences.
 # Merging later also needs person.merge, and assigning a loose face needs face.update.
 # An optional admin's key, given as IMMICH_ADMIN_API_KEY_FILE, shows Immich's settings with adminConfig.read and its job queues with queue.read.
 # It changes settings with adminConfig.update while the tool's write toggle is on.
-# The database URL file holds a postgresql:// URL for a role with SELECT only on the tables the README lists.
+# The database URL file holds a postgresql:// URL for a role with SELECT only on the tables the README's Setup section lists.
 secrets:
   immich_api_key:
     file: ./.secrets/immich_api_key
   immich_database_url:
     file: ./.secrets/immich_database_url
+  # immich_admin_api_key:
+  #   file: ./.secrets/immich_admin_api_key

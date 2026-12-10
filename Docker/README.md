@@ -10,8 +10,23 @@ Container image for ImmichPeopleMerge, a self-hosted web app that finds and merg
 
 ## Usage
 
-The project is under development and has no published image yet.
-Run instructions are added with the first release.
+The tool has no login of its own, so run it only on a trusted network, behind a reverse proxy that does its own authentication.
+
+It runs beside Immich, in Immich's own compose project, and needs three things from it.
+
+- A read-only Postgres role with `SELECT` on `face_search`, `asset_face`, `person`, `asset`, and `system_metadata`.
+- An Immich API key with `user.read`, `person.read`, `face.read`, `asset.read`, `asset.view`, and `person.merge`, plus `face.update` to assign loose faces and `asset.download` to zoom to full size.
+- `./config` and `./cache` directories owned by uid 1000, since the container runs as uid 1000 on a read-only root filesystem.
+
+Download the example [`compose.yml`][compose-link] into the directory holding Immich's `docker-compose.yml`.
+Write the key and the database URL to the secret files it names, and start both together.
+
+```shell
+docker compose -f docker-compose.yml -f compose.yml up -d
+```
+
+The tool starts in dry run, so merges only simulate until you set `"dry_run": false` in `config/settings.json`.
+The [Setup section of the README][setup-link] gives every step, including the SQL for the role and what each permission is for.
 
 ## Links
 
@@ -21,6 +36,8 @@ Run instructions are added with the first release.
 
 <!-- External -->
 
+[compose-link]: https://github.com/ptr727/ImmichPeopleMerge/blob/main/Docker/compose.yml
 [immichpeoplemerge-link]: https://github.com/ptr727/ImmichPeopleMerge
 [license-link]: https://github.com/ptr727/ImmichPeopleMerge/blob/main/LICENSE
 [releases-link]: https://github.com/ptr727/ImmichPeopleMerge/releases
+[setup-link]: https://github.com/ptr727/ImmichPeopleMerge#setup

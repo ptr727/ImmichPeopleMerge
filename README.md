@@ -5,7 +5,7 @@ Find and merge similar people in Immich using face-embedding distance.
 ImmichPeopleMerge is a self-hosted web app for Immich users.
 It finds every person and unassigned face similar to a chosen person and lets you visually verify the candidates and merge them in bulk.
 It also explains Immich's face recognition settings.
-The project is under development and is not yet usable.
+It runs as a container beside Immich, and the [Setup](#setup) section below gives every step.
 
 ## Build and Distribution <!-- omit from toc -->
 
@@ -33,17 +33,139 @@ The project is under development and is not yet usable.
 
 **Summary**:
 
-- Under development and not yet released.
+- First release.
+- Finds every person and loose face within a chosen distance of one person, using Immich's face embeddings.
+- Lets you check the candidates visually and merge them into the person in bulk, with dry run on by default.
+- Keeps a journal of every merge run.
+- Explains Immich's face recognition settings, and changes them only through an opt-in admin key.
+- Tested against Immich 3.4.2 and a 4.0.0 release candidate.
 
 See [Release History][history] for complete release notes and older versions.
 
 ## Table of Contents <!-- omit from toc -->
 
+- [Setup](#setup)
 - [How This Project Is Built](#how-this-project-is-built)
 - [Questions or Issues](#questions-or-issues)
 - [Contributing](#contributing)
 - [3rd Party Tools](#3rd-party-tools)
 - [License](#license)
+
+## Setup
+
+ImmichPeopleMerge has no login of its own.
+Anyone who can reach its port can browse your people and merge them.
+Run it only on a trusted network, behind a reverse proxy that does its own authentication.
+The example below publishes the port on loopback only for that reason.
+
+It reads face embeddings straight from Immich's database through a read-only role, and it sends every change through the Immich API with your key.
+It never writes to the database.
+
+### Requirements
+
+- Immich 3.4.2 to 4.0.0, the range the tool allows live merges on.
+  It was tested on 3.4.2 and on a 4.0.0 release candidate.
+  On another version you can browse and dry-run, but a live merge is refused until you set `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true`.
+- Docker with Compose, on the host that runs Immich's own compose project.
+- An Immich API key, and access to Immich's Postgres to create a read-only role.
+
+### 1. Create the Read-Only Database Role
+
+Open `psql` in Immich's database container, from the directory holding Immich's `docker-compose.yml`.
+The user and database names below are Immich's defaults, `DB_USERNAME` and `DB_DATABASE_NAME` in its `.env`.
+
+```shell
+docker compose exec database psql -U postgres -d immich
+```
+
+Create the role with `SELECT` on the five tables the tool reads, and nothing else.
+Choose your own password.
+
+```sql
+CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
+GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
+GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
+GRANT SELECT ON face_search, asset_face, person, asset, system_metadata TO peoplemerge_ro;
+```
+
+### 2. Create the API Key
+
+In Immich, open Account Settings, then API Keys, and create a key with these permissions.
+The key belongs to your account, and the tool only reads and merges that account's people and faces.
+
+| Permission | What it is for |
+| --- | --- |
+| `user.read` | Finds the account the key belongs to |
+| `person.read`, `face.read` | Read people and faces |
+| `asset.read`, `asset.view` | Show the face crops and photos |
+| `person.merge` | Merges people. Without it every merge is a dry run |
+| `face.update` | Puts a loose face on a person. Without it loose faces are view-only |
+| `asset.download` | Zooms to the original resolution |
+| `userPreference.read`, `userPreference.update` | Show and change your People preferences on the Settings page |
+
+An optional second key, from an admin account, lets the Settings page show Immich's face recognition settings and job queues.
+Give it `adminConfig.read` and `queue.read`.
+Add `adminConfig.update` only if you want the tool to change those settings.
+Changing them also needs "Allow this tool to change Immich settings" ticked on the Settings page, and a setting Immich's own config file manages stays read-only.
+
+### 3. Prepare the Files
+
+Work in the directory holding Immich's `docker-compose.yml`, and download the example [`compose.yml`][compose] there.
+The container runs as uid 1000 on a read-only root filesystem, so create its directories owned by uid 1000.
+The example compose file refuses to start while either directory is missing, rather than letting Docker create it owned by root.
+
+```shell
+mkdir -p config cache .secrets
+sudo chown 1000:1000 config cache
+```
+
+Write each secret to its own file, one value per file.
+A password with characters such as `@`, `:`, or `/` must be percent-encoded in the URL.
+
+```shell
+printf '%s\n' '<api key>' > .secrets/immich_api_key
+printf '%s\n' 'postgresql://peoplemerge_ro:<password>@database:5432/immich' > .secrets/immich_database_url
+sudo chown 1000:1000 .secrets/*
+chmod 600 .secrets/*
+```
+
+For the optional admin key, write `.secrets/immich_admin_api_key` the same way.
+Then uncomment the `IMMICH_ADMIN_API_KEY_FILE` line and both `immich_admin_api_key` entries in `compose.yml`.
+
+### 4. Start It
+
+Start it as part of Immich's project, so the service names `immich-server` and `database` resolve.
+
+```shell
+docker compose -f docker-compose.yml -f compose.yml up -d
+```
+
+Open `http://127.0.0.1:8080`, or the address your reverse proxy gives it.
+The Status page shows whether the tool reached Immich and the database, which permissions the key carries, and whether merges are live.
+
+### 5. Turn Off Dry Run
+
+The tool starts in dry run, so a merge only simulates and sends nothing to Immich.
+Try a few merges that way first.
+Then set `"dry_run": false` in `config/settings.json`, which the tool creates the first time the page loads and applies without a restart.
+The file belongs to uid 1000, so edit it with `sudo` if that is not your user.
+A merge in Immich cannot be undone.
+The tool keeps a journal of every run, listed under Recent merges on the Status page.
+
+### Configuration
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `IMMICH_URL` | Immich's base URL as the container reaches it, without `/api` | unset |
+| `IMMICH_EXTERNAL_URL` | Immich's address in your browser, for the links the tool opens | unset |
+| `IMMICH_API_KEY_FILE` | File holding the API key | unset |
+| `IMMICH_ADMIN_API_KEY_FILE` | File holding the optional admin key | unset |
+| `DATABASE_URL_FILE` | File holding the read-only `postgresql://` URL | unset |
+| `PEOPLEMERGE_PORT` | Listen port inside the container | `8080` |
+| `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` allows live merges on an Immich version outside the tested range | unset |
+
+`/config` holds `settings.json` and the `state.db` journal, and `/cache` holds the face crop cache.
+Stop the tool while you upgrade Immich across a major version, and check the Status page once it is back.
 
 ## How This Project Is Built
 
@@ -116,6 +238,7 @@ Licensed under the [MIT License][license]\
 <!-- Repo -->
 
 [agents]: ./AGENTS.md
+[compose]: ./Docker/compose.yml
 [contributing]: ./CONTRIBUTING.md
 [design]: ./docs/DESIGN.md
 [history]: ./HISTORY.md
