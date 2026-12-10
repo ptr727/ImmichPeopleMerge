@@ -105,6 +105,13 @@ describe("mergeMode", () => {
     expect(mode.reason).not.toContain("lacks");
   });
 
+  it("says no key is set rather than that its permissions are unknown", () => {
+    const base = status(null);
+    const mode = mergeMode({ ...base, key: { ...base.key, present: false } });
+    expect(mode.dryRun).toBe(true);
+    expect(mode.reason).toBe("No API key is set, so merging is only simulated.");
+  });
+
   it("blocks a live merge on an untested version and names the version, the range, and the override", () => {
     const untested = { in_range: false, merge_allowed: false };
     const mode = mergeMode(status(["person.merge"], false, untested, "4.1.0"));

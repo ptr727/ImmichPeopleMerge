@@ -58,6 +58,7 @@ export function mergeMode(status: Status): MergeModeInfo {
   const dryRun = status.settings.dry_run || !grants(permissions, "person.merge");
   let reason: string | null = null;
   if (status.settings.dry_run) reason = "Dry run is on in Settings.";
+  else if (!status.key.present) reason = "No API key is set, so merging is only simulated.";
   else if (permissions === null) reason = "The API key's permissions could not be read, so whether it holds person.merge is unknown.";
   else if (dryRun) reason = "The API key lacks person.merge.";
   const check = status.version_check;

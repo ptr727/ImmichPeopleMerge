@@ -186,6 +186,16 @@ describe("Settings page", () => {
     expect(alert.textContent).toContain("Input should be less than or equal to 20; Value is not a valid integer");
   });
 
+  it("shows the detail of a failed tool settings toggle", async () => {
+    stub(document_(), {
+      "PUT /api/settings": () => ({ status: 409, body: { detail: "Immich settings changes are unavailable." } }),
+    });
+    openSettings();
+    fireEvent.click(await screen.findByLabelText("Allow this tool to change Immich settings"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Immich settings changes are unavailable.");
+  });
+
   it("warns about a running queue only when recognition_running is true", async () => {
     stub(document_({ recognition_running: true }));
     openSettings();
