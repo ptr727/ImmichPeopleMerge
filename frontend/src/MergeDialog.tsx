@@ -244,6 +244,8 @@ function Report({ run, lookup, onClose }: { run: MergeRun; lookup: ReadonlyMap<s
   const merged = run.merged.map((item) => ({ ...item, detail: null }));
   const failed = run.failed.map((item) => ({ id: item.id, kind: item.kind, detail: item.error }));
   const notAttempted = run.not_attempted.map((item) => ({ id: item.id, kind: item.kind, detail: reasonText(item.reason) }));
+  const inFlight = (run.in_flight ?? []).map((item) => ({ ...item, detail: null }));
+  const unsent = (run.unsent ?? []).map((item) => ({ ...item, detail: null }));
   const tone = good ? "bg-ok-bg text-ok-fg" : "bg-warn-bg text-warn-fg";
   return (
     <Modal
@@ -271,6 +273,8 @@ function Report({ run, lookup, onClose }: { run: MergeRun; lookup: ReadonlyMap<s
       <ItemList title="Merged" items={merged} lookup={lookup} recorded={run.people} testId="report-merged" />
       <ItemList title="Failed" items={failed} lookup={lookup} recorded={run.people} testId="report-failed" />
       <ItemList title="Not attempted" items={notAttempted} lookup={lookup} recorded={run.people} testId="report-not-attempted" />
+      {inFlight.length > 0 && <ItemList title={run.mode === "dry_run" ? "In flight when interrupted" : "May already be merged in Immich"} items={inFlight} lookup={lookup} recorded={run.people} testId="report-in-flight" />}
+      {unsent.length > 0 && <ItemList title="Not sent to Immich" items={unsent} lookup={lookup} recorded={run.people} testId="report-unsent" />}
       <p className="text-xs text-muted" data-testid="report-journal">
         Journal entry {run.journal_id}
       </p>

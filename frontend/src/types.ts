@@ -249,6 +249,8 @@ export interface MergeRun {
   failed: { id: string; kind: MergeKind; error: string }[];
   not_attempted: { id: string; kind: MergeKind; reason: string }[];
   error: string | null;
+  in_flight?: { id: string; kind: MergeKind }[];
+  unsent?: { id: string; kind: MergeKind }[];
   // Absent from the history listing, which leaves the journal payload unread.
   people?: RunPerson[];
   started_at: string;
