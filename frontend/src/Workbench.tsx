@@ -68,7 +68,7 @@ const emptySelection = (owner: CandidatesResponse | null): Selection => ({
   rangeBase: null,
 });
 
-// Every selection edit outside a Shift range ends the range, so the next range starts from the edited selection.
+// Every selection edit outside a Shift range drops the range's base, so the next range adds to the edited selection.
 const withSelected = (base: Selection, selected: Set<string>): Selection => ({ ...base, selected, rangeBase: null });
 
 // What a finished run leaves of the selection, applied to the first result that follows it.
