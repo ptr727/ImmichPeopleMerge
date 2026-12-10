@@ -81,6 +81,21 @@ def test_interrupt_sweep_marks_only_open_rows(tmp_path: Path) -> None:
     assert interrupt_open_merges(tmp_path) == 0
 
 
+def test_interrupt_sweep_lists_the_faces_and_people_never_sent(tmp_path: Path) -> None:
+    payload = {"people": [{"id": "p1"}, {"id": "p2"}, {"id": "p3"}], "faces": [{"id": "f1"}, {"id": "f2"}]}
+    results = {"merged": [{"id": "p1", "kind": "person"}], "in_flight": [{"id": "p2", "kind": "person"}]}
+    journal_id, _ = start_merge(tmp_path, "a", payload, "live", results)
+    assert interrupt_open_merges(tmp_path) == 1
+    row = get_merge(tmp_path, journal_id)
+    assert row is not None
+    assert row["results"]["in_flight"] == [{"id": "p2", "kind": "person"}]
+    assert row["results"]["unsent"] == [
+        {"id": "p3", "kind": "person"},
+        {"id": "f1", "kind": "face"},
+        {"id": "f2", "kind": "face"},
+    ]
+
+
 def test_interrupt_sweep_leaves_a_missing_database_uncreated(tmp_path: Path) -> None:
     assert interrupt_open_merges(tmp_path / "none") == 0
     assert not (tmp_path / "none").exists()

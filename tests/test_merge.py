@@ -469,6 +469,8 @@ def test_an_interrupted_run_names_the_in_flight_and_unsent_people(tmp_path: Path
     sources = live.sources[:6]
     run_id = live.start(sources).json()["run_id"]
     assert second_chunk.wait(20)
+    running = live.client.get(f"/api/merge/{run_id}").json()
+    assert (running["state"], ids_of(running["in_flight"]), running["unsent"]) == ("running", sources[2:4], [])
     restarted, _ = make_app(tmp_path, library_stub(corpus))
     document = restarted.get(f"/api/merge/{run_id}").json()
     release.set()
