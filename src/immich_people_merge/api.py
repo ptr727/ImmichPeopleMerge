@@ -29,7 +29,7 @@ from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_s
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
-from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge
+from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge, write_refusal
 from immich_people_merge.workbench import (
     NamedFilter,
     NotLoading,
@@ -58,6 +58,10 @@ class ImmichApi(SettingsClient, Protocol):
 
     def server_version(self) -> str:
         """Return the server version."""
+        ...
+
+    def server_version_or_none(self) -> str | None:
+        """Return the server version, or None when it cannot be read."""
         ...
 
     def my_user(self) -> dict[str, Any]:
@@ -163,17 +167,18 @@ def build_status(deps: Dependencies) -> dict[str, Any]:
         "modes": {
             "merge_enabled": has_permission(key_perms, "person.merge")
             and not settings.dry_run
-            and verdict.merge_allowed,
+            and verdict.writes_allowed,
             "settings_readable": has_permission(admin_perms, "adminConfig.read"),
             "settings_writable": has_permission(admin_perms, "adminConfig.update")
-            and settings.allow_immich_config_writes,
+            and settings.allow_immich_config_writes
+            and verdict.writes_allowed,
         },
         "version_check": {
             "tested_lowest": format_version(TESTED_LOWEST),
             "tested_highest": format_version(TESTED_HIGHEST),
             "in_range": verdict.in_range,
             "override": verdict.override,
-            "merge_allowed": verdict.merge_allowed,
+            "merge_allowed": verdict.writes_allowed,
         },
         "database": {
             "reachable": database.reachable,
@@ -212,6 +217,18 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
         client.close()
 
 
+def _server_version_or_none(deps: Dependencies) -> str | None:
+    """The Immich version read now with the main key, or None when it cannot be read."""
+    env = deps.env
+    if env.immich_url is None:
+        return None
+    client = deps.client_factory(env.immich_url, env.api_key)
+    try:
+        return client.server_version_or_none()
+    finally:
+        client.close()
+
+
 def _gates(deps: Dependencies) -> Gates:
     admin, admin_error = _permissions(deps, deps.env.admin_api_key, "admin key")
     user, user_error = _permissions(deps, deps.env.api_key, "API key")
@@ -221,6 +238,7 @@ def _gates(deps: Dependencies) -> Gates:
         writes_allowed=deps.settings.get().allow_immich_config_writes,
         admin_error=admin_error,
         user_error=user_error,
+        version_refusal=write_refusal(lambda: _server_version_or_none(deps), deps.env.allow_untested_version),
     )
 
 
@@ -413,16 +431,6 @@ def create_app(deps: Dependencies) -> FastAPI:
         finally:
             client.close()
 
-    def server_version() -> str:
-        """The server's version as Immich reports it now."""
-        client = immich_client()
-        try:
-            return client.server_version()
-        except ImmichError as error:
-            raise MergeRefused(502, f"Reading the Immich version: {error}") from error
-        finally:
-            client.close()
-
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
         return current.dry_run, current.merge_chunk_size
@@ -434,7 +442,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             tool_settings,
             key_permissions,
             lambda: ApiExecutor(immich_client()),
-            server_version,
+            lambda: _server_version_or_none(deps),
             deps.env.allow_untested_version,
         ),
     )

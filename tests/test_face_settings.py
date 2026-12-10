@@ -297,6 +297,66 @@ def test_gates_are_rechecked_at_write_time(tmp_path: Path) -> None:
     assert off.post("/api/face-settings/preview", json={"key": MAX_DISTANCE, "value": 0.35}).status_code == 409
 
 
+USER_KEY = "people.minimumFaces"
+
+
+def assert_no_settings_write(client: TestClient, stub: StubImmich, config_dir: Path, needle: str) -> None:
+    """Both scopes refuse at preview and at apply with the version refusal, and nothing reaches Immich."""
+    for key, value in ((MAX_DISTANCE, 0.35), (USER_KEY, 1)):
+        preview = client.post("/api/face-settings/preview", json={"key": key, "value": value})
+        assert preview.status_code == 409
+        assert needle in preview.json()["detail"]
+        assert "PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true" in preview.json()["detail"]
+        apply = client.post("/api/face-settings/apply", json={"key": key, "value": value, "fingerprint": "0" * 64})
+        assert apply.status_code == 409
+        assert needle in apply.json()["detail"]
+    assert all(request.method != "PUT" for request in stub.requests)
+    assert journal(config_dir) == []
+
+
+def test_an_untested_version_refuses_settings_writes(tmp_path: Path) -> None:
+    stub = make_stub((4, 1, 0))
+    client, config_dir = make_app(tmp_path, stub)
+    body = client.get("/api/face-settings").json()
+    for key in (MAX_DISTANCE, USER_KEY):
+        row = setting(body, key)
+        assert row["writable"] is False
+        assert "Immich 4.1.0 is outside the range this release was tested on (3.4.2 to 4.0.0)" in row["write_block"]
+        assert "PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true" in row["write_block"]
+    assert client.get("/api/status").json()["modes"]["settings_writable"] is False
+    assert_no_settings_write(client, stub, config_dir, "Immich 4.1.0 is outside")
+
+
+def test_an_unreadable_version_refuses_settings_writes(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.fail_routes = {"/api/server/version"}
+    client, config_dir = make_app(tmp_path, stub)
+    body = client.get("/api/face-settings").json()
+    assert "could not be read" in setting(body, MAX_DISTANCE)["write_block"]
+    assert_no_settings_write(client, stub, config_dir, "The Immich version could not be read")
+
+
+def test_the_override_lifts_the_settings_gate(tmp_path: Path) -> None:
+    stub = make_stub((4, 1, 0))
+    client, config_dir = make_app(tmp_path, stub, allow_untested_version=True)
+    body = client.get("/api/face-settings").json()
+    assert setting(body, MAX_DISTANCE)["write_block"] is None
+    for key, value in ((MAX_DISTANCE, 0.35), (USER_KEY, 1)):
+        preview = client.post("/api/face-settings/preview", json={"key": key, "value": value}).json()
+        response = client.post(
+            "/api/face-settings/apply", json={"key": key, "value": value, "fingerprint": preview["fingerprint"]}
+        )
+        assert response.status_code == 200
+    assert journal(config_dir) == [(MAX_DISTANCE, "verified"), (USER_KEY, "verified")]
+    assert all(request.url.path != "/api/server/version" for request in stub.requests)
+    assert client.get("/api/status").json()["modes"]["settings_writable"] is True
+
+
+def test_the_version_gate_yields_to_the_writes_toggle(tmp_path: Path) -> None:
+    body = make_app(tmp_path, make_stub((4, 1, 0)), writes=False)[0].get("/api/face-settings").json()
+    assert "turned off" in setting(body, MAX_DISTANCE)["write_block"]
+
+
 def test_unconfigured_key_and_unreachable_write(tmp_path: Path) -> None:
     client = make_app(tmp_path, make_stub(), admin_api_key=None)[0]
     assert client.post("/api/face-settings/preview", json={"key": MAX_DISTANCE, "value": 0.35}).status_code == 409

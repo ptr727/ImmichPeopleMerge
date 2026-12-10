@@ -20,6 +20,15 @@ from immich_people_merge.workbench import Workbench
 WAIT_SECONDS = 120.0
 
 
+def server_version_or_none(tier2: Tier2) -> str | None:
+    """The server version now, read by the same client method the app's write gates use."""
+    client = ImmichClient(tier2.url, tier2.api_key)
+    try:
+        return client.server_version_or_none()
+    finally:
+        client.close()
+
+
 @pytest.fixture
 def workbench(tier2: Tier2) -> Workbench:
     loaded = Workbench(PostgresSource(tier2.database_url, tier2.owner_id))
@@ -37,7 +46,7 @@ def manager(tier2: Tier2, tmp_path: Path, workbench: Workbench) -> MergeManager:
             settings=lambda: (False, 50),
             permissions=lambda: permissions,
             live_executor=lambda: ApiExecutor(ImmichClient(tier2.url, tier2.api_key)),
-            server_version=lambda: ImmichClient(tier2.url, tier2.api_key).server_version(),
+            server_version=lambda: server_version_or_none(tier2),
             allow_untested_version=False,
         ),
     )

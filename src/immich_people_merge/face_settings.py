@@ -306,6 +306,7 @@ class Gates:
     writes_allowed: bool
     admin_error: str | None = None
     user_error: str | None = None
+    version_refusal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -372,6 +373,8 @@ def write_block(spec: SettingSpec, gates: Gates, lock: str | None) -> str | None
             return "The API key lacks userPreference.update."
     if not gates.writes_allowed:
         return "Immich settings writes are turned off in this tool's settings."
+    if gates.version_refusal is not None:
+        return gates.version_refusal
     return lock
 
 
