@@ -14,7 +14,7 @@ import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { clearJsonCache, useCandidates, useJson, useLocationChange, useSize, useStore, type RefreshResult } from "./hooks";
+import { clearJsonCache, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -161,8 +161,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const data = fetched.data;
   // The header follows the URL, and everything tied to the grid follows the result that the grid shows.
   const resultAnchor = data?.anchor_id ?? null;
-  const pending = useJson<Person>(`/api/people/${encodeURIComponent(anchorId)}`).data;
-  const anchor = useJson<Person>(resultAnchor ? `/api/people/${encodeURIComponent(resultAnchor)}` : null).data;
+  const pending = usePerson(anchorId);
+  const anchor = usePerson(resultAnchor);
   const mismatch = data !== null && anchorId !== resultAnchor;
   const externalUrl = status?.immich.external_url ?? null;
 
@@ -395,11 +395,11 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const canMerge = counts.visible.length > 0 && mergeInfo !== null;
   // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.
   const openConfirm = useCallback(() => {
-    if (!canMerge || resultAnchor === null || data === null) return;
+    if (!canMerge || data === null) return;
     const shown = new Set(visible.map((candidate) => candidate.id));
     const hiddenSelected = data.candidates.filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id));
-    setDialog({ kind: "confirm", target: { anchorId: resultAnchor, chosen: counts.visible, hiddenSelected } });
-  }, [canMerge, resultAnchor, data, visible, scoped.selected, counts.visible]);
+    setDialog({ kind: "confirm", target: { anchorId: data.anchor_id, chosen: counts.visible, hiddenSelected } });
+  }, [canMerge, data, visible, scoped.selected, counts.visible]);
 
   // A run that is still going when the page loads gets its progress view back, whatever anchor is open.
   useEffect(() => {
@@ -414,7 +414,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
 
   const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
   const confirmTarget = dialog?.kind === "confirm" ? dialog.target : null;
-  const confirmAnchor = useJson<Person>(confirmTarget ? `/api/people/${encodeURIComponent(confirmTarget.anchorId)}` : null).data;
+  // The view's own read of the same person stands in while the confirmation's read is on its way.
+  const confirmAnchor = usePerson(confirmTarget?.anchorId ?? null) ?? (anchor !== null && anchor.id === confirmTarget?.anchorId ? anchor : null);
   const confirmInfo: ConfirmInfo | null =
     confirmTarget === null || mergeInfo === null
       ? null

@@ -221,9 +221,13 @@ export function useJson<T>(url: string | null): JsonState<T> {
   return { data: null, error: null, loading: true };
 }
 
+export function usePerson(id: string | null): Person | null {
+  return useJson<Person>(id === null ? null : `/api/people/${encodeURIComponent(id)}`).data;
+}
+
 // A person's name, "Unnamed" for a person without one, and the id's tail until the person is read or when it cannot be.
 export function usePersonName(id: string): string {
-  const person = useJson<Person>(`/api/people/${encodeURIComponent(id)}`).data;
+  const person = usePerson(id);
   return person ? person.name || "Unnamed" : shortId(id);
 }
 
