@@ -1,0 +1,240 @@
+import { expect, test, type Page } from "@playwright/test";
+import { MERGE, MERGE_FAIL, OUT, SMALL } from "./env";
+import { candidatesOf, cards, countMergePosts, firstPersonId, openWorkbench, people, putSetting, selectCards, setSlider, useTheme as routeTheme, type CandidateSummary } from "./helpers";
+
+const dialog = (page: Page) => page.getByTestId("merge-dialog");
+const mergeButton = (page: Page) => page.getByRole("button", { name: /^Merge( |$)/ });
+
+// The first candidates of an anchor in the engine's order, as many people as asked and as many loose faces.
+async function choose(base: string, anchor: string, peopleCount: number, faceCount: number) {
+  const all = await candidatesOf(base, anchor);
+  return {
+    people: all.filter((candidate) => candidate.kind === "person").slice(0, peopleCount),
+    faces: all.filter((candidate) => candidate.kind === "face").slice(0, faceCount),
+  };
+}
+
+async function openAll(page: Page, base: string, anchor: string): Promise<void> {
+  await openWorkbench(page, base, anchor);
+  await setSlider(page, 1);
+}
+
+test.describe("merge flow on the dry-run stub", () => {
+  test("M with a selection opens the confirmation, and Cancel and Esc close it without a request", async ({ page }) => {
+    const anchor = await firstPersonId(SMALL);
+    const posts = countMergePosts(page);
+    await openAll(page, SMALL, anchor);
+    await expect(mergeButton(page)).toBeDisabled();
+    await page.keyboard.press("m");
+    await expect(dialog(page)).toBeHidden();
+
+    const { people: chosen } = await choose(SMALL, anchor, 2, 0);
+    await selectCards(page, chosen.map((candidate) => candidate.id));
+    await expect(mergeButton(page)).toBeEnabled();
+    await page.keyboard.press("m");
+    await expect(dialog(page)).toBeVisible();
+    await expect(dialog(page).getByTestId("merge-mode")).toContainText("Dry run is on in Settings");
+    await expect(dialog(page).getByRole("button", { name: "Simulate merge" })).toBeVisible();
+    await expect(dialog(page).getByTestId("contact-sheet")).toHaveAttribute("data-count", "2");
+
+    await dialog(page).getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog(page)).toBeHidden();
+    await mergeButton(page).click();
+    await expect(dialog(page)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog(page)).toBeHidden();
+    await expect(page.getByTestId("selected-count")).toHaveText("2 selected");
+    expect(posts.count()).toBe(0);
+  });
+
+  test("a dry run says Simulate merge, reports a simulated merge, and leaves the cards in place", async ({ page }) => {
+    const anchor = await firstPersonId(SMALL);
+    await openAll(page, SMALL, anchor);
+    const { people: chosen } = await choose(SMALL, anchor, 2, 0);
+    const ids = chosen.map((candidate) => candidate.id);
+    await selectCards(page, ids);
+    await page.keyboard.press("m");
+    await dialog(page).getByRole("button", { name: "Simulate merge" }).click();
+    await expect(page.getByTestId("merge-headline")).toHaveText("Simulated merge completed");
+    await expect(page.getByTestId("report-merged")).toHaveAttribute("data-count", "2");
+    await expect(page.getByTestId("report-journal")).toContainText("Journal entry");
+    const refreshed = page.waitForResponse((response) => response.url().includes("/api/refresh"));
+    await page.getByRole("button", { name: "Close" }).click();
+    const refreshResponse = await refreshed;
+    expect(refreshResponse.request().postData()).toBe("{}");
+    expect(refreshResponse.request().headers()["content-type"]).toContain("application/json");
+    expect(refreshResponse.status()).toBe(200);
+    await expect(dialog(page)).toBeHidden();
+    await expect(page.getByTestId("merge-banner")).toContainText("Simulated: 2 people would be merged into");
+    await page.waitForLoadState("networkidle");
+    for (const id of ids) await expect(page.locator(`[data-candidate-id="${id}"]`)).toHaveAttribute("aria-selected", "true");
+  });
+
+  test("Esc clears the selection first, and with nothing selected returns to the people browser", async ({ page }) => {
+    const anchor = await firstPersonId(SMALL);
+    await openWorkbench(page, SMALL, anchor);
+    await page.locator('[data-index="0"]').click();
+    await expect(page.getByTestId("selected-count")).toHaveText("1 selected");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("selected-count")).toHaveText("0 selected");
+    await expect(page.getByTestId("people-browser")).toBeHidden();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("people-browser")).toBeVisible();
+    await expect(page).toHaveURL(/#\/$/);
+  });
+});
+
+test.describe("merge flow on the live stub", () => {
+  test.beforeEach(() => {
+    test.skip(MERGE === "" || MERGE_FAIL === "", "the live merge stubs run only under run.sh");
+  });
+
+  test("a live merge of people and a loose face completes, and those cards leave the grid", async ({ page }) => {
+    const anchor = await firstPersonId(MERGE);
+    await openAll(page, MERGE, anchor);
+    const { people: chosen, faces } = await choose(MERGE, anchor, 3, 1);
+    const ids = [...chosen, ...faces].map((candidate) => candidate.id);
+    await selectCards(page, ids);
+    await page.keyboard.press("m");
+    await expect(dialog(page).getByTestId("merge-summary")).toContainText("3 people");
+    await expect(dialog(page).getByTestId("merge-summary")).toContainText("1 loose face");
+    await expect(dialog(page).getByTestId("merge-mode")).toContainText("sent to Immich");
+    await dialog(page).getByRole("button", { name: "Merge 3 people and 1 face" }).click();
+    await expect(page.getByTestId("merge-progress-text")).toContainText("Merging");
+    await expect(page.getByTestId("merge-progress-bar")).toBeVisible();
+    await expect(page.getByTestId("merge-headline")).toHaveText("Merge completed", { timeout: 30_000 });
+    await expect(page.getByTestId("report-merged")).toHaveAttribute("data-count", "4");
+    await expect(page.getByTestId("report-failed")).toHaveAttribute("data-count", "0");
+    await expect(page.getByTestId("report-not-attempted")).toHaveAttribute("data-count", "0");
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect(page.getByTestId("merge-banner")).toContainText("Merged 3 people and 1 face into");
+    await expect(page.getByTestId("selected-count")).toHaveText("0 selected");
+    for (const id of ids) await expect(page.locator(`[data-candidate-id="${id}"]`)).toHaveCount(0);
+  });
+
+  test("a finished run opened from history shows each merged person's name and thumbnail", async ({ page }) => {
+    // An unnamed person's candidates include its named identity, so the first unnamed anchor with a named candidate serves.
+    let anchor = "";
+    let chosen: CandidateSummary[] = [];
+    for (const person of (await people(MERGE, 50)).filter((item) => !item.name).slice(0, 15)) {
+      const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person");
+      const named = found.filter((candidate) => candidate.name).slice(0, 2);
+      const unnamed = found.filter((candidate) => !candidate.name).slice(0, 1);
+      if (named.length > 0 && unnamed.length > 0) {
+        anchor = person.id;
+        chosen = [...named, ...unnamed];
+        break;
+      }
+    }
+    expect(anchor).not.toBe("");
+    // The run starts through the API, which is what the dialog sends, so the grid's filters cannot hide a chosen card.
+    const started = await fetch(`${MERGE}/api/merge`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ anchor_id: anchor, person_ids: chosen.map((candidate) => candidate.id), face_ids: [] }),
+    });
+    expect(started.status).toBe(202);
+    const { run_id: runId } = (await started.json()) as { run_id: string };
+    await expect
+      .poll(async () => ((await (await fetch(`${MERGE}/api/merge/${runId}`)).json()) as { state: string }).state, { timeout: 30_000 })
+      .toBe("done");
+
+    for (const theme of ["dark", "light"] as const) {
+      const history = await page.context().newPage();
+      await routeTheme(history, theme, { live: true });
+      await history.goto(`${MERGE}/#/status`);
+      await history.getByTestId("recent-merges").getByRole("button").first().click();
+      const report = history.getByTestId("report-merged");
+      await expect(report).toHaveAttribute("data-count", String(chosen.length));
+      for (const candidate of chosen) {
+        const row = report.locator(`[data-item-id="${candidate.id}"]`);
+        await expect(row).toContainText(candidate.name ? candidate.name : "Unnamed person");
+        await expect(row.locator("img")).toHaveAttribute("src", /^\/img\/face\//);
+        await expect.poll(() => row.locator("img").evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
+      }
+      await history.screenshot({ path: `${OUT}/history-report/${theme}.png` });
+      await history.close();
+    }
+  });
+
+  test("Stop during a slowed run ends it stopped, with the rest not attempted", async ({ page }) => {
+    await putSetting(MERGE, "merge_chunk_size", 2);
+    const anchor = await firstPersonId(MERGE);
+    await openAll(page, MERGE, anchor);
+    const { people: chosen } = await choose(MERGE, anchor, 6, 0);
+    expect(chosen.length).toBeGreaterThanOrEqual(5);
+    await selectCards(page, chosen.map((candidate) => candidate.id));
+    await page.keyboard.press("m");
+    await dialog(page).getByRole("button", { name: /^Merge \d+ people$/ }).click();
+    await expect(page.getByTestId("merge-progress-text")).toContainText(/chunk 1 of \d+/);
+    await page.keyboard.press("Escape");
+    await expect(dialog(page)).toBeVisible();
+    await page.getByRole("button", { name: "Stop after this chunk" }).click();
+    await expect(page.getByRole("button", { name: "Stopping..." })).toBeDisabled();
+    await expect(page.getByTestId("merge-headline")).toHaveText("Merge was stopped before it finished", { timeout: 30_000 });
+    await expect(page.getByTestId("report-not-attempted")).toContainText("Not reached, the run was stopped");
+    const merged = Number(await page.getByTestId("report-merged").getAttribute("data-count"));
+    const left = Number(await page.getByTestId("report-not-attempted").getAttribute("data-count"));
+    expect(merged).toBeGreaterThanOrEqual(2);
+    expect(left).toBeGreaterThanOrEqual(1);
+    expect(merged + left).toBe(chosen.length);
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect(page.getByTestId("merge-banner")).toContainText("Merge stopped:");
+  });
+
+  test("a reload during a slowed run reattaches to its progress view, whatever anchor is open", async ({ page }) => {
+    await putSetting(MERGE, "merge_chunk_size", 1);
+    const [first, second] = (await people(MERGE, 3)).map((person) => person.id);
+    await openAll(page, MERGE, first);
+    const { people: chosen } = await choose(MERGE, first, 3, 0);
+    await selectCards(page, chosen.map((candidate) => candidate.id));
+    await page.keyboard.press("m");
+    await dialog(page).getByRole("button", { name: /^Merge \d+ people$/ }).click();
+    await expect(page.getByTestId("merge-progress-text")).toContainText("Merging");
+
+    let posts = 0;
+    await page.route("**/api/merge", async (route) => {
+      if (route.request().method() === "POST") posts += 1;
+      await route.continue();
+    });
+    await page.goto(`${MERGE}/#/?anchor=${second}`);
+    await page.reload();
+    await expect(page.getByTestId("merge-progress-text")).toContainText("Merging");
+    await expect(page.getByTestId("merge-progress-bar")).toBeVisible();
+    await expect(page.getByTestId("merge-headline")).toHaveText("Merge completed", { timeout: 30_000 });
+    expect(posts).toBe(0);
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect(dialog(page)).toBeHidden();
+  });
+
+  test("a partial failure lists the failed person and keeps it, and the ids not attempted, selected", async ({ page }) => {
+    await putSetting(MERGE_FAIL, "merge_chunk_size", 2);
+    const anchor = await firstPersonId(MERGE_FAIL);
+    const all = await candidatesOf(MERGE_FAIL, anchor);
+    const everyone = all.filter((candidate) => candidate.kind === "person");
+    // The stub fails the second and fourth people of this list, and the run stops after the chunk that holds the second.
+    const failedId = everyone[1].id;
+    await openAll(page, MERGE_FAIL, anchor);
+    const { people: chosen, faces } = await choose(MERGE_FAIL, anchor, 5, 1);
+    const ids = [...chosen, ...faces].map((candidate) => candidate.id);
+    await selectCards(page, ids);
+    await page.keyboard.press("m");
+    await dialog(page).getByRole("button", { name: /^Merge 5 people and 1 face$/ }).click();
+    await expect(page.getByTestId("merge-headline")).toHaveText("Merge finished, some people or faces were left out", { timeout: 30_000 });
+    await expect(page.getByTestId("merge-headline")).toHaveAttribute("data-tone", "attention");
+    await expect(page.getByTestId("report-failed")).toHaveAttribute("data-count", "1");
+    await expect(page.getByTestId("report-failed").locator(`[data-item-id="${failedId}"]`)).toBeVisible();
+    await expect(page.getByTestId("report-not-attempted")).toContainText("Not reached, an earlier merge failed");
+    const mergedIds = await page.getByTestId("report-merged").locator("[data-item-id]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-item-id")));
+    expect(mergedIds).toContain(chosen[0].id);
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect(page.getByTestId("merge-banner")).toHaveAttribute("data-tone", "attention");
+    await expect(cards(page).first()).toBeVisible();
+    for (const id of ids) {
+      const card = page.locator(`[data-candidate-id="${id}"]`);
+      if (mergedIds.includes(id)) await expect(card).toHaveCount(0);
+      else await expect(card).toHaveAttribute("aria-selected", "true");
+    }
+    await expect(page.getByTestId("selected-count")).toHaveText(`${ids.length - mergedIds.length} selected`);
+  });
+});

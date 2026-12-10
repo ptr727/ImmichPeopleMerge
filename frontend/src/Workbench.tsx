@@ -1,0 +1,857 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Busy from "./Busy";
+import CandidateGrid, { DENSITIES, GAP, PAD, type Density, type Reveal } from "./CandidateGrid";
+import DistanceSlider from "./DistanceSlider";
+import { Chip, Segmented, chip } from "./controls";
+import { faceUrl, getJson, postJson } from "./api";
+import { PanelIcon } from "./icons";
+import Inspector from "./Inspector";
+import Lightbox from "./Lightbox";
+import MergeBanner from "./MergeBanner";
+import MergeDialog from "./MergeDialog";
+import { mergeMode, pruneMerged } from "./merge";
+import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
+import { modeFrom, workbenchHash, type OpenMode } from "./people";
+import ShortcutHelp from "./ShortcutHelp";
+import StorePanel from "./StorePanel";
+import { clearJsonCache, useCandidates, useJson, useSize, useStore } from "./hooks";
+import {
+  applyRange,
+  bandRange,
+  buildRows,
+  columnsFor,
+  stretchedSize,
+  filterCandidates,
+  firstMatching,
+  histogram,
+  moveFocus,
+  nearestVisible,
+  rangeIds,
+  selectionCounts,
+  sliderBounds,
+  sortCandidates,
+  toggled,
+  withIds,
+  withoutIds,
+  type Filters,
+  type KindFilter,
+  type MoveKey,
+  type Row,
+  type SortKey,
+} from "./logic";
+import type { Candidate, CandidatesResponse, MergeRun, Person, Status } from "./types";
+
+export const HOVER_DWELL_MS = 300;
+const EMPTY_BOUNDS = { min: 0, max: 0.6, initial: 0.4 };
+const EMPTY_BINS = new Array<number>(60).fill(0);
+const number = new Intl.NumberFormat("en-US");
+
+// Everything here belongs to one result, identified by the response object, so a new response starts clean.
+interface Selection {
+  owner: CandidatesResponse | null;
+  selected: Set<string>;
+  dismissed: Set<string>;
+  focusId: string | null;
+  last: Candidate | null;
+  rangeId: string | null;
+  rangeBase: Set<string> | null;
+}
+
+const emptySelection = (owner: CandidatesResponse | null): Selection => ({
+  owner,
+  selected: new Set(),
+  dismissed: new Set(),
+  focusId: null,
+  last: null,
+  rangeId: null,
+  rangeBase: null,
+});
+
+// What a finished run leaves of the selection, applied to the first result that follows it.
+interface Carry {
+  anchorId: string;
+  ids: Set<string>;
+  // The result on screen when the run ended, which the carry must not bind to.
+  base: CandidatesResponse | null;
+  owner: CandidatesResponse | null;
+}
+
+type Dialog = { kind: "confirm" } | { kind: "run"; run: MergeRun; readOnly: boolean };
+const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
+
+// A refresh failure is reported rather than hidden, and the search runs again either way.
+function postRefresh(): Promise<string | null> {
+  return postJson("/api/refresh", {}).then(
+    () => null,
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+}
+
+const nameOf = (person: Person | null): string => (person ? person.name || "Unnamed" : "...");
+
+export function readRoute(): { anchor: string | null; mode: OpenMode } {
+  const params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
+  return { anchor: params.get("anchor"), mode: modeFrom(params.get("mode")) };
+}
+
+interface Route {
+  anchor: string | null;
+  mode: OpenMode;
+  open: (id: string, mode: OpenMode) => void;
+  close: () => void;
+}
+
+// The anchor and its preset live in the URL hash, so a reload keeps them. Opening and closing add history entries.
+function useRoute(): Route {
+  const [route, setRoute] = useState(readRoute);
+  useEffect(() => {
+    const onChange = () => setRoute(readRoute());
+    window.addEventListener("hashchange", onChange);
+    return () => window.removeEventListener("hashchange", onChange);
+  }, []);
+  const go = useCallback((hash: string) => {
+    window.history.pushState(null, "", hash);
+    setRoute(readRoute());
+  }, []);
+  const open = useCallback((id: string, mode: OpenMode) => go(workbenchHash(id, mode)), [go]);
+  const close = useCallback(() => go(workbenchHash(null)), [go]);
+  return { ...route, open, close };
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${number.format(count)} ${count === 1 ? one : many}`;
+}
+
+export function mergeLabel(chosen: readonly Candidate[], anchorName: string): string {
+  const people = chosen.filter((candidate) => candidate.kind === "person").length;
+  const faces = chosen.length - people;
+  if (chosen.length === 0) return "Merge selected";
+  const what = [people > 0 ? plural(people, "person", "people") : null, faces > 0 ? plural(faces, "face", "faces") : null]
+    .filter((part) => part !== null)
+    .join(" and ");
+  return `Merge ${what} -> ${anchorName}`;
+}
+
+interface AnchorViewProps {
+  status: Status | null;
+  anchorId: string;
+  mode: OpenMode;
+  // Back to the people browser, abandoning a search that is still running.
+  onChangePerson: () => void;
+  // A live run moved people, so the browser's listing is out of date.
+  onMerged: () => void;
+}
+
+function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: AnchorViewProps) {
+  const fetched = useCandidates(anchorId);
+  const { error, loading, retry } = fetched;
+  const data = fetched.data;
+  // The header follows the URL, and everything tied to the grid follows the result that the grid shows.
+  const resultAnchor = data?.anchor_id ?? null;
+  const pending = useJson<Person>(`/api/people/${encodeURIComponent(anchorId)}`).data;
+  const anchor = useJson<Person>(resultAnchor ? `/api/people/${encodeURIComponent(resultAnchor)}` : null).data;
+  const mismatch = data !== null && anchorId !== resultAnchor;
+  const externalUrl = status?.immich.external_url ?? null;
+
+  // The chips start at the preset the person card chose, and a new anchor or preset starts them again.
+  const presetKey = `${anchorId}|${mode}`;
+  const [chips, setChips] = useState<{ key: string; kind: KindFilter; unnamedOnly: boolean }>({ key: presetKey, kind: "both", unnamedOnly: mode === "unknown" });
+  const live = chips.key === presetKey ? chips : { key: presetKey, kind: "both" as KindFilter, unnamedOnly: mode === "unknown" };
+  const { kind, unnamedOnly } = live;
+  const setKind = (value: KindFilter) => setChips({ ...live, kind: value });
+  const setUnnamedOnly = (update: (previous: boolean) => boolean) => setChips({ ...live, unnamedOnly: update(live.unnamedOnly) });
+  const [includeHidden, setIncludeHidden] = useState(true);
+  const [minFaces, setMinFaces] = useState(1);
+  const [sort, setSort] = useState<SortKey>("distance");
+  const [density, setDensity] = useState<Density>("medium");
+  const [override, setOverride] = useState<{ owner: CandidatesResponse; value: number } | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [fraction, setFraction] = useState(0.35);
+  const [sel, setSel] = useState<Selection>(() => emptySelection(null));
+  const [hoverState, setHoverState] = useState<{ owner: CandidatesResponse; candidate: Candidate } | null>(null);
+  const [lightbox, setLightbox] = useState<{ zoomed: boolean } | null>(null);
+  const [help, setHelp] = useState(false);
+  const [reveal, setReveal] = useState<Reveal | null>(null);
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [banner, setBanner] = useState<{ anchorId: string; run: MergeRun; note: string | null } | null>(null);
+  const [carry, setCarry] = useState<Carry | null>(null);
+
+  const [gridEl, setGridEl] = useState<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const dwell = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nonce = useRef(0);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+
+  const bounds = useMemo(() => (data ? sliderBounds(data.candidates, data.cap) : EMPTY_BOUNDS), [data]);
+  const sliderValue = data && override?.owner === data ? override.value : bounds.initial;
+  // A new result starts clean, except right after a run, when the failed and unattempted ids stay selected.
+  const seeded = useMemo<Selection>(() => {
+    if (data === null || carry === null || carry.owner !== data) return emptySelection(data);
+    const present = new Set(data.candidates.map((candidate) => candidate.id));
+    return { ...emptySelection(data), selected: new Set([...carry.ids].filter((id) => present.has(id))) };
+  }, [data, carry]);
+  const scoped = sel.owner === data ? sel : seeded;
+  if (carry !== null && carry.anchorId !== anchorId) setCarry(null);
+  else if (carry !== null && carry.owner === null && data !== null && data !== carry.base && data.anchor_id === carry.anchorId) setCarry({ ...carry, owner: data });
+  if (banner !== null && banner.anchorId !== anchorId) setBanner(null);
+  const hover = hoverState !== null && hoverState.owner === data ? hoverState.candidate : null;
+
+  const chipFilters = useMemo<Filters>(
+    () => ({ kind, unnamedOnly, includeHidden, minFaces, maxDistance: Number.POSITIVE_INFINITY }),
+    [kind, unnamedOnly, includeHidden, minFaces],
+  );
+  // Only the matching sort follows the slider, so every other sort is computed once per result.
+  const sortBound = sort === "matching" ? sliderValue : Number.POSITIVE_INFINITY;
+  const sorted = useMemo(() => (data ? sortCandidates(data.candidates, sort, sortBound) : []), [data, sort, sortBound]);
+  const bins = useMemo(
+    () => (data ? histogram(filterCandidates(data.candidates, chipFilters), bounds.min, bounds.max) : EMPTY_BINS),
+    [data, chipFilters, bounds],
+  );
+  const visible = useMemo(() => filterCandidates(sorted, { ...chipFilters, maxDistance: sliderValue }), [sorted, chipFilters, sliderValue]);
+
+  const { size: cardSize } = DENSITIES[density];
+  const { width: gridWidth } = useSize(gridEl);
+  // Until the grid is measured a typical column count keeps the first paint close to the final one.
+  const columns = gridWidth > 0 ? columnsFor(gridWidth - PAD * 2, cardSize, GAP) : 8;
+  const stretched = stretchedSize(gridWidth - PAD * 2, cardSize, GAP, columns);
+  const rows = useMemo(() => buildRows(visible, sort, columns), [visible, sort, columns]);
+
+  const focusedAt = scoped.focusId === null ? -1 : visible.findIndex((candidate) => candidate.id === scoped.focusId);
+  // A focused card that the slider hides leaves no focus, and the keys that act on a card do nothing until it moves.
+  const focusHidden = scoped.focusId !== null && focusedAt < 0;
+  const focusIndex = focusHidden ? -1 : focusedAt >= 0 ? focusedAt : visible.length > 0 ? 0 : -1;
+  const focused = focusIndex >= 0 ? visible[focusIndex] : null;
+  const resting = useMemo(() => firstMatching(sorted, chipFilters), [sorted, chipFilters]);
+  // The inspector never follows the slider: a hidden focus keeps its last card, and no focus shows the first card.
+  const inspected = hover ?? (scoped.focusId === null ? resting : (focused ?? scoped.last));
+  const counts = useMemo(() => selectionCounts(scoped.selected, visible), [scoped.selected, visible]);
+  const anchorName = nameOf(anchor);
+
+  const update = useCallback(
+    (change: (base: Selection) => Selection) => {
+      setSel((previous) => change(previous.owner === data ? previous : seeded));
+    },
+    [data, seeded],
+  );
+
+  const bandAllSelected = useCallback(
+    (row: Extract<Row, { type: "band" }>) => {
+      const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
+      return ids.length > 0 && ids.every((id) => scoped.selected.has(id));
+    },
+    [visible, scoped.dismissed, scoped.selected],
+  );
+
+  const cancelDwell = useCallback(() => {
+    if (dwell.current !== null) clearTimeout(dwell.current);
+    dwell.current = null;
+  }, []);
+
+  const doReveal = useCallback((index: number, focus: boolean) => {
+    nonce.current += 1;
+    setReveal({ index, nonce: nonce.current, focus });
+  }, []);
+
+  const focusCard = useCallback(
+    (index: number, options: { range?: boolean; toggle?: boolean; revealCard?: boolean }) => {
+      const candidate = visible[index];
+      if (candidate === undefined) return;
+      cancelDwell();
+      setHoverState(null);
+      update((base) => {
+        let selected = base.selected;
+        let rangeId: string | null;
+        let rangeBase: Set<string> | null;
+        const dismissed = base.dismissed.has(candidate.id);
+        if (options.range) {
+          const from = base.rangeId === null ? -1 : visible.findIndex((item) => item.id === base.rangeId);
+          const start = from >= 0 ? from : Math.max(0, focusIndex);
+          rangeBase = base.rangeBase ?? new Set(base.selected);
+          selected = applyRange(rangeBase, visible, start, index, base.dismissed);
+          rangeId = base.rangeId ?? visible[start].id;
+        } else if (options.toggle && !dismissed) {
+          selected = toggled(selected, candidate.id);
+          rangeId = candidate.id;
+          rangeBase = null;
+        } else {
+          rangeId = candidate.id;
+          rangeBase = null;
+        }
+        return { ...base, selected, focusId: candidate.id, last: candidate, rangeId, rangeBase };
+      });
+      if (options.revealCard) doReveal(index, true);
+    },
+    [visible, update, focusIndex, doReveal, cancelDwell],
+  );
+
+  const toggleBand = useCallback(
+    (row: Extract<Row, { type: "band" }>) => {
+      const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
+      const all = ids.length > 0 && ids.every((id) => scoped.selected.has(id));
+      update((base) => ({
+        ...base,
+        selected: all ? withoutIds(base.selected, ids) : withIds(base.selected, ids),
+        rangeBase: null,
+      }));
+    },
+    [visible, scoped.dismissed, scoped.selected, update],
+  );
+
+  const dismiss = useCallback(
+    (index: number) => {
+      const candidate = visible[index];
+      if (candidate === undefined) return;
+      update((base) => {
+        const dismissed = new Set(base.dismissed);
+        if (dismissed.delete(candidate.id)) return { ...base, dismissed, rangeBase: null };
+        dismissed.add(candidate.id);
+        return { ...base, dismissed, selected: withoutIds(base.selected, [candidate.id]), rangeBase: null };
+      });
+    },
+    [visible, update],
+  );
+
+  const stepLightbox = useCallback(
+    (delta: number) => {
+      const next = Math.min(visible.length - 1, Math.max(0, focusIndex + delta));
+      focusCard(next, { revealCard: false });
+      doReveal(next, false);
+    },
+    [visible.length, focusIndex, focusCard, doReveal],
+  );
+
+  const closeLightbox = useCallback(() => {
+    setLightbox(null);
+    doReveal(Math.max(0, focusIndex), true);
+  }, [focusIndex, doReveal]);
+
+  const latest = useRef({ visible, focusCard, data });
+  useEffect(() => {
+    latest.current = { visible, focusCard, data };
+  });
+  const onCardClick = useCallback((index: number, shift: boolean) => {
+    latest.current.focusCard(index, shift ? { range: true } : { toggle: true });
+  }, []);
+  // The dwell starts only on a pointer that really moved, so a scroll under a resting pointer never swaps the inspector.
+  const onCardMove = useCallback(
+    (index: number, event: React.PointerEvent) => {
+      const last = pointer.current;
+      if (event.pointerType !== "mouse" || (last !== null && last.x === event.clientX && last.y === event.clientY)) return;
+      cancelDwell();
+      dwell.current = setTimeout(() => {
+        const { visible: cards, data: owner } = latest.current;
+        const candidate = cards[index];
+        if (owner !== null && candidate !== undefined) setHoverState({ owner, candidate });
+      }, HOVER_DWELL_MS);
+    },
+    [cancelDwell],
+  );
+  useEffect(() => {
+    const record = (event: PointerEvent) => {
+      pointer.current = { x: event.clientX, y: event.clientY };
+    };
+    window.addEventListener("pointermove", record, { passive: true });
+    return () => window.removeEventListener("pointermove", record);
+  }, []);
+  // Tab and programmatic focus land here without changing the selection.
+  const onCardFocus = useCallback(
+    (index: number) => {
+      const id = latest.current.visible[index]?.id;
+      if (id === undefined) return;
+      cancelDwell();
+      setHoverState(null);
+      const candidate = latest.current.visible[index];
+      update((base) => (base.focusId === id ? base : { ...base, focusId: id, last: candidate, rangeId: id, rangeBase: null }));
+    },
+    [update, cancelDwell],
+  );
+  // Leaving a card only cancels a pending dwell. The preview stays until a dwell on another card replaces it.
+  const onCardLeave = cancelDwell;
+  useEffect(() => cancelDwell, [cancelDwell]);
+
+  const mergeInfo = status ? mergeMode(status) : null;
+  const canMerge = counts.visible.length > 0 && mergeInfo !== null;
+  const openConfirm = useCallback(() => {
+    if (canMerge) setDialog({ kind: "confirm" });
+  }, [canMerge]);
+
+  // A run that is still going when the page loads gets its progress view back, whatever anchor is open.
+  useEffect(() => {
+    const controller = new AbortController();
+    // A 404 means no run is going, and any other failure leaves the workbench as it is.
+    getJson<MergeRun>("/api/merge/current", controller.signal).then(
+      (run) => setDialog((previous) => previous ?? { kind: "run", run, readOnly: false }),
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, []);
+
+  const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
+  const confirmInfo = useMemo(() => {
+    if (dialog?.kind !== "confirm" || mergeInfo === null) return null;
+    const shown = new Set(visible.map((candidate) => candidate.id));
+    return {
+      anchorId: resultAnchor ?? anchorId,
+      anchorName,
+      anchorFaces: anchor?.face_count ?? null,
+      anchorFace: anchor?.thumbnail_face_id ?? null,
+      chosen: counts.visible,
+      hiddenSelected: (data?.candidates ?? []).filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id)),
+      mode: mergeInfo,
+    };
+  }, [dialog, mergeInfo, visible, resultAnchor, anchorId, anchorName, anchor, counts.visible, data, scoped.selected]);
+
+  // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
+  const afterRun = (run: MergeRun) => {
+    const kept = pruneMerged(scoped.selected, run);
+    update((base) => ({ ...base, selected: pruneMerged(base.selected, run), rangeBase: null }));
+    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null });
+    setBanner({ anchorId, run, note: null });
+    if (run.mode === "live") onMerged();
+    postRefresh().then((problem) => {
+      if (problem !== null) setBanner((previous) => (previous === null ? previous : { ...previous, note: `Candidates were not refreshed: ${problem}` }));
+      retry();
+    });
+  };
+  const closeDialog = (finished: MergeRun | null) => {
+    setDialog(null);
+    if (finished !== null) afterRun(finished);
+  };
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (dialog !== null) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target instanceof HTMLElement ? event.target : document.body;
+      if (help) {
+        if (event.key === "Escape" || event.key === "?") {
+          event.preventDefault();
+          setHelp(false);
+        }
+        return;
+      }
+      if (lightbox !== null) {
+        const handled = ["ArrowLeft", "ArrowRight", " ", "z", "Z", "Escape", "?"];
+        if (!handled.includes(event.key)) return;
+        event.preventDefault();
+        if (event.key === "ArrowLeft") stepLightbox(-1);
+        else if (event.key === "ArrowRight") stepLightbox(1);
+        else if (event.key === " ") focusCard(focusIndex, { toggle: true });
+        else if (event.key === "Escape") closeLightbox();
+        else if (event.key === "?") setHelp(true);
+        else setLightbox({ zoomed: !lightbox.zoomed });
+        return;
+      }
+      if (target.closest("input, textarea, select, [role=combobox], [contenteditable=true]")) return;
+      if (event.key === "?") {
+        event.preventDefault();
+        setHelp(true);
+        return;
+      }
+      if (event.key === "m" || event.key === "M") {
+        event.preventDefault();
+        openConfirm();
+        return;
+      }
+      if (event.key === "Escape") {
+        // Esc clears the selection first, and with nothing selected it goes back to the people browser.
+        if (scoped.selected.size > 0) update((base) => ({ ...base, selected: new Set(), rangeBase: null }));
+        else onChangePerson();
+        return;
+      }
+      const onCard = target === document.body || target === gridEl || target.hasAttribute("data-index");
+      if (!onCard || visible.length === 0) return;
+      const key = event.key;
+      const arrow = key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown";
+      if (focusHidden && focusIndex < 0 && !arrow) {
+        if ([" ", "Enter", "a", "A", "x", "X"].includes(key)) event.preventDefault();
+        return;
+      }
+      if (arrow && focusHidden && scoped.focusId !== null) {
+        event.preventDefault();
+        focusCard(nearestVisible(sorted, visible, scoped.focusId), { range: event.shiftKey, revealCard: true });
+        return;
+      }
+      if (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown") {
+        event.preventDefault();
+        const next = moveFocus(rows, visible.length, target === document.body && scoped.focusId === null ? -1 : focusIndex, key as MoveKey);
+        focusCard(next, { range: event.shiftKey, revealCard: true });
+      } else if (key === " ") {
+        event.preventDefault();
+        focusCard(focusIndex, { toggle: true, revealCard: true });
+      } else if (key === "Enter") {
+        event.preventDefault();
+        setLightbox({ zoomed: true });
+      } else if (key === "a" || key === "A") {
+        const band = bandRange(rows, focusIndex);
+        if (band !== null) {
+          event.preventDefault();
+          const row = rows.find((candidate) => candidate.type === "band" && candidate.first === band.first);
+          if (row?.type === "band") {
+            const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
+            update((base) => ({ ...base, selected: withIds(base.selected, ids) }));
+          }
+        }
+      } else if (key === "x" || key === "X") {
+        event.preventDefault();
+        dismiss(focusIndex);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dialog, help, lightbox, gridEl, visible, sorted, rows, focusIndex, focusHidden, scoped, update, focusCard, dismiss, stepLightbox, closeLightbox, openConfirm, onChangePerson]);
+
+  const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+  const drag = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId) || bodyRef.current === null) return;
+    const box = bodyRef.current.getBoundingClientRect();
+    setFraction(Math.min(0.6, Math.max(0.2, (box.right - event.clientX) / box.width)));
+  };
+
+  const merge = mergeLabel(counts.visible, anchorName);
+  const dataReady = data !== null;
+  const empty = dataReady && data.candidates.length === 0;
+  const filteredAway = dataReady && !empty && visible.length === 0;
+  const lightboxCandidate = lightbox !== null && focused !== null ? focused : null;
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="space-y-2 border-b border-line bg-panel px-3 py-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
+          <div className="flex items-center gap-2" data-testid="anchor-identity">
+            {pending !== null && (
+              <img src={faceUrl(pending.thumbnail_face_id, 160)} alt="" width={32} height={32} className="h-8 w-8 shrink-0 rounded object-cover ring-1 ring-line" />
+            )}
+            <span className="max-w-56 truncate text-sm font-medium" title={nameOf(pending)}>
+              {nameOf(pending)}
+            </span>
+            {pending !== null && <span className="text-xs text-muted tabular-nums">{number.format(pending.face_count)} faces</span>}
+            <button type="button" onClick={onChangePerson} className={`${chip} border-line text-fg hover:bg-raised`}>
+              Change person
+            </button>
+          </div>
+          <Segmented
+            label="Show"
+            value={kind}
+            onChange={setKind}
+            options={[
+              { value: "person", label: "People" },
+              { value: "face", label: "Loose", title: "Loose faces" },
+              { value: "both", label: "Both" },
+            ]}
+          />
+          <Chip pressed={unnamedOnly} onClick={() => setUnnamedOnly((previous) => !previous)}>
+            Unnamed only
+          </Chip>
+          <Chip pressed={includeHidden} onClick={() => setIncludeHidden((previous) => !previous)}>
+            Hidden
+          </Chip>
+          <label className="flex items-center gap-2 text-sm">
+            <span className="text-muted">Min faces</span>
+            <input
+              type="number"
+              min={1}
+              value={minFaces}
+              onChange={(event) => setMinFaces(Math.max(1, Math.floor(Number(event.target.value)) || 1))}
+              className="h-8 w-16 rounded border border-line bg-surface px-2 text-sm tabular-nums focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <span className="text-muted">Sort</span>
+            <select
+              value={sort}
+              onChange={(event) => setSort(event.target.value as SortKey)}
+              className="h-8 rounded border border-line bg-surface px-2 text-sm focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              <option value="distance">Distance</option>
+              <option value="matching">Matching faces</option>
+              <option value="companions">Known people in photo</option>
+              <option value="faces">Face count</option>
+              <option value="date">Date</option>
+            </select>
+          </label>
+          <Segmented
+            label="Card size"
+            value={density}
+            onChange={setDensity}
+            options={(Object.keys(DENSITIES) as Density[]).map((value) => ({
+              value,
+              label: DENSITIES[value].label.charAt(0),
+              title: `${DENSITIES[value].label} cards`,
+            }))}
+          />
+          <button
+            type="button"
+            aria-pressed={inspectorOpen}
+            aria-label="Inspector"
+            title="Show or hide the inspector"
+            onClick={() => setInspectorOpen((previous) => !previous)}
+            className={`${chip} ml-auto ${inspectorOpen ? "border-accent bg-raised" : "border-line text-muted hover:bg-raised"}`}
+          >
+            <PanelIcon />
+            <span className="hidden 2xl:inline">Inspector</span>
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <div className="flex min-w-[28rem] flex-1">
+            <DistanceSlider bounds={bounds} value={sliderValue} bins={bins} onChange={(value) => data && setOverride({ owner: data, value })} />
+          </div>
+          <p className="text-sm tabular-nums" aria-live="polite">
+            <span data-testid="candidate-count" className="font-semibold">
+              {dataReady ? plural(visible.length, "candidate", "candidates") : "No candidates yet"}
+            </span>
+            <span data-testid="selected-count" className="ml-4 font-semibold">
+              {number.format(counts.visible.length)} selected
+            </span>
+            {counts.outOfView > 0 && <span className="text-muted">, {number.format(counts.outOfView)} out of view</span>}
+          </p>
+          <button
+            type="button"
+            onClick={openConfirm}
+            disabled={!canMerge}
+            title={canMerge ? "Merge the selected candidates (M)" : "Select candidates to merge"}
+            className="h-9 rounded-md bg-accent px-4 text-sm font-semibold text-on-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {merge}
+          </button>
+        </div>
+      </div>
+      {banner !== null && (
+        <>
+          <MergeBanner run={banner.run} anchorName={anchorName} onReport={() => setDialog({ kind: "run", run: banner.run, readOnly: true })} onDismiss={() => setBanner(null)} />
+          {banner.note !== null && (
+            <p role="alert" className="border-b border-line bg-bad-bg px-3 py-1.5 text-sm text-bad-fg">
+              {banner.note}
+            </p>
+          )}
+        </>
+      )}
+
+      <div ref={bodyRef} className="flex min-h-0 flex-1">
+        <div className="relative min-w-0 flex-1" data-anchor={data?.anchor_id ?? ""}>
+          <div className="absolute inset-0">
+            {!dataReady && !error && (
+              <div className="flex h-full items-center justify-center p-6" data-testid="candidates-busy">
+                <Busy label={`Finding candidates for ${nameOf(pending)}`} onCancel={onChangePerson} />
+              </div>
+            )}
+            {!dataReady && error && (
+              <div className="flex h-full items-center justify-center p-6">
+                <div role="alert" className="max-w-md space-y-3 rounded-lg border border-bad-fg bg-bad-bg p-4 text-sm text-bad-fg" data-testid="candidates-error">
+                  <p className="font-semibold">Candidates could not be loaded</p>
+                  <p>{error}</p>
+                  <button type="button" onClick={retry} className="rounded bg-raised px-3 py-1.5 font-medium text-fg hover:bg-line focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none">
+                    Retry
+                  </button>
+                </div>
+              </div>
+            )}
+            {empty && (
+              <div className="flex h-full items-center justify-center p-6 text-center" data-testid="empty">
+                <div className="max-w-md space-y-2">
+                  <h2 className="text-lg font-semibold">No candidates within {data.cap.toFixed(2)}</h2>
+                  <p className="text-sm text-muted">
+                    Raise <code className="rounded bg-raised px-1">default_distance_cap</code> in{" "}
+                    <a href="#/settings" className="text-accent underline">
+                      Settings
+                    </a>{" "}
+                    to search further out.
+                  </p>
+                </div>
+              </div>
+            )}
+            {filteredAway && (
+              <div className="flex h-full items-center justify-center p-6 text-center" data-testid="filtered-away">
+                <div className="max-w-md space-y-2">
+                  <h2 className="text-lg font-semibold">No candidate matches the filters</h2>
+                  <p className="text-sm text-muted">
+                    {number.format(data.candidates.length)} candidates lie within {data.cap.toFixed(2)}. Raise the distance, or relax the chips.
+                  </p>
+                </div>
+              </div>
+            )}
+            {dataReady && !empty && !filteredAway && (
+              <CandidateGrid
+                scrollEl={gridEl}
+                setScrollEl={setGridEl}
+                rows={rows}
+                visible={visible}
+                density={density}
+                columns={columns}
+                cardSize={stretched}
+                selected={scoped.selected}
+                dismissed={scoped.dismissed}
+                sort={sort}
+                footerBound={sort === "matching" ? sliderValue : 0}
+                focusIndex={focusIndex}
+                reveal={reveal}
+                bandAllSelected={bandAllSelected}
+                onCardClick={onCardClick}
+                onCardMove={onCardMove}
+                onCardLeave={onCardLeave}
+                onCardFocus={onCardFocus}
+                onBandToggle={toggleBand}
+              />
+            )}
+            {dataReady && loading && (
+              <div className="pointer-events-none absolute inset-x-0 top-0 z-10" data-testid="anchor-notice">
+                <div className="pointer-events-auto m-3 inline-block rounded border border-line bg-panel px-3 py-2 shadow">
+                  <Busy label={`Finding candidates for ${nameOf(pending)}`} onCancel={onChangePerson} />
+                </div>
+                {mismatch && (
+                  <p className="mx-3 inline-block rounded border border-line bg-panel px-3 py-1 text-sm shadow">
+                    Showing results for <strong>{nameOf(anchor)}</strong>, loading <strong>{nameOf(pending)}</strong>
+                  </p>
+                )}
+              </div>
+            )}
+            {dataReady && error && (
+              <div
+                role="alert"
+                className="absolute inset-x-3 top-3 z-10 flex items-center gap-3 rounded border border-bad-fg bg-bad-bg px-3 py-2 text-sm text-bad-fg"
+                data-testid="candidates-error"
+              >
+                <span className="flex-1">
+                  {mismatch ? (
+                    <>
+                      <strong>{nameOf(pending)}</strong> failed to load, showing <strong>{nameOf(anchor)}</strong>.{" "}
+                    </>
+                  ) : null}
+                  {error}
+                </span>
+                <button type="button" onClick={retry} className="rounded bg-raised px-2.5 py-1 font-medium text-fg hover:bg-line focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none">
+                  Retry
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        {inspectorOpen ? (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize inspector"
+              aria-valuemin={20}
+              aria-valuemax={60}
+              aria-valuenow={Math.round(fraction * 100)}
+              tabIndex={0}
+              onPointerDown={startDrag}
+              onPointerMove={drag}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowLeft") setFraction((previous) => Math.min(0.6, previous + 0.02));
+                else if (event.key === "ArrowRight") setFraction((previous) => Math.max(0.2, previous - 0.02));
+                else return;
+                event.preventDefault();
+              }}
+              className="w-1.5 shrink-0 cursor-col-resize bg-line hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+            />
+            <aside aria-label="Inspector" className="shrink-0 overflow-y-auto bg-panel" style={{ width: `${fraction * 100}%` }} data-testid="inspector-panel">
+              {resultAnchor !== null && (
+                <Inspector candidate={inspected} anchor={anchor} anchorId={resultAnchor} externalUrl={externalUrl} maxDistance={sliderValue} onOpenLightbox={() => setLightbox({ zoomed: true })} />
+              )}
+              {resultAnchor === null && (
+                <p className="p-6 text-center text-sm text-muted" data-testid="inspector-empty">
+                  The inspector compares a candidate with the anchor once candidates are shown.
+                </p>
+              )}
+            </aside>
+          </>
+        ) : null}
+      </div>
+
+      {lightboxCandidate && resultAnchor !== null && (
+        <Lightbox
+          candidate={lightboxCandidate}
+          position={focusIndex + 1}
+          total={visible.length}
+          zoomed={lightbox?.zoomed ?? true}
+          selected={scoped.selected.has(lightboxCandidate.id)}
+          anchorId={resultAnchor}
+          onToggleZoom={() => setLightbox((previous) => (previous === null ? null : { zoomed: !previous.zoomed }))}
+          onToggleSelect={() => focusCard(focusIndex, { toggle: true })}
+          onStep={stepLightbox}
+          onClose={closeLightbox}
+        />
+      )}
+      {help && <ShortcutHelp onClose={() => setHelp(false)} />}
+      {dialog !== null && (
+        <MergeDialog
+          confirm={dialog.kind === "confirm" ? confirmInfo : null}
+          initialRun={dialog.kind === "run" ? dialog.run : null}
+          readOnly={dialog.kind === "run" && dialog.readOnly}
+          lookup={lookup}
+          onClose={closeDialog}
+        />
+      )}
+    </div>
+  );
+}
+
+// With no anchor open a run that is still going reopens its progress view over the people browser.
+function AttachedRun({ onMerged }: { onMerged: () => void }) {
+  const [run, setRun] = useState<MergeRun | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    getJson<MergeRun>("/api/merge/current", controller.signal).then(setRun, () => undefined);
+    return () => controller.abort();
+  }, []);
+  if (run === null) return null;
+  return (
+    <MergeDialog
+      confirm={null}
+      initialRun={run}
+      lookup={NO_LOOKUP}
+      onClose={(finished) => {
+        setRun(null);
+        if (finished === null) return;
+        onMerged();
+        void postRefresh();
+      }}
+    />
+  );
+}
+
+interface ReadyProps {
+  status: Status | null;
+}
+
+function Ready({ status }: ReadyProps) {
+  const route = useRoute();
+  const browser = usePeopleBrowser();
+  const { anchor, mode, open, close } = route;
+  if (anchor === null) {
+    return (
+      <>
+        <PeopleBrowser session={browser} onOpen={(person, preset) => open(person.id, preset)} />
+        <AttachedRun onMerged={browser.invalidate} />
+      </>
+    );
+  }
+  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} />;
+}
+
+export default function Workbench({ status }: { status: Status | null }) {
+  const store = useStore();
+  const ready = store.data?.state === "ready";
+  useEffect(() => {
+    if (ready) clearJsonCache();
+  }, [ready]);
+  if (!ready) {
+    return (
+      <StorePanel
+        store={store.data}
+        fetchError={store.error}
+        expectedFaces={status?.database.counts.faces ?? null}
+        refreshing={store.refreshing}
+        cancelling={store.cancelling}
+        onRetry={store.refresh}
+        onCancelRefresh={store.cancelRefresh}
+        onCancelLoad={store.cancelLoad}
+      />
+    );
+  }
+  return <Ready status={status} />;
+}

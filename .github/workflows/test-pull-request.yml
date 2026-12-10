@@ -1,0 +1,172 @@
+name: Test pull request action
+
+# Thin caller onto the hub's reusable validate-task.yml and build-release-task.yml.
+# This is the release-with-smoke shape from ptr727/ProjectTemplate docs/reusable-workflows.md "Adopting the Gates".
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+
+  # One entry per target this repo builds, listing that target's own paths, so a touched target never falls through unfiltered (D1.1).
+  # The repo builds one release target, the Docker image holding the backend and the built frontend.
+  changes:
+    name: Detect changed targets job
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.filter.outputs.release }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - name: Checkout code step
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Filter changed paths step
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            release:
+              - 'src/**'
+              - 'frontend/**'
+              - 'Docker/Dockerfile'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.python-version'
+              - 'version.json'
+              - '.dockerignore'
+            frontend:
+              - 'frontend/**'
+              - '.github/workflows/test-pull-request.yml'
+              - 'src/**'
+              - 'tests/stub_*.py'
+              - 'tests/support.py'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.python-version'
+
+  validate:
+    name: Validate sources job
+    uses: ptr727/ProjectTemplate/.github/workflows/validate-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      python-directories: '.'
+      python-versions: '["3.14"]'
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # Never publishes and never uploads (D1.3): smoke: true disables every publish path in build-release-task.
+  # The enable_* set is the one publish-release.yml passes.
+  # The Docker Hub secrets are mapped even on smoke.
+  # The hub task logs in to Docker Hub on every build for the higher rate limit.
+  smoke-build:
+    name: Smoke build job
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.release == 'true'
+    uses: ptr727/ProjectTemplate/.github/workflows/build-release-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
+    permissions:
+      contents: read
+    secrets:
+      DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+      DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+    with:
+      smoke: true
+      github: false
+      dockerhub: false
+      enable_docker: true
+      enable_dotnet_publish: false
+      enable_nuget: false
+      enable_pypi: false
+      expect_release_assets: false
+      docker_image: ptr727/immichpeoplemerge
+      python-versions: '["3.14"]'
+      # On a pull_request event github.ref_name is the PR ref (for example 123/merge), never the target branch.
+      # The logical branch therefore reads base_ref first and falls back to ref_name only on a non-PR trigger.
+      branch: ${{ github.base_ref || github.ref_name }}
+
+  # The frontend's own gates, which no hub task runs: lint, type check, the vitest suite, and the Playwright specs.
+  # The browser specs run through frontend/e2e/run.sh against the small synthetic stub and the two merge stubs, all in containers.
+  # The large corpus is skipped, since its scale test and screenshots are judged by eye rather than gated.
+  # It has a path filter of its own, since the specs are served from tests/stub_server.py, tests/stub_immich.py, and tests/support.py, which the release filter leaves out.
+  frontend:
+    name: Frontend tests job
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code step
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node step
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The major the Dockerfile's frontend stage builds with.
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies step
+        working-directory: frontend
+        run: npm ci
+      - name: Lint frontend step
+        working-directory: frontend
+        run: npm run lint
+      - name: Type check frontend step
+        working-directory: frontend
+        run: npm run typecheck
+      - name: Run vitest step
+        working-directory: frontend
+        run: npm test -- --run
+      - name: Run Playwright step
+        run: frontend/e2e/run.sh --no-large --timeout 1800
+      - name: Upload Playwright results step
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-test-results
+          path: frontend/test-results
+          retention-days: 1
+
+  # Treats a skipped smoke-build or frontend job (an unchanged target) as pass, and blocks on failure or cancelled (D1.5, D7.4).
+  # Only a pull_request run takes the ruleset-bound name.
+  # So a dispatch on a pull request's head cannot post the required check without that pull request's gates.
+  check-workflow-status:
+    name: ${{ github.event_name == 'pull_request' && 'Check pull request workflow status job' || 'Check workflow status job' }}
+    runs-on: ubuntu-latest
+    needs: [changes, validate, smoke-build, frontend]
+    if: always()
+    steps:
+      - name: Check workflow results step
+        run: |
+          set -Eeuo pipefail
+          for result in "changes:${{ needs.changes.result }}" "validate:${{ needs.validate.result }}"; do
+            name="${result%%:*}"
+            value="${result#*:}"
+            if [[ "$value" != "success" ]]; then
+              echo "::error::Job '$name' did not succeed ($value)."
+              exit 1
+            fi
+          done
+          if [[ "${{ needs.smoke-build.result }}" != "success" && "${{ needs.smoke-build.result }}" != "skipped" ]]; then
+            echo "::error::Job 'smoke-build' did not succeed (${{ needs.smoke-build.result }})."
+            exit 1
+          fi
+          if [[ "${{ needs.frontend.result }}" != "success" && "${{ needs.frontend.result }}" != "skipped" ]]; then
+            echo "::error::Job 'frontend' did not succeed (${{ needs.frontend.result }})."
+            exit 1
+          fi

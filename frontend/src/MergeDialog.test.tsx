@@ -1,0 +1,181 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
+import type { Candidate, MergeRun } from "./types";
+
+// jsdom has no layout, so the contact sheet's size observer is a no-op.
+class IdleObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", IdleObserver);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const person: Candidate = {
+  kind: "person",
+  id: "p1",
+  person_id: "p1",
+  name: null,
+  is_hidden: false,
+  face_count: 3,
+  best_distance: 0.3,
+  best_face: { id: "f1", asset_id: "a1", box: [0, 0, 1, 1] },
+  anchor_face_id: "x",
+  in_cap_count: 1,
+  photo_date: "2020-01-01T00:00:00",
+  co_occurrence: 0,
+  in_cap_distances: [0.3],
+  known_companions: 0,
+};
+
+const info: ConfirmInfo = {
+  anchorId: "anchor",
+  anchorName: "Person 1",
+  anchorFaces: 10,
+  anchorFace: "af",
+  chosen: [person],
+  hiddenSelected: [],
+  mode: { dryRun: false, reason: null, canAssignFaces: true, blocked: null },
+};
+
+const running: MergeRun = {
+  run_id: "9",
+  journal_id: 9,
+  state: "running",
+  mode: "live",
+  outcome: null,
+  anchor_id: "anchor",
+  totals: { people: 120, faces: 12 },
+  done: { people_merged: 50, faces_assigned: 0 },
+  chunk: { index: 2, count: 3 },
+  merged: [],
+  failed: [],
+  not_attempted: [],
+  error: null,
+  started_at: "2026-01-01T00:00:00+00:00",
+  finished_at: null,
+};
+
+describe("MergeDialog", () => {
+  it("closes on Cancel and on Esc without sending a request", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const onClose = vi.fn();
+    render(<MergeDialog confirm={info} initialRun={null} lookup={new Map()} onClose={onClose} />);
+    expect(screen.getByRole("button", { name: "Merge 1 person" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledWith(null);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("cannot be dismissed with Esc while the run is going, and Stop reads Stopping and stays disabled", async () => {
+    const stopped = { ...running };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(stopped)), json: () => Promise.resolve(stopped), url })),
+    );
+    const onClose = vi.fn();
+    render(<MergeDialog confirm={null} initialRun={running} lookup={new Map()} onClose={onClose} />);
+    expect(screen.getByTestId("merge-progress-text").textContent).toBe("Merging chunk 2 of 3: 50 of 120 people, 0 of 12 faces");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    const stop = screen.getByRole("button", { name: "Stop after this chunk" });
+    await act(async () => fireEvent.click(stop));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Stopping..." }) as HTMLButtonElement).disabled).toBe(true));
+  });
+
+  it("shows the refusal and leaves Cancel available, offering the running merge on a 409", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve({ ok: false, status: 409, text: () => Promise.resolve(JSON.stringify({ detail: "A merge is already running" })) })),
+    );
+    render(<MergeDialog confirm={info} initialRun={null} lookup={new Map()} onClose={vi.fn()} />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" })));
+    await waitFor(() => expect(screen.getByTestId("merge-refusal").textContent).toContain("A merge is already running"));
+    expect(screen.getByRole("button", { name: "Show the running merge" })).toBeTruthy();
+  });
+
+  it("explains an untested Immich version and disables the live merge button", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const reason = "Immich 4.1.0 is outside the range this release was tested on (3.4.2 to 4.0.0), so merging is off.";
+    const blocked: ConfirmInfo = { ...info, mode: { ...info.mode, blocked: reason } };
+    render(<MergeDialog confirm={blocked} initialRun={null} lookup={new Map()} onClose={vi.fn()} />);
+    expect(screen.getByTestId("merge-blocked").textContent).toContain(reason);
+    const button = screen.getByRole("button", { name: "Merge 1 person" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe("a report opened from history", () => {
+    const finished: MergeRun = {
+      ...running,
+      state: "done",
+      outcome: "completed",
+      totals: { people: 3, faces: 0 },
+      done: { people_merged: 3, faces_assigned: 0 },
+      merged: [
+        { id: "aaaaaaaa-1", kind: "person" },
+        { id: "bbbbbbbb-2", kind: "person" },
+        { id: "cccccccc-3", kind: "person" },
+      ],
+      people: [
+        { id: "aaaaaaaa-1", name: "Ada Example", feature_face_id: "face-a" },
+        { id: "bbbbbbbb-2", name: null, feature_face_id: "face-b" },
+        { id: "cccccccc-3", name: "Grace Example", feature_face_id: null },
+      ],
+      finished_at: "2026-01-01T00:01:00+00:00",
+    };
+
+    // jsdom has no layout, so the virtual list sees a zero-height scroller unless the element reports a size.
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(220);
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(400);
+    });
+
+    const rows = () => screen.getAllByTestId("report-item");
+
+    it("shows each person's recorded name and thumbnail, and a placeholder for a person with no feature face", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      render(<MergeDialog confirm={null} initialRun={finished} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      const [ada, unnamed, grace] = rows();
+      expect(ada.textContent).toContain("Ada Example");
+      expect(ada.querySelector("img")?.getAttribute("src")).toBe("/img/face/face-a?s=160");
+      expect(unnamed.textContent).toContain("Unnamed person");
+      expect(unnamed.querySelector("img")?.getAttribute("src")).toBe("/img/face/face-b?s=160");
+      expect(grace.textContent).toContain("Grace Example");
+      expect(grace.querySelector("img")).toBeNull();
+      expect(grace.querySelector("[data-testid=report-placeholder]")).not.toBeNull();
+    });
+
+    it("swaps a thumbnail whose face no longer exists for the placeholder", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      render(<MergeDialog confirm={null} initialRun={finished} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      const image = rows()[0].querySelector("img");
+      expect(image).not.toBeNull();
+      fireEvent.error(image as HTMLImageElement);
+      expect(rows()[0].querySelector("img")).toBeNull();
+      expect(rows()[0].querySelector("[data-testid=report-placeholder]")).not.toBeNull();
+      expect(rows()[0].textContent).toContain("Ada Example");
+    });
+
+    it("keeps the id tail and a placeholder for a run that recorded no people", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      render(<MergeDialog confirm={null} initialRun={{ ...finished, people: undefined }} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      expect(rows()[0].textContent).toContain("Person");
+      expect(rows()[0].querySelector("img")).toBeNull();
+    });
+  });
+});

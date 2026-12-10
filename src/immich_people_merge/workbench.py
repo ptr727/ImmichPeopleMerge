@@ -1,0 +1,628 @@
+"""The face store and candidate engine behind one lock, with the reads the HTTP API serializes.
+
+The store and the engine are not thread-safe.
+FastAPI runs its sync endpoints on a thread pool, so every access to either goes through the one lock held here.
+"""
+
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, cast
+
+import numpy as np
+from numpy.typing import NDArray
+
+from immich_people_merge.candidates import CandidateEngine, SearchResult
+from immich_people_merge.face_store import (
+    LOOSE,
+    AssetRecord,
+    AssignmentSnapshot,
+    FaceSource,
+    FaceStore,
+    PersonRecord,
+)
+
+State = Literal["unconfigured", "loading", "ready", "error", "cancelled"]
+NamedFilter = Literal["named", "unnamed", "all"]
+PeopleSort = Literal["name", "faces"]
+MICROSECOND = np.timedelta64(1, "us")
+# Full loads one load may run when faces keep appearing between its two reads.
+LOAD_ATTEMPTS = 3
+
+
+class NotReady(Exception):  # noqa: N818 - the name is the API's vocabulary for a store that is not ready
+    """A call needing the store came before the store was ready."""
+
+    def __init__(self, state: State, error: str | None) -> None:
+        super().__init__(f"The face store is {state}" + (f": {error}" if error else ""))
+        self.state: State = state
+        self.error = error
+
+
+class NotLoading(Exception):  # noqa: N818 - the name is the API's vocabulary for a cancel that has nothing to cancel
+    """A cancel came while no load was running."""
+
+    def __init__(self, state: State) -> None:
+        super().__init__(f"The face store is {state}, so there is no load to cancel")
+        self.state: State = state
+
+
+class _Cancelled(Exception):  # noqa: N818 - internal signal that unwinds the load thread
+    """The load saw its cancel flag between two steps."""
+
+
+class UnknownIdError(KeyError):
+    """A person, face, or asset id that is not in the store."""
+
+
+@dataclass(frozen=True)
+class StoreStatus:
+    """The state of the workbench and, once ready, what it holds."""
+
+    state: State
+    error: str | None
+    faces: int = 0
+    people: int = 0
+    named_people: int = 0
+    loose_faces: int = 0
+    dimension: int = 0
+    assignment_generation: int = 0
+
+
+@dataclass(frozen=True)
+class PersonRow:
+    id: str
+    name: str | None
+    is_hidden: bool
+    face_count: int
+    thumbnail_face_id: str | None
+
+
+@dataclass(frozen=True)
+class FaceRow:
+    id: str
+    asset_id: str
+    box: tuple[int, int, int, int]
+    image_width: int
+    image_height: int
+    photo_date: datetime
+
+
+@dataclass(frozen=True)
+class AssetFace:
+    id: str
+    box: tuple[int, int, int, int]
+    image_width: int
+    image_height: int
+    person_id: str | None
+    name: str | None
+    is_hidden: bool
+
+
+@dataclass(frozen=True)
+class AssetFaces:
+    asset_id: str
+    photo_date: datetime
+    faces: tuple[AssetFace, ...]
+
+
+@dataclass(frozen=True)
+class Searched:
+    """A search result with the assignment generation it was computed against, captured under the same lock."""
+
+    result: SearchResult
+    assignment_generation: int
+
+
+@dataclass(frozen=True)
+class MergePerson:
+    """A person as a merge sees it: the identity fields and every face, recorded before the person is merged."""
+
+    id: str
+    name: str | None
+    is_hidden: bool
+    feature_face_id: str | None
+    face_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MergeFace:
+    """A face as a merge sees it; person_id is None while the face is loose."""
+
+    id: str
+    asset_id: str
+    person_id: str | None
+
+
+@dataclass(frozen=True)
+class MergeView:
+    """The requested people and faces that exist, as of one re-read of assignments."""
+
+    assignment_generation: int
+    people: dict[str, MergePerson]
+    faces: dict[str, MergeFace]
+
+
+@dataclass(frozen=True)
+class _Lookup:
+    """What never changes after a load: face and asset ids with their boxes, sizes, and dates. Read without the lock."""
+
+    face_index: dict[str, int]
+    face_ids: list[str]
+    face_asset: NDArray[np.int32]
+    boxes: NDArray[np.int32]
+    image_sizes: NDArray[np.int32]
+    assets: list[AssetRecord]
+    asset_index: dict[str, int]
+
+    def face(self, face_id: str) -> FaceRow:
+        row = self.face_index.get(face_id)
+        if row is None:
+            raise UnknownIdError(face_id)
+        asset = self.assets[int(self.face_asset[row])]
+        box = self.boxes[row]
+        return FaceRow(
+            id=face_id,
+            asset_id=asset.id,
+            box=(int(box[0]), int(box[1]), int(box[2]), int(box[3])),
+            image_width=int(self.image_sizes[row][0]),
+            image_height=int(self.image_sizes[row][1]),
+            photo_date=asset.local_datetime,
+        )
+
+
+@dataclass(frozen=True)
+class PeoplePage:
+    total: int
+    people: tuple[PersonRow, ...]
+
+
+@dataclass(frozen=True)
+class PersonFaces:
+    person_id: str
+    total: int
+    faces: tuple[FaceRow, ...]
+
+
+class Workbench:
+    """Owns an optional face source, the store built from it, and the engine over the store."""
+
+    def __init__(self, source: FaceSource | None = None, unconfigured_reason: str | None = None) -> None:
+        self._source = source
+        self._lock = threading.Lock()
+        self._settled = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._cancel = threading.Event()
+        self._store: FaceStore | None = None
+        self._engine: CandidateEngine | None = None
+        self._state: State = "unconfigured"
+        self._error: str | None = unconfigured_reason if source is None else None
+        self._status = StoreStatus(self._state, self._error)
+        self._lookup: _Lookup | None = None
+        self._asset_index: dict[str, int] = {}
+        self._asset_us: NDArray[np.int64] = np.empty(0, dtype=np.int64)
+        self._asset_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._asset_starts: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._derived_generation = -1
+        self._name_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._faces_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._is_named: NDArray[np.bool_] = np.empty(0, dtype=np.bool_)
+        self._is_hidden: NDArray[np.bool_] = np.empty(0, dtype=np.bool_)
+        self._first_face: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        if source is None:
+            self._settled.set()
+
+    def status(self) -> StoreStatus:
+        """The current state and counts. It never waits for a search, so progress can be shown during one."""
+        return self._status
+
+    def start(self) -> None:
+        """Load on a background thread. Without a source, or while loading, this does nothing."""
+        if self._source is None or self._state in ("loading", "ready"):
+            return
+        self._begin_background_load()
+
+    def _begin_background_load(self) -> None:
+        self._set_state("loading", None)
+        self._settled.clear()
+        self._cancel = threading.Event()
+        self._thread = threading.Thread(target=self._load, args=(self._cancel,), name="face-store-load", daemon=True)
+        self._thread.start()
+
+    def load(self) -> StoreStatus:
+        """Load in the calling thread and return the resulting status. A failure becomes the error state."""
+        if self._source is None or self._state in ("loading", "ready"):
+            return self._status
+        self._set_state("loading", None)
+        self._settled.clear()
+        self._cancel = threading.Event()
+        self._load(self._cancel)
+        return self._status
+
+    def cancel(self) -> StoreStatus:
+        """Ask the running load to stop at its next step boundary. The state turns `cancelled` once it has.
+
+        The status returned is the current one, which still reads `loading` until the load thread notices.
+        """
+        if self._state != "loading":
+            raise NotLoading(self._state)
+        self._cancel.set()
+        return self._status
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until the state is no longer loading; False when the timeout ran out first."""
+        return self._settled.wait(timeout)
+
+    def _set_state(self, state: State, error: str | None) -> None:
+        self._state = state
+        self._error = error
+        self._status = StoreStatus(state, error)
+
+    def _load(self, cancel: threading.Event) -> None:
+        """Load in steps, checking `cancel` between them. A cancelled load publishes nothing."""
+        assert self._source is not None
+
+        def checkpoint() -> None:
+            if cancel.is_set():
+                raise _Cancelled
+
+        # A reload begins while the caller that released the store still holds the lock.
+        # Waiting for the lock here means the old matrix is freed before the new one is allocated.
+        with self._lock:
+            pass
+        try:
+            store = self._load_store(checkpoint)
+            checkpoint()
+            engine = CandidateEngine(store)
+            with self._lock:
+                checkpoint()
+                self._store, self._engine = store, engine
+                self._derived_generation = -1
+                self._index_faces(store)
+                self._publish(store)
+        except _Cancelled:
+            self._set_state("cancelled", None)
+        except Exception as error:  # any load failure is shown to the user as the error state
+            self._set_state("error", f"{type(error).__name__}: {error}"[:500])
+        finally:
+            self._settled.set()
+
+    def _load_store(self, checkpoint: Callable[[], None]) -> FaceStore:
+        """Read the faces, then the assignments, and reconcile them: Immich keeps changing between the two reads.
+
+        The store is built with every face loose and no people, then reconciled against the real assignments. Where
+        the faces added since the faces read exceed the spare rows, the whole load runs again, a few times at most.
+        """
+        assert self._source is not None
+        for _ in range(LOAD_ATTEMPTS):
+            faces = self._source.load_faces(checkpoint)
+            checkpoint()
+            store = FaceStore(faces, AssignmentSnapshot([], dict.fromkeys(faces.face_ids)))
+            del faces
+            assignments = self._source.load_assignments()
+            checkpoint()
+            if self._reconcile(store, assignments) is not None:
+                # The provisional assignments are not a change a reader saw, so a fresh store starts at 0.
+                store.assignment_generation = 0
+                return store
+            # The next read starts only after this matrix is freed, so two full matrices never coexist.
+            del store
+        raise RuntimeError(f"The face set kept changing during {LOAD_ATTEMPTS} loads")
+
+    def _publish(self, store: FaceStore) -> None:
+        """Publish the ready status with counts. Caller holds the lock."""
+        self._state, self._error = "ready", None
+        self._status = StoreStatus(
+            state="ready",
+            error=None,
+            faces=len(store.face_ids),
+            people=len(store.people),
+            named_people=sum(1 for person in store.people if person.name is not None),
+            loose_faces=int((store.face_person == LOOSE).sum()),
+            dimension=store.dimension,
+            assignment_generation=store.assignment_generation,
+        )
+
+    def _ready(self) -> tuple[FaceStore, CandidateEngine]:
+        """The store and engine, or NotReady. Caller holds the lock."""
+        if self._store is None or self._engine is None or self._state != "ready":
+            raise NotReady(self._state, self._error)
+        return self._store, self._engine
+
+    def _index_faces(self, store: FaceStore) -> None:
+        """Build the indexes derived from the face set: assets, per-asset face order, and the lock-free lookup.
+
+        Caller holds the lock, or the store is not yet shared.
+        """
+        self._asset_index = {asset.id: row for row, asset in enumerate(store.assets)}
+        self._asset_us = np.array(
+            [np.datetime64(asset.local_datetime, "us") for asset in store.assets], dtype="datetime64[us]"
+        ).astype(np.int64)
+        self._asset_order = np.argsort(store.face_asset, kind="stable")
+        self._asset_starts = np.searchsorted(
+            store.face_asset[self._asset_order], np.arange(len(store.assets) + 1)
+        ).astype(np.intp)
+        self._derived_generation = -1
+        self._lookup = _Lookup(
+            store.face_index,
+            store.face_ids,
+            store.face_asset,
+            store.boxes,
+            store.image_sizes,
+            store.assets,
+            self._asset_index,
+        )
+
+    def _release(self) -> None:
+        """Drop the store, the engine, and everything derived from them. Caller holds the lock."""
+        self._store = self._engine = self._lookup = None
+        self._asset_index = {}
+        self._asset_us = np.empty(0, dtype=np.int64)
+        self._asset_order = np.empty(0, dtype=np.intp)
+        self._asset_starts = np.empty(0, dtype=np.intp)
+        self._name_order = np.empty(0, dtype=np.intp)
+        self._faces_order = np.empty(0, dtype=np.intp)
+        self._first_face = np.empty(0, dtype=np.intp)
+        self._is_named = np.empty(0, dtype=np.bool_)
+        self._is_hidden = np.empty(0, dtype=np.bool_)
+
+    def _reread(self, store: FaceStore) -> bool:
+        """Re-read the assignments and bring the face set up to date. Caller holds the lock.
+
+        New faces are fetched by id and appended, vanished faces are swap-removed, and then the assignments are
+        applied. Where the new faces exceed the spare rows, the store is released and a background reload starts,
+        so two full matrices never coexist. The result is then True, and the caller must not use the store.
+        """
+        assert self._source is not None
+        changed = self._reconcile(store, self._source.load_assignments())
+        if changed is None:
+            self._release()
+            self._begin_background_load()
+            return True
+        if changed:
+            self._index_faces(store)
+        if store.assignment_generation != self._status.assignment_generation:
+            self._publish(store)
+        return False
+
+    def _reconcile(self, store: FaceStore, assignments: AssignmentSnapshot) -> bool | None:
+        """Bring the store's face set in line with the assignments, then apply them.
+
+        New faces are fetched by id and appended, and a face that vanished before it could be fetched is left out
+        of the mapping. Vanished faces are swap-removed. The result says whether the face set changed, or is None,
+        with the store untouched, where the new faces do not fit the spare rows.
+        """
+        assert self._source is not None
+        new_ids = store.new_face_ids(assignments)
+        # A store that holds no face has no embedding dimension to adopt new faces into, so it cannot take any.
+        if new_ids and (len(new_ids) > store.spare_rows or not store.face_ids):
+            return None
+        gone = store.vanished_face_ids(assignments)
+        if new_ids:
+            store.add_faces(self._source.load_faces_by_id(new_ids))
+            missing = {face_id for face_id in new_ids if face_id not in store.face_index}
+            if missing:
+                assignments = AssignmentSnapshot(
+                    assignments.people, {k: v for k, v in assignments.face_person.items() if k not in missing}
+                )
+        if gone:
+            store.remove_faces(gone)
+        store.apply_assignments(assignments)
+        return bool(new_ids or gone)
+
+    def refresh(self) -> StoreStatus:
+        """Re-read the person assignments, which change whenever Immich merges people.
+
+        After a failed or cancelled load there is nothing to re-read, so this restarts the background load instead.
+        """
+        if self._state in ("error", "cancelled"):
+            self.start()
+            return self._status
+        with self._lock:
+            store, _ = self._ready()
+            self._reread(store)
+            del store
+            return self._status
+
+    def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str]) -> MergeView:
+        """Re-read assignments, then report the requested people and faces that still exist, as one step."""
+        with self._lock:
+            store, _ = self._ready()
+            if self._reread(store):
+                del store
+                raise NotReady(self._state, self._error)
+            rows = {pid: store.person_index[pid] for pid in person_ids if pid in store.person_index}
+            faces_of: dict[int, list[str]] = {row: [] for row in rows.values()}
+            if rows:
+                owned = np.flatnonzero(np.isin(store.face_person, np.fromiter(rows.values(), dtype=np.int32)))
+                for face_row, person_row in zip(owned.tolist(), store.face_person[owned].tolist(), strict=True):
+                    faces_of[person_row].append(store.face_ids[face_row])
+            people: dict[str, MergePerson] = {}
+            for pid, row in rows.items():
+                record = store.people[row]
+                people[pid] = MergePerson(
+                    pid, record.name, record.is_hidden, record.feature_face_id, tuple(faces_of[row])
+                )
+            faces: dict[str, MergeFace] = {}
+            for face_id in face_ids:
+                found = store.face_index.get(face_id)
+                if found is None:
+                    continue
+                owner_row = int(store.face_person[found])
+                owner = None if owner_row == LOOSE else store.people[owner_row].id
+                faces[face_id] = MergeFace(face_id, store.assets[int(store.face_asset[found])].id, owner)
+            return MergeView(store.assignment_generation, people, faces)
+
+    def search(self, anchor_id: str, cap: float) -> Searched:
+        """Re-read assignments and search, as one step, so the answer matches Immich as of this call."""
+        with self._lock:
+            store, engine = self._ready()
+            if self._reread(store):
+                del store, engine
+                raise NotReady(self._state, self._error)
+            try:
+                return Searched(engine.search(anchor_id, cap), store.assignment_generation)
+            except KeyError as error:
+                raise UnknownIdError(anchor_id) from error
+
+    def _derive(self, store: FaceStore) -> None:
+        """Per-generation tables for listing people. Caller holds the lock."""
+        if self._derived_generation == store.assignment_generation:
+            return
+        counts = store.person_face_counts
+        people = store.people
+        present = [row for row in range(len(people)) if counts[row] > 0]
+        named = sorted((row for row in present if people[row].name is not None), key=lambda r: _name_key(people[r], r))
+        unnamed = sorted(
+            (row for row in present if people[row].name is None), key=lambda r: (-int(counts[r]), people[r].id)
+        )
+        self._name_order = np.array(named + unnamed, dtype=np.intp)
+        # Face count descending, ties by the name order's own key so equal counts stay stable.
+        self._faces_order = np.array(
+            sorted(present, key=lambda r: (-int(counts[r]), _name_key(people[r], r))), dtype=np.intp
+        )
+        self._is_named = np.array([person.name is not None for person in people], dtype=np.bool_)
+        self._is_hidden = np.array([person.is_hidden for person in people], dtype=np.bool_)
+        first = np.full(len(people), -1, dtype=np.intp)
+        assigned = np.flatnonzero(store.face_person != LOOSE)
+        if assigned.size:
+            rows, index = np.unique(store.face_person[assigned], return_index=True)
+            first[rows] = assigned[index]
+        self._first_face = first
+        self._derived_generation = store.assignment_generation
+
+    def _person_row(self, store: FaceStore, row: int) -> PersonRow:
+        person = store.people[row]
+        feature = store.face_index.get(person.feature_face_id) if person.feature_face_id else None
+        # A feature face that has since moved to another person is no thumbnail for this one.
+        thumbnail = person.feature_face_id if feature is not None and store.face_person[feature] == row else None
+        if thumbnail is None and self._first_face[row] >= 0:
+            thumbnail = store.face_ids[int(self._first_face[row])]
+        return PersonRow(person.id, person.name, person.is_hidden, int(store.person_face_counts[row]), thumbnail)
+
+    def people(
+        self,
+        query: str = "",
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        named: NamedFilter = "all",
+        hidden: bool = True,
+        min_faces: int = 1,
+        sort: PeopleSort = "name",
+    ) -> PeoplePage:
+        """People with at least one face, filtered, in one order, as a page of `limit` from `offset`.
+
+        The `name` order puts named people first by name, then unnamed by face count. The `faces` order is face
+        count descending. `total` counts the whole filtered set, not the page.
+        """
+        with self._lock:
+            store, _ = self._ready()
+            self._derive(store)
+            rows = self._name_order if sort == "name" else self._faces_order
+            keep = store.person_face_counts[rows] >= min_faces
+            if named != "all":
+                keep &= self._is_named[rows] == (named == "named")
+            if not hidden:
+                keep &= ~self._is_hidden[rows]
+            rows = rows[keep]
+            needle = query.strip().casefold()
+            if needle:
+                rows = np.array(
+                    [
+                        row
+                        for row in cast("list[int]", rows.tolist())
+                        if store.people[row].id.startswith(needle)
+                        or needle in (store.people[row].name or "").casefold()
+                    ],
+                    dtype=np.intp,
+                )
+            page = cast("list[int]", rows[offset : offset + limit].tolist())
+            return PeoplePage(int(rows.size), tuple(self._person_row(store, row) for row in page))
+
+    def person(self, person_id: str) -> PersonRow:
+        with self._lock:
+            store, _ = self._ready()
+            self._derive(store)
+            row = store.person_index.get(person_id)
+            if row is None:
+                raise UnknownIdError(person_id)
+            return self._person_row(store, row)
+
+    def _face_row(self, store: FaceStore, row: int) -> FaceRow:
+        asset = store.assets[int(store.face_asset[row])]
+        return FaceRow(
+            id=store.face_ids[row],
+            asset_id=asset.id,
+            box=_box(store, row),
+            image_width=int(store.image_sizes[row][0]),
+            image_height=int(store.image_sizes[row][1]),
+            photo_date=asset.local_datetime,
+        )
+
+    def person_faces(self, person_id: str, near: datetime | None = None, limit: int = 100) -> PersonFaces:
+        """A person's faces by date ascending, or by distance in time from `near` when given."""
+        with self._lock:
+            store, _ = self._ready()
+            person_row = store.person_index.get(person_id)
+            if person_row is None:
+                raise UnknownIdError(person_id)
+            rows = np.flatnonzero(store.face_person == person_row)
+            times = self._asset_us[store.face_asset[rows]]
+            if near is not None:
+                anchor = int((np.datetime64(near.replace(tzinfo=None), "us") - np.datetime64(0, "us")) // MICROSECOND)
+                keys = np.abs(times - anchor)
+            else:
+                keys = times
+            order = np.lexsort((rows, keys))
+            page = rows[order][:limit]
+            return PersonFaces(person_id, int(rows.size), tuple(self._face_row(store, int(row)) for row in page))
+
+    def asset_faces(self, asset_id: str) -> AssetFaces:
+        """Every face on an asset with its person, including loose faces."""
+        with self._lock:
+            store, _ = self._ready()
+            asset_row = self._asset_index.get(asset_id)
+            if asset_row is None:
+                raise UnknownIdError(asset_id)
+            rows = self._asset_order[self._asset_starts[asset_row] : self._asset_starts[asset_row + 1]]
+            faces: list[AssetFace] = []
+            for row in cast("list[int]", rows.tolist()):
+                person_row = int(store.face_person[row])
+                person: PersonRecord | None = store.people[person_row] if person_row != LOOSE else None
+                faces.append(
+                    AssetFace(
+                        id=store.face_ids[row],
+                        box=_box(store, row),
+                        image_width=int(store.image_sizes[row][0]),
+                        image_height=int(store.image_sizes[row][1]),
+                        person_id=person.id if person else None,
+                        name=person.name if person else None,
+                        is_hidden=person.is_hidden if person else False,
+                    )
+                )
+            return AssetFaces(asset_id, store.assets[asset_row].local_datetime, tuple(faces))
+
+    def _lookup_or_raise(self) -> _Lookup:
+        lookup = self._lookup
+        if lookup is None or self._state != "ready":
+            raise NotReady(self._state, self._error)
+        return lookup
+
+    def face(self, face_id: str) -> FaceRow:
+        """One face's asset, box, and image size. It reads an immutable snapshot, so it never waits for a search."""
+        return self._lookup_or_raise().face(face_id)
+
+    def has_asset(self, asset_id: str) -> bool:
+        """Whether the store holds the asset. Like `face`, it never takes the lock."""
+        return asset_id in self._lookup_or_raise().asset_index
+
+
+def _name_key(person: PersonRecord, row: int) -> tuple[str, str, int]:
+    return ((person.name or "").casefold(), person.id, row)
+
+
+def _box(store: FaceStore, row: int) -> tuple[int, int, int, int]:
+    box = store.boxes[row]
+    return int(box[0]), int(box[1]), int(box[2]), int(box[3])

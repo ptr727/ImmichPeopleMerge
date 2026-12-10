@@ -1,0 +1,270 @@
+"""The only module that knows Immich REST routes."""
+
+import uuid
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+import httpx
+
+# Reads answer quickly, while a merge or a face reassignment can run for minutes inside Immich.
+READ_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+WRITE_TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=300.0)
+IMAGE_SIZES = ("thumbnail", "preview", "fullsize")
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+MAX_REDIRECTS = 3
+
+
+class ImmichError(Exception):
+    """A readable failure talking to Immich; status is the HTTP status when Immich answered."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def has_permission(permissions: list[str] | None, permission: str) -> bool:
+    """Whether a key's permission list grants one permission; a full-access key reads ["all"]."""
+    return permissions is not None and ("all" in permissions or permission in permissions)
+
+
+@dataclass(frozen=True)
+class KeyInfo:
+    """Permissions of an API key; permissions is None when Immich does not report them."""
+
+    permissions: list[str] | None = field(default=None)
+
+
+@dataclass(frozen=True)
+class BulkIdResult:
+    """One entry of a merge answer: the person id, whether it merged, and Immich's error word when it did not."""
+
+    id: str
+    success: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ImageBytes:
+    """A fetched image and its content type."""
+
+    content: bytes
+    content_type: str
+
+
+def check_uuid(value: str, what: str) -> str:
+    """Return the canonical lowercase form of a UUID; no other text may reach a route path."""
+    try:
+        parsed = str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError) as error:
+        raise ValueError(f"{what} is not a UUID") from error
+    if parsed != value.lower():
+        raise ValueError(f"{what} is not a UUID")
+    return parsed
+
+
+class ImmichClient:
+    """Thin Immich client; every route the tool calls is named here and nowhere else."""
+
+    def __init__(self, base_url: str, api_key: str | None, transport: httpx.BaseTransport | None = None) -> None:
+        headers = {"Accept": "application/json"}
+        if api_key:
+            headers["x-api-key"] = api_key
+        self._http = httpx.Client(base_url=base_url, headers=headers, timeout=READ_TIMEOUT, transport=transport)
+
+    def close(self) -> None:
+        """Release the connection pool."""
+        self._http.close()
+
+    def _request(self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT) -> Any:
+        try:
+            # The httpx library sends no body for json=None.
+            response = self._http.request(method, path, json=body, timeout=timeout)
+        except httpx.HTTPError as error:
+            raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
+        _raise_for_status(response, path)
+        try:
+            return response.json()
+        except ValueError as error:
+            raise ImmichError(f"Immich returned invalid JSON for {path}") from error
+
+    @contextmanager
+    def _open_image(self, asset_id: str, size: str) -> Generator[httpx.Response]:
+        """Stream an asset image, following redirects that stay on Immich's own origin."""
+        asset = check_uuid(asset_id, "asset id")
+        if size not in IMAGE_SIZES:
+            raise ValueError(f"size must be one of {', '.join(IMAGE_SIZES)}")
+        path = f"/api/assets/{asset}/thumbnail"
+        origin = self._http.base_url
+        request = self._http.build_request(
+            "GET", path, params={"size": size, "edited": "false"}, headers={"Accept": "image/*"}
+        )
+        for _ in range(MAX_REDIRECTS + 1):
+            try:
+                response = self._http.send(request, stream=True)
+            except httpx.HTTPError as error:
+                raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
+            if response.status_code not in REDIRECT_STATUSES:
+                break
+            location = response.headers.get("location")
+            response.close()
+            if not location:
+                raise ImmichError(f"Immich redirected {path} without a location")
+            target = request.url.join(location)
+            if (target.scheme, target.host, target.port) != (origin.scheme, origin.host, origin.port):
+                raise ImmichError(f"Immich redirected {path} to another origin, which is refused")
+            request = self._http.build_request("GET", target, headers={"Accept": "image/*"})
+        else:
+            raise ImmichError(f"Immich redirected {path} too many times")
+        try:
+            _raise_for_status(response, request.url.path, read=True)
+            yield response
+        finally:
+            response.close()
+
+    def asset_image(self, asset_id: str, size: str) -> ImageBytes:
+        """Fetch the unedited image of an asset at one size; only HTTP 200 counts as an image."""
+        with self._open_image(asset_id, size) as response:
+            try:
+                content = response.read()
+            except httpx.HTTPError as error:
+                raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
+            return ImageBytes(content, response.headers.get("content-type", "application/octet-stream"))
+
+    @contextmanager
+    def stream_asset_image(self, asset_id: str, size: str) -> Generator[tuple[str, Iterator[bytes]]]:
+        """Yield the content type and the body chunks of an asset image without holding the whole image."""
+        with self._open_image(asset_id, size) as response:
+            yield response.headers.get("content-type", "application/octet-stream"), response.iter_bytes()
+
+    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
+        """Merge every id after the first into the first; the answer lists each id in input order."""
+        checked = [check_uuid(item, "person id") for item in ids]
+        result = self._request("POST", "/api/people/merge", {"ids": checked}, WRITE_TIMEOUT)
+        if not isinstance(result, list):
+            raise ImmichError("Immich returned an unexpected body for /api/people/merge")
+        answers: list[BulkIdResult] = []
+        for item in cast("list[object]", result):
+            if not isinstance(item, dict):
+                raise ImmichError("Immich returned an unexpected body for /api/people/merge")
+            row = cast("dict[str, Any]", item)
+            person, success, error = row.get("id"), row.get("success"), row.get("error")
+            if (
+                not isinstance(person, str)
+                or not isinstance(success, bool)
+                or not (error is None or isinstance(error, str))
+            ):
+                raise ImmichError("Immich returned an unexpected body for /api/people/merge")
+            answers.append(BulkIdResult(person, success, error))
+        return answers
+
+    def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
+        """Put one face on a person. The path names the person and the body names the face."""
+        person = check_uuid(person_id, "person id")
+        return self._object("PUT", f"/api/faces/{person}", {"id": check_uuid(face_id, "face id")}, WRITE_TIMEOUT)
+
+    def _object(
+        self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT
+    ) -> dict[str, Any]:
+        result = self._request(method, path, body, timeout)
+        if not isinstance(result, dict):
+            raise ImmichError(f"Immich returned an unexpected body for {path}")
+        return cast("dict[str, Any]", result)
+
+    def _get(self, path: str) -> dict[str, Any]:
+        return self._object("GET", path)
+
+    def server_version(self) -> str:
+        """Return the server version as major.minor.patch."""
+        body = self._get("/api/server/version")
+        return f"{body.get('major')}.{body.get('minor')}.{body.get('patch')}"
+
+    def my_user(self) -> dict[str, Any]:
+        """Return the user that owns the API key."""
+        return self._get("/api/users/me")
+
+    def api_key_info(self) -> KeyInfo:
+        """Return the key's permissions, or None permissions when the field is absent."""
+        body = self._get("/api/api-keys/me")
+        raw = body.get("permissions")
+        if not isinstance(raw, list):
+            return KeyInfo(None)
+        return KeyInfo([str(item) for item in cast("list[object]", raw)])
+
+    def server_features(self) -> dict[str, Any]:
+        """Return the server feature flags; configFile reports a config file in use."""
+        return self._get("/api/server/features")
+
+    def admin_config(self) -> dict[str, Any]:
+        """Return the full admin config; needs adminConfig.read on an admin's key."""
+        return self._get("/api/admin/config")
+
+    def admin_config_defaults(self) -> dict[str, Any]:
+        """Return the admin config defaults; needs adminConfig.read on an admin's key."""
+        return self._get("/api/admin/config/defaults")
+
+    def admin_config_fields(self) -> list[dict[str, Any]] | None:
+        """Return each field's value sources and editability, or None where Immich has no such route (3.x)."""
+        try:
+            result = self._request("GET", "/api/admin/config/fields")
+        except ImmichError as error:
+            if error.status == 404:
+                return None
+            raise
+        if not isinstance(result, list):
+            raise ImmichError("Immich returned an unexpected body for /api/admin/config/fields")
+        return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
+
+    def update_admin_config(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Replace the admin config; Immich takes only the full object."""
+        return self._object("PUT", "/api/admin/config", config)
+
+    def my_preferences(self) -> dict[str, Any]:
+        """Return the key owner's preferences; needs userPreference.read."""
+        return self._get("/api/users/me/preferences")
+
+    def update_my_preferences(self, changes: dict[str, Any]) -> dict[str, Any]:
+        """Update the key owner's preferences; every field of the body is optional."""
+        return self._object("PUT", "/api/users/me/preferences", changes)
+
+    def queues(self) -> list[dict[str, Any]]:
+        """Return each queue's name and statistics; needs queue.read on an admin's key."""
+        result = self._request("GET", "/api/queues")
+        if not isinstance(result, list):
+            raise ImmichError("Immich returned an unexpected body for /api/queues")
+        return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
+
+
+def _raise_for_status(response: httpx.Response, path: str, *, read: bool = False) -> None:
+    """Raise the readable error for any status but 200; a streamed body is read first so its reason is known."""
+    if response.status_code == 200:
+        return
+    if read:
+        try:
+            response.read()
+        except httpx.HTTPError as error:
+            raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
+    if response.status_code == 401:
+        raise ImmichError("Immich rejected the API key (HTTP 401)", 401)
+    if response.status_code == 403:
+        # A 403 names the missing permission or the admin requirement, which the user needs to fix the key.
+        raise ImmichError(f"Immich refused {path} for this API key (HTTP 403){_reason(response)}", 403)
+    raise ImmichError(
+        f"Immich answered HTTP {response.status_code} for {path}{_reason(response)}", response.status_code
+    )
+
+
+def _reason(response: httpx.Response) -> str:
+    """Immich's own error message, which names a locked field or a config file in use."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    if isinstance(body, dict):
+        message = cast("dict[str, Any]", body).get("message")
+        if isinstance(message, str) and message:
+            return f": {message[:300]}"
+        if isinstance(message, list) and message:
+            return f": {'; '.join(str(item) for item in cast('list[object]', message))[:300]}"
+    return ""

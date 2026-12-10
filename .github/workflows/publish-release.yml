@@ -1,0 +1,96 @@
+name: Publish project release action
+
+# Scheduled and on-demand publisher, one run publishes one branch, the trigger ref.
+# The weekly schedule rebuilds main only, refreshing the latest image and its base image for security fixes.
+# A manual dispatch publishes the branch it is started from, main as stable and develop as prerelease.
+# Merges do not publish, so accumulated changes ship in the next scheduled run.
+# To release develop, dispatch this workflow from the develop branch.
+# CI validation runs separately in test-pull-request.yml on pull request.
+# This workflow never runs on push or pull request.
+#
+# Thin caller onto the hub's reusable plan, validate, and build-release tasks, per ptr727/ProjectTemplate docs/reusable-workflows.md "Adopting the Release Chain".
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly rebuild and publish of main (Mon 02:00 UTC) to pick up base-image updates.
+    - cron: '0 2 * * MON'
+
+# GOVERNANCE.md "Workflow YAML Conventions" Concurrency exception (2).
+# No push trigger exists and the schedule always publishes, so no run needs a per-run github.run_id suffix to keep from replacing a pending publish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# GITHUB_TOKEN gets no scope by default, and each job below grants only what its hub task writes with.
+permissions: {}
+
+jobs:
+
+  # Single source of the release-gate decision (publish or not, stable or not), reused by every job below.
+  plan:
+    name: Plan release job
+    uses: ptr727/ProjectTemplate/.github/workflows/publish-plan-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
+    with:
+      event_name: ${{ github.event_name }}
+      actor: ${{ github.actor }}
+      ref_name: ${{ github.ref_name }}
+
+  # The same reusable gate the pull request runs, on the branch tip, running only when a publish will happen.
+  validate:
+    name: Validate job
+    needs: [plan]
+    if: ${{ needs.plan.outputs.publish == 'true' }}
+    uses: ptr727/ProjectTemplate/.github/workflows/validate-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      python-directories: '.'
+      python-versions: '["3.14"]'
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # Build, version, validate, and release the triggering branch.
+  # Grants the write scopes the hub task needs (it declares none of its own except where a job genuinely writes, per its own header).
+  publish:
+    name: Publish project release job
+    needs: [plan, validate]
+    if: ${{ needs.plan.outputs.publish == 'true' && needs.validate.result == 'success' }}
+    uses: ptr727/ProjectTemplate/.github/workflows/build-release-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
+    permissions:
+      contents: write
+      # The actions scope lets the reusable github-release job delete its release-asset-* transfer artifacts (D5.1).
+      actions: write
+    secrets:
+      DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+      DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+    with:
+      # Pin to the exact triggering commit rather than the moving branch tip, so get-version, the builds, and the release tag use one commit.
+      ref: ${{ github.sha }}
+      branch: ${{ github.ref_name }}
+      smoke: false
+      github: true
+      dockerhub: true
+      enable_docker: true
+      enable_dotnet_publish: false
+      enable_nuget: false
+      enable_pypi: false
+      expect_release_assets: false
+      docker_image: ptr727/immichpeoplemerge
+      python-versions: '["3.14"]'
+
+  # The hub task pushes only on main, so a develop run reaches it as a no-op.
+  publish-docker-readme:
+    name: Publish Docker Hub readme job
+    needs: [publish]
+    if: ${{ needs.publish.result == 'success' }}
+    permissions:
+      contents: read
+    uses: ptr727/ProjectTemplate/.github/workflows/publish-docker-readme-task.yml@8a7e9e32d1435f792199dcc0785144462ba6fa58 # 2.0.1689
+    secrets:
+      DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+      DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+    with:
+      ref: ${{ github.sha }}
+      branch: ${{ github.ref_name }}
+      repositories: '["ptr727/immichpeoplemerge"]'

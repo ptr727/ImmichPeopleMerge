@@ -1,0 +1,145 @@
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from stub_immich import KeyRecord, StubImmich
+
+from immich_people_merge.api import Dependencies, create_app
+from immich_people_merge.config import Environment, Settings, SettingsStore, write_settings
+from immich_people_merge.immich_client import ImmichClient
+from immich_people_merge.immich_schema import DatabaseStatus
+
+
+def make_env(tmp_path: Path, **overrides: Any) -> Environment:
+    values: dict[str, Any] = {
+        "immich_url": "http://immich-server.example.invalid:2283",
+        "immich_external_url": None,
+        "api_key": "user-key",
+        "admin_api_key": None,
+        "database_url": "postgresql://example.invalid/db",
+        "config_dir": tmp_path / "cfg",
+        "cache_dir": tmp_path / "cache",
+        "port": 8080,
+        "static_dir": tmp_path / "static",
+    }
+    values.update(overrides)
+    return Environment(**values)
+
+
+def make_client(
+    tmp_path: Path,
+    user_perms: list[str] | None = None,
+    admin_perms: list[str] | None = None,
+    settings: Settings | None = None,
+    fail: bool = False,
+    stub: StubImmich | None = None,
+    **env: Any,
+) -> TestClient:
+    environment = make_env(tmp_path, **env)
+    store = SettingsStore(environment.config_dir)
+    if settings is not None:
+        write_settings(store.path, settings)
+    if stub is None:
+        stub = StubImmich(unreachable=fail, report_permissions=user_perms is not None or admin_perms is not None)
+        stub.keys["user-key"] = KeyRecord(user_perms or [], admin=False)
+        stub.keys["admin-key"] = KeyRecord(admin_perms or [])
+    transport = stub.transport()
+
+    def factory(url: str, key: str | None) -> ImmichClient:
+        return ImmichClient(url, key, transport=transport)
+
+    ok = DatabaseStatus(reachable=True, schema_ok=True, counts={"faces": 1200})
+    deps = Dependencies(env=environment, settings=store, client_factory=factory, database_check=lambda _url: ok)
+    return TestClient(create_app(deps))
+
+
+def test_healthz_makes_no_external_calls(tmp_path: Path) -> None:
+    client = make_client(tmp_path, fail=True)
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_status_shape(tmp_path: Path) -> None:
+    body = make_client(tmp_path, ["person.merge"]).get("/api/status").json()
+    assert body["immich"]["reachable"] is True
+    assert body["immich"]["version"] == "3.4.2"
+    assert body["key"] == {"present": True, "permissions": ["person.merge"], "error": None}
+    assert body["database"]["counts"] == {"faces": 1200}
+    assert "user-key" not in str(body)
+
+
+def test_dry_run_disables_merge(tmp_path: Path) -> None:
+    body = make_client(tmp_path, ["person.merge"]).get("/api/status").json()
+    assert body["modes"]["merge_enabled"] is False
+
+
+def test_merge_enabled_when_permitted_and_not_dry_run(tmp_path: Path) -> None:
+    body = make_client(tmp_path, ["person.merge"], settings=Settings(dry_run=False)).get("/api/status").json()
+    assert body["modes"]["merge_enabled"] is True
+
+
+def test_key_without_merge_permission(tmp_path: Path) -> None:
+    body = make_client(tmp_path, ["person.read"], settings=Settings(dry_run=False)).get("/api/status").json()
+    assert body["modes"]["merge_enabled"] is False
+
+
+def test_admin_key_absent_means_settings_unavailable(tmp_path: Path) -> None:
+    body = make_client(tmp_path, ["person.read"]).get("/api/status").json()
+    assert body["admin_key"]["present"] is False
+    assert body["modes"]["settings_readable"] is False
+    assert body["modes"]["settings_writable"] is False
+
+
+def test_admin_permissions_and_write_gate(tmp_path: Path) -> None:
+    perms = ["adminConfig.read", "adminConfig.update"]
+    read_write = make_client(tmp_path, [], perms, Settings(allow_immich_config_writes=True), admin_api_key="admin-key")
+    modes = read_write.get("/api/status").json()["modes"]
+    assert modes == {"merge_enabled": False, "settings_readable": True, "settings_writable": True}
+    gated = make_client(tmp_path / "other", [], perms, admin_api_key="admin-key")
+    assert gated.get("/api/status").json()["modes"]["settings_writable"] is False
+
+
+def test_unreachable_immich_is_reported(tmp_path: Path) -> None:
+    body = make_client(tmp_path, ["person.merge"], fail=True).get("/api/status").json()
+    assert body["immich"]["reachable"] is False
+    assert "unreachable" in body["immich"]["error"]
+    assert "unreachable" in body["key"]["error"]
+
+
+def test_missing_permissions_field_reported(tmp_path: Path) -> None:
+    body = make_client(tmp_path, None).get("/api/status").json()
+    assert body["key"]["permissions"] is None
+    assert "did not report" in body["key"]["error"]
+
+
+def test_missing_url_reported(tmp_path: Path) -> None:
+    body = make_client(tmp_path, [], immich_url=None).get("/api/status").json()
+    assert body["immich"]["error"] == "IMMICH_URL is not set"
+
+
+def test_static_serving_with_fallback(tmp_path: Path) -> None:
+    static = tmp_path / "static"
+    (static / "assets").mkdir(parents=True)
+    (static / "index.html").write_text("<html>index</html>", encoding="utf-8")
+    (static / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+    (static / "favicon.txt").write_text("icon", encoding="utf-8")
+    client = make_client(tmp_path, [])
+    assert client.get("/").text == "<html>index</html>"
+    assert client.get("/some/route").text == "<html>index</html>"
+    assert client.get("/favicon.txt").text == "icon"
+    assert client.get("/assets/app.js").status_code == 200
+    assert client.get("/../etc/passwd").text == "<html>index</html>"
+
+
+@pytest.mark.parametrize("path", ["/healthz", "/api/status"])
+def test_no_static_dir_still_serves_api(tmp_path: Path, path: str) -> None:
+    assert make_client(tmp_path, []).get(path).status_code == 200
+
+
+def test_default_dependencies_wiring(tmp_path: Path) -> None:
+    from immich_people_merge.api import default_app_dependencies
+
+    deps = default_app_dependencies(make_env(tmp_path))
+    assert deps.settings.path == tmp_path / "cfg" / "settings.json"

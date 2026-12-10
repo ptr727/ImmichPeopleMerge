@@ -1,0 +1,71 @@
+import { useEffect, useState } from "react";
+import SettingsPage from "./SettingsPage";
+import StatusPage from "./StatusPage";
+import Workbench from "./Workbench";
+import { useStatus } from "./useStatus";
+
+type Page = "workbench" | "status" | "settings";
+
+export function pageFromHash(hash: string): Page {
+  const path = hash.split("?")[0];
+  if (path === "#/status") return "status";
+  if (path === "#/settings") return "settings";
+  return "workbench";
+}
+
+const links: { page: Page; label: string; hash: string }[] = [
+  { page: "workbench", label: "Workbench", hash: "#/" },
+  { page: "status", label: "Status", hash: "#/status" },
+  { page: "settings", label: "Settings", hash: "#/settings" },
+];
+
+export default function App() {
+  const [page, setPage] = useState<Page>(() => pageFromHash(window.location.hash));
+  const status = useStatus();
+  const theme = status.data?.settings.theme ?? "dark";
+
+  useEffect(() => {
+    const onChange = () => setPage(pageFromHash(window.location.hash));
+    window.addEventListener("hashchange", onChange);
+    return () => window.removeEventListener("hashchange", onChange);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+  }, [theme]);
+
+  return (
+    <div className="flex h-full flex-col bg-surface text-fg">
+      <header className="flex h-11 shrink-0 items-center gap-6 border-b border-line bg-panel px-4">
+        <h1 className="text-base font-bold">ImmichPeopleMerge</h1>
+        <nav aria-label="Pages" className="flex gap-1">
+          {links.map((link) => {
+            const current = link.page === page;
+            return (
+              <a
+                key={link.page}
+                href={link.hash}
+                aria-current={current ? "page" : undefined}
+                className={`rounded px-3 py-1 text-sm font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                  current ? "bg-raised underline decoration-2 underline-offset-4" : "text-muted hover:bg-raised"
+                }`}
+              >
+                {link.label}
+              </a>
+            );
+          })}
+        </nav>
+      </header>
+      <main className="min-h-0 flex-1">
+        {page === "workbench" ? (
+          <Workbench status={status.data} />
+        ) : (
+          <div className="h-full overflow-y-auto p-6">
+            <h2 className="mb-4 text-2xl font-bold">{page === "settings" ? "Settings" : "Status"}</h2>
+            {page === "settings" ? <SettingsPage /> : <StatusPage {...status} />}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

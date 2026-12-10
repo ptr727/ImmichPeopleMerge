@@ -1,0 +1,365 @@
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { ApiError, getJson, isAbort, messageOf, postJson } from "./api";
+import { isCurrentResponse } from "./logic";
+import { PEOPLE_PAGE, missingPages, pagesForRange, peopleUrl, queryKey } from "./people";
+import type { CandidatesResponse, MergeRun, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
+
+export const STORE_POLL_MS = 1500;
+export const MERGE_POLL_MS = 500;
+
+export interface StoreState {
+  data: StoreStatus | null;
+  error: string | null;
+  // A refresh request is in flight.
+  refreshing: boolean;
+  // A cancel of the load was sent and the store has not reported cancelled yet.
+  cancelling: boolean;
+  refresh: () => void;
+  cancelRefresh: () => void;
+  cancelLoad: () => void;
+}
+
+// Polling stops once the store is ready, because a ready store only changes through an explicit refresh.
+export function useStore(): StoreState {
+  const [state, setState] = useState<{ data: StoreStatus | null; error: string | null }>({ data: null, error: null });
+  const [round, setRound] = useState(0);
+  const settled = state.data?.state === "ready";
+
+  useEffect(() => {
+    if (settled) return;
+    let active = true;
+    const load = () => {
+      getJson<StoreStatus>("/api/store").then(
+        (data) => {
+          if (active) setState({ data, error: null });
+        },
+        (error: unknown) => {
+          if (active) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        },
+      );
+    };
+    load();
+    const timer = setInterval(load, STORE_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [settled, round]);
+
+  const [refreshing, setRefreshing] = useState(false);
+  const [cancelSent, setCancelSent] = useState(false);
+  const refreshAbort = useRef<AbortController | null>(null);
+
+  const refresh = useCallback(() => {
+    const controller = new AbortController();
+    refreshAbort.current = controller;
+    setRefreshing(true);
+    setCancelSent(false);
+    postJson<StoreStatus>("/api/refresh", {}, controller.signal)
+      .then(
+        (data) => {
+          setState({ data, error: null });
+          setRound((previous) => previous + 1);
+        },
+        (error: unknown) => {
+          if (!isAbort(error)) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        },
+      )
+      .finally(() => {
+        if (refreshAbort.current === controller) setRefreshing(false);
+      });
+  }, []);
+
+  // The server may already have the refresh.
+  // Cancelling only stops waiting for its answer, and the poll reports the state.
+  const cancelRefresh = useCallback(() => {
+    refreshAbort.current?.abort();
+    refreshAbort.current = null;
+    setRefreshing(false);
+    setRound((previous) => previous + 1);
+  }, []);
+
+  const cancelLoad = useCallback(() => {
+    setCancelSent(true);
+    postJson("/api/store/cancel", {})
+      .catch((error: unknown) => {
+        // A 409 means the load already ended, which the poll shows.
+        if (error instanceof ApiError && error.status === 409) return;
+        setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+      });
+  }, []);
+
+  const cancelling = cancelSent && state.data?.state === "loading";
+  return { data: state.data, error: state.error, refreshing, cancelling, refresh, cancelRefresh, cancelLoad };
+}
+
+export interface CandidatesState {
+  data: CandidatesResponse | null;
+  error: string | null;
+  loading: boolean;
+  retry: () => void;
+}
+
+// One request per anchor, never refetched by the controls.
+// The previous result stays until its replacement arrives.
+export function useCandidates(anchor: string | null): CandidatesState {
+  const [state, setState] = useState<{ data: CandidatesResponse | null; error: string | null; settled: string | null }>({
+    data: null,
+    error: null,
+    settled: null,
+  });
+  const [attempt, setAttempt] = useState(0);
+  const current = useRef<string | null>(anchor);
+
+  useEffect(() => {
+    current.current = anchor;
+    if (anchor === null) return;
+    const controller = new AbortController();
+    getJson<CandidatesResponse>(`/api/candidates?anchor=${encodeURIComponent(anchor)}`, controller.signal).then(
+      (data) => {
+        if (isCurrentResponse(data.anchor_id, current.current)) setState({ data, error: null, settled: anchor });
+      },
+      (error: unknown) => {
+        if (isAbort(error) || current.current !== anchor) return;
+        setState((previous) => ({ data: previous.data, error: messageOf(error), settled: anchor }));
+      },
+    );
+    return () => controller.abort();
+  }, [anchor, attempt]);
+
+  const retry = useCallback(() => {
+    setState((previous) => ({ ...previous, error: null, settled: null }));
+    setAttempt((previous) => previous + 1);
+  }, []);
+
+  const loading = anchor !== null && state.settled !== anchor;
+  return { data: state.data, error: loading ? null : state.error, loading, retry };
+}
+
+export interface JsonState<T> {
+  data: T | null;
+  error: string | null;
+  loading: boolean;
+}
+
+const cache = new Map<string, unknown>();
+const CACHE_LIMIT = 400;
+let epoch = 0;
+const listeners = new Set<() => void>();
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+};
+const currentEpoch = () => epoch;
+
+// Answers for a url are kept, so stepping back to a card shows its inspector at once.
+// A cache clear bumps the epoch, which makes every mounted caller fetch again.
+export function useJson<T>(url: string | null): JsonState<T> {
+  const generation = useSyncExternalStore(subscribe, currentEpoch);
+  const [state, setState] = useState<{ url: string | null; epoch: number; data: T | null; error: string | null }>({
+    url: null,
+    epoch: -1,
+    data: null,
+    error: null,
+  });
+
+  useEffect(() => {
+    if (url === null || cache.has(url)) return;
+    const controller = new AbortController();
+    getJson<T>(url, controller.signal).then(
+      (data) => {
+        if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+        cache.set(url, data);
+        setState({ url, epoch: generation, data, error: null });
+      },
+      (error: unknown) => {
+        if (!isAbort(error)) setState({ url, epoch: generation, data: null, error: messageOf(error) });
+      },
+    );
+    return () => controller.abort();
+  }, [url, generation]);
+
+  if (url === null) return { data: null, error: null, loading: false };
+  if (cache.has(url)) return { data: cache.get(url) as T, error: null, loading: false };
+  if (state.url === url && state.epoch === generation) {
+    return { data: state.data, error: state.error, loading: state.error === null && state.data === null };
+  }
+  return { data: null, error: null, loading: true };
+}
+
+export function useDebounced<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return debounced;
+}
+
+export interface Size {
+  width: number;
+  height: number;
+}
+
+export function useSize(element: HTMLElement | null): Size {
+  const [size, setSize] = useState<Size>({ width: 0, height: 0 });
+  useEffect(() => {
+    if (element === null) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      setSize((previous) => (previous.width === width && previous.height === height ? previous : { width, height }));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+  return size;
+}
+
+export function clearJsonCache(): void {
+  cache.clear();
+  epoch += 1;
+  listeners.forEach((listener) => listener());
+}
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])';
+
+// Focuses the overlay on open, keeps Tab inside it, and gives focus back to whatever had it before.
+export function useFocusTrap(ref: RefObject<HTMLElement | null>): void {
+  useEffect(() => {
+    const overlay = ref.current;
+    if (overlay === null) return;
+    const opener = document.activeElement;
+    overlay.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const items = [...overlay.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || active === overlay)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      } else if (!overlay.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+    };
+  }, [ref]);
+}
+
+interface Listing {
+  key: string;
+  total: number | null;
+  pages: Map<number, Person[]>;
+  error: string | null;
+}
+
+const emptyListing = (key: string): Listing => ({ key, total: null, pages: new Map(), error: null });
+
+export interface PeopleListing {
+  total: number | null;
+  pages: ReadonlyMap<number, readonly Person[]>;
+  error: string | null;
+  // Fetches the pages holding items first to last, and `ahead` items beyond each end, that are not loaded yet.
+  ensure: (first: number, last: number, ahead?: number) => void;
+}
+
+// A listing for one query, loaded page by page.
+// A new query starts over, and its first page gives the total.
+export function usePeople(query: PeopleQuery, epoch = 0): PeopleListing {
+  const key = `${queryKey(query)}#${epoch}`;
+  const [state, setState] = useState<Listing>(() => emptyListing(""));
+  const inflight = useRef(new Set<number>());
+  const abort = useRef<AbortController | null>(null);
+  const latest = useRef({ key, query });
+  useEffect(() => {
+    latest.current = { key, query };
+  });
+
+  const fetchPage = useCallback((page: number, forKey: string, forQuery: PeopleQuery, signal: AbortSignal) => {
+    inflight.current.add(page);
+    getJson<PeoplePage>(peopleUrl(forQuery, page * PEOPLE_PAGE, PEOPLE_PAGE), signal)
+      .then(
+        (data) =>
+          setState((previous) => {
+            // An answer for a query that is no longer current belongs to nothing.
+            if (forKey !== latest.current.key) return previous;
+            const base = previous.key === forKey ? previous : emptyListing(forKey);
+            return { key: forKey, total: data.total, pages: new Map(base.pages).set(page, data.people), error: null };
+          }),
+        (error: unknown) => {
+          if (isAbort(error) || forKey !== latest.current.key) return;
+          setState((previous) => ({ ...(previous.key === forKey ? previous : emptyListing(forKey)), error: messageOf(error) }));
+        },
+      )
+      .finally(() => inflight.current.delete(page));
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    abort.current = controller;
+    inflight.current = new Set();
+    fetchPage(0, latest.current.key, latest.current.query, controller.signal);
+    return () => controller.abort();
+  }, [key, fetchPage]);
+
+  const current = state.key === key ? state : emptyListing(key);
+  const { total, pages } = current;
+  const ensure = useCallback(
+    (first: number, last: number, ahead = 0) => {
+      const controller = abort.current;
+      if (total === null || controller === null) return;
+      for (const page of missingPages(pagesForRange(first, last, total, ahead), pages, inflight.current)) {
+        fetchPage(page, latest.current.key, latest.current.query, controller.signal);
+      }
+    },
+    [total, pages, fetchPage],
+  );
+  return { total, pages, error: current.error, ensure };
+}
+
+// Polls a run's state until the caller passes null, and stops with the component.
+// A failed poll is reported and retried.
+export function useMergePolling(runId: string | null, onState: (run: MergeRun) => void): string | null {
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (runId === null) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    const tick = () => {
+      getJson<MergeRun>(`/api/merge/${encodeURIComponent(runId)}`, controller.signal).then(
+        (run) => {
+          if (!active) return;
+          setError(null);
+          onState(run);
+          if (run.state === "running") timer = setTimeout(tick, MERGE_POLL_MS);
+        },
+        (failure: unknown) => {
+          if (!active || isAbort(failure)) return;
+          setError(messageOf(failure));
+          timer = setTimeout(tick, MERGE_POLL_MS);
+        },
+      );
+    };
+    timer = setTimeout(tick, MERGE_POLL_MS);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [runId, onState]);
+  return error;
+}
