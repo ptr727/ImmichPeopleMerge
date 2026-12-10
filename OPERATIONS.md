@@ -143,6 +143,12 @@ Untrusted input is checked once, where it enters.
   An id that reaches an Immich route path or a SQL parameter passes `check_uuid()` first.
   `/img/asset` proxies only assets the face store holds, and the frontend route serves only files inside the static directory.
   A settings change is validated by the `Settings` model before it is written, and an Immich setting change against that setting's type and bounds.
+- **Text Immich users enter is untrusted display data**, such as person names, file names, and descriptions.
+  Immich can be multi-user, so such a string can come from another account.
+  Such text is rendered only as text, and never used as markup, a URL, or a path.
+  Person names are the only such text the tool reads today.
+  The frontend renders them only as React text and attribute values, with no raw HTML.
+  Its links and image URLs are built from ids and the configured Immich URL, never from a name.
 - **Image content Immich serves is untrusted**, since a photo can come from anyone.
   Pillow decodes previews to cut face crops, and `/img/asset` passes on only the image content types `DISPLAYABLE_TYPES` names.
 - **The Tier 2 corpus images are untrusted downloads.** `scripts/tier2_corpus.py` checks each against the SHA-256 in `tests/tier2/corpus.json`, on download and on every cache read.
@@ -151,7 +157,7 @@ The rest is trusted, so it is guarded only against a realistic mistake that woul
 
 - **Environment variables and the secret files they name** are set by whoever deploys the tool. A secret file wins over the plain variable, and an invalid `PEOPLEMERGE_PORT` stops startup with an error naming it.
 - **`settings.json`** is written by the tool and by hand. A hand edit is checked by the `Settings` model when read, and an unreadable file keeps the last good settings.
-- **Immich's API responses and database rows** come from the Immich the deployment points the tool at, other than the image content above. Their shape can change between Immich versions, so the client and the binary `COPY` reader refuse a shape they do not expect. The Status page's schema check names a missing table or column. Ids read from the database are cast from `uuid` columns.
+- **Immich's API responses and database rows are trusted for their shape and integrity**, other than the user-entered text and the image content above. They come from the Immich the deployment points the tool at. Their shape can change between Immich versions, so the client and the binary `COPY` reader refuse a shape they do not expect. The Status page's schema check names a missing table or column. Ids read from the database are cast from `uuid` columns.
 - **`state.db` and the face crop cache** are written only by the tool, from values checked where they entered. A cache key is built from a face store id, its crop plan, and a fixed crop size.
 - **Repository content**, including `tests/tier2/versions.json`, `tests/tier2/corpus.json`, and the arguments a developer passes to the scripts.
 
