@@ -256,7 +256,7 @@ export interface Marker {
 export function immichMarker(settings: FaceSettingsDocument | null): Marker {
   const setting = settings?.settings.find((entry) => entry.key === MAX_DISTANCE_KEY);
   const value = setting?.readable ? setting.value : null;
-  if (typeof value === "number" && Number.isFinite(value)) return { distance: value, label: `Immich setting ${value.toFixed(2)}` };
+  if (typeof value === "number") return { distance: value, label: `Immich setting ${value.toFixed(2)}` };
   return { distance: IMMICH_DEFAULT_DISTANCE, label: `Immich default ${IMMICH_DEFAULT_DISTANCE.toFixed(2)}` };
 }
 
