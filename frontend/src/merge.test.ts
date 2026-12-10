@@ -118,6 +118,12 @@ describe("mergeMode", () => {
     expect(mode.blocked).toContain("No API key is set");
   });
 
+  it("names the key problem first when the version check also fails", () => {
+    const mode = mergeMode(status(null, false, { in_range: false, merge_allowed: false }, "4.1.0"));
+    expect(mode.blocked).toContain("could not be read");
+    expect(mode.blocked).not.toContain("PEOPLEMERGE_ALLOW_UNTESTED_VERSION");
+  });
+
   it("still simulates when dry run is on and the permissions cannot be read", () => {
     const mode = mergeMode(status(null, true));
     expect(mode).toMatchObject({ dryRun: true, reason: "Dry run is on in Settings.", blocked: null });

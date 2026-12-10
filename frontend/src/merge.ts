@@ -53,10 +53,12 @@ export function untestedReason(version: string | null, check: Status["version_ch
 }
 
 // The server decides the mode at the start of a run from the same two inputs, so this only announces it in advance.
+export const keyUnknown = (status: Status): boolean => !status.key.present || status.key.permissions === null;
+
 export function mergeMode(status: Status): MergeModeInfo {
   const { permissions } = status.key;
   const settingsDryRun = status.settings.dry_run;
-  const unknown = !settingsDryRun && (!status.key.present || permissions === null);
+  const unknown = !settingsDryRun && keyUnknown(status);
   const dryRun = settingsDryRun || (!unknown && !grants(permissions, "person.merge"));
   let reason: string | null = null;
   if (settingsDryRun) reason = "Dry run is on in Settings.";
@@ -64,13 +66,13 @@ export function mergeMode(status: Status): MergeModeInfo {
   const check = status.version_check;
   const remedy = "Turn on Dry run in Settings to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.";
   let blocked: string | null = null;
-  if (!dryRun && !check.merge_allowed) {
-    blocked = untestedReason(status.immich.version, check, "merging is off", remedy);
-  } else if (unknown) {
+  if (unknown) {
     const cause = status.key.present
       ? "The API key's permissions could not be read, so whether it holds person.merge is unknown"
       : "No API key is set";
     blocked = `${cause}, so merging is off until that is resolved. Reload the status once it is, or turn on Dry run in Settings to simulate.`;
+  } else if (!dryRun && !check.merge_allowed) {
+    blocked = untestedReason(status.immich.version, check, "merging is off", remedy);
   }
   return { dryRun, reason, canAssignFaces: dryRun || permissions === null || grants(permissions, "face.update"), blocked };
 }

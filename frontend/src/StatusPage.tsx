@@ -1,4 +1,4 @@
-import { grants, type MergeModeInfo, mergeMode, untestedReason } from "./merge";
+import { grants, keyUnknown, type MergeModeInfo, mergeMode, untestedReason } from "./merge";
 import RecentMerges from "./RecentMerges";
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
@@ -53,7 +53,7 @@ function KeyCard({ status }: { status: Status }) {
   const { key, modes } = status;
   const settings = settingsMode(status);
   const mode = mergeMode(status);
-  const merge = mergeText(mode, !status.version_check.merge_allowed);
+  const merge = mergeText(mode, !status.version_check.merge_allowed && !keyUnknown(status));
   const check = status.version_check;
   const refused = settings.versionGated ? "live merging and settings changes are refused" : "live merging is refused";
   const remedy =
