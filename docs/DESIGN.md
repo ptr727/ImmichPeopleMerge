@@ -779,7 +779,8 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
   A histogram of best distances in 0.01 bins sits under the track, with a marker at the library's configured `machineLearning.facialRecognition.maxDistance`, labeled as the Immich setting.
   The value comes from the `/api/face-settings` document, which reads it with `GET /admin/config`.
   When that read fails, or the admin key cannot read the config, the marker sits at Immich's default 0.50 and is labeled as the default.
-  The marker is hidden while the read is pending, and is omitted only when it lies above the cap.
+  The marker is hidden while the read is pending, and the track extends down to it once the read settles.
+  It is omitted only when it lies above the cap.
   The slider, the chips, and the sort act on the held result only, in memoized steps: sort once per sort key, filter per control change.
 - **Defaults of the chips:** both kinds shown, "Unnamed only" on or off by the preset, "Hidden" on, and a minimum of 1 face.
   Hidden people are included and carry the hidden mark.
@@ -1223,7 +1224,7 @@ No `v4.0.0` tag existed yet.
   A field set by the file or the environment is locked, and a write that changes a locked field is refused with 400.
 - **`GET /admin/config/fields` (4.0 only)** needs `adminConfig.read` and returns an array.
   Each element holds the field's key, environment variable name, effective value, its sources lowest priority first, and `isEditable`.
-- **The `asset` and `system_metadata` reads** are identical at both tags (section 5).
+- **The `asset` read and the `system_metadata` table** are identical at both tags (section 5).
 
 ### Still to Verify
 
