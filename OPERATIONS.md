@@ -5,7 +5,8 @@ How this repository is run.
 ## Local Verification
 
 Run the Python checks, the frontend checks, and the browser specs below before every push, not only the checks for the files a change touches.
-CI runs the Python checks on every pull request, and the frontend checks and browser specs on one its path filter matches.
+CI runs the Python checks on every pull request.
+It runs the frontend checks and browser specs when a pull request touches a path the frontend job's filter names.
 
 In the repository root, the Python checks:
 
@@ -85,13 +86,9 @@ Never point a test or a review at a live Immich library, since the tool can merg
 
 ### Add a Tested Immich Version
 
-Add the version's entry to `tests/tier2/versions.json`, with its `tag` and the `reported` version its server reports.
-Copy the images and the machine learning model revision into it from that version's own `docker-compose.yml` at its tag.
-A release candidate reports the version it leads to, so `v4.0.0-rc.1` reports `4.0.0`.
-Add its matrix line to `.github/workflows/test-immich-tier2.yml`.
-`TESTED_LOWEST` and `TESTED_HIGHEST` in `src/immich_people_merge/tested_versions.py` mirror the lowest and highest `reported` value in `tests/tier2/versions.json`, and a test keeps them equal.
+The "Running the harness" list in `docs/DESIGN.md` section 8 names the files a new version's entry touches.
+Then run the whole Local Verification set, since tests pin the tested range, and run `scripts/tier2.py` against the new version.
 Update the tested versions and the range the README's Requirements section states.
-Run `scripts/tier2.py` against the new version before the change merges.
 
 ## Backup and Recovery
 
@@ -153,13 +150,14 @@ Each script and `frontend/e2e/run.sh` lists its options with `--help`.
 Each untrusted input below names the check it gets where it enters, or says it gets none.
 
 - **Every HTTP request to the app is untrusted.** The app has no login, so whoever reaches its port controls each request's path, query, headers, and body.
-  FastAPI and pydantic check each parameter and body against its declared type and bounds.
+  FastAPI and Pydantic check each parameter and body against its declared type and bounds.
   A person, face, or asset id in a request is looked up in the face store before it is used.
   An unknown one answers 404, or is skipped as gone in a merge, and is never sent to Immich.
   A person, face, asset, or owner id that reaches an Immich route path or a query against Immich's database passes `check_uuid()` first.
   A merge run id is read only as a decimal number.
   `/img/asset` proxies only assets the face store holds, and the frontend route serves only files inside the static directory.
-  A settings change is validated by the `Settings` model before it is written, and an Immich setting change against that setting's type and bounds.
+  A settings change is validated by the `Settings` model before it is written.
+  An Immich setting change is checked against that setting's type and bounds.
 - **Text Immich users enter is untrusted display data**, such as person names, file names, and descriptions.
   Immich can be multi-user, so such a string can come from another account.
   Such text is rendered only as text, and never used as markup, a URL, or a path.
@@ -167,10 +165,12 @@ Each untrusted input below names the check it gets where it enters, or says it g
   The frontend renders such text only as React text and attribute values, with no raw HTML.
   Its links and image URLs are built from ids and the configured Immich URL, never from a name.
 - **Image content Immich serves is untrusted**, since a photo can come from anyone.
-  Pillow decodes previews to cut face crops, and `/img/asset` passes on only the image content types `DISPLAYABLE_TYPES` names.
+  Pillow decodes previews to cut face crops, and a preview it cannot decode answers 502.
+  `/img/asset` passes on an image only when its content type is one `DISPLAYABLE_TYPES` lists.
 - **Upstream images and packages** that the build and the test harnesses pull are untrusted downloads.
   A package installed from `uv.lock` or `frontend/package-lock.json` is checked against the lockfile's hash.
   An image is pulled by its tag or digest, with no check of its own.
+  `frontend/e2e/run.sh` installs uv by version from PyPI, with no hash check.
 - **The Tier 2 corpus images are untrusted downloads.** `scripts/tier2_corpus.py` checks each against the SHA-256 in `tests/tier2/corpus.json`, on download and on every cache read.
 
 The rest is trusted, so it is guarded only against a realistic mistake that would fail silently or destructively.
