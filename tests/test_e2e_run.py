@@ -23,7 +23,7 @@ case "$1 $2" in
 "ps -a") echo "${FAKE_LEFT:-}" ;;
 "ps "*) echo "$FAKE_CONTAINER" ;;
 "network ls") echo "${FAKE_NETWORK_LEFT:-}" ;;
-"rm -f") [[ -z "${FAKE_RM_FAIL:-}" ]] || exit 1 ;;
+"rm -f" | "network rm") [[ -z "${FAKE_RM_FAIL:-}" ]] || exit 1 ;;
 "logs "*) echo "app: up" ;;
 "run --rm")
     touch "$FAKE_DIR/ready"
@@ -56,6 +56,15 @@ def test_a_refused_argument_exits_64(arguments: tuple[str, ...]) -> None:
     result = run_script(*arguments)
     assert result.returncode == 64
     assert "run.sh:" in result.stderr
+
+
+def wait_for(marker: Path) -> bool:
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        if marker.exists():
+            return True
+        time.sleep(0.05)
+    return marker.exists()
 
 
 def fake_env(tmp_path: Path, **extra: str) -> dict[str, str]:
@@ -100,6 +109,7 @@ def test_cleanup_attempts_every_removal_and_a_leftover_fails_the_run(tmp_path: P
     assert calls.count("rm -f") == 2
     assert "network rm ipm-e2e-" in calls
     assert "could not remove container" in result.stderr
+    assert "could not remove network" in result.stderr
     assert "ipm-e2e-1-2-small" in result.stdout
     assert "ipm-e2e-1-2\n" in result.stdout + "\n"
 
@@ -121,7 +131,7 @@ def test_a_child_that_ignores_term_is_killed_after_the_grace(tmp_path: Path) -> 
             "--no-large",
             "--no-merge",
             "--timeout",
-            "2",
+            "5",
             "--out",
             str(tmp_path / "out"),
         ],
@@ -133,6 +143,7 @@ def test_a_child_that_ignores_term_is_killed_after_the_grace(tmp_path: Path) -> 
         preexec_fn=default_signals,
     )
     try:
+        assert (tmp_path / "ready").exists() or wait_for(tmp_path / "ready")
         process.communicate(timeout=30)
         assert process.returncode in (137, -signal.SIGKILL)
         assert time.monotonic() - started < 15
@@ -144,18 +155,7 @@ def test_a_child_that_ignores_term_is_killed_after_the_grace(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
 def test_a_signal_cleans_up_then_ends_the_script_by_that_signal(sent: signal.Signals, tmp_path: Path) -> None:
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    docker = fake_bin / "docker"
-    docker.write_text(FAKE_DOCKER)
-    docker.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
-        "FAKE_DIR": str(tmp_path),
-        "FAKE_CONTAINER": "still-listed",
-        "E2E_RUN_BOUNDED": "1",
-    }
+    env = fake_env(tmp_path, E2E_RUN_BOUNDED="1")
     process = subprocess.Popen(
         ["bash", str(SCRIPT), "--no-build", "--no-large", "--no-merge", "--out", str(tmp_path / "out")],
         env=env,

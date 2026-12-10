@@ -124,6 +124,7 @@ docker_bound=30
 cleanup() {
     local status=$?
     trap - EXIT
+    trap "" INT TERM
     set +e
     if ((status == 64)); then
         status=1

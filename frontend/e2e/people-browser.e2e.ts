@@ -97,7 +97,7 @@ test("each card action opens the workbench on its preset, and the chips stay cha
 
   await page.getByRole("button", { name: "Change person" }).click();
   await expect(page.getByTestId("people-browser")).toBeVisible();
-  await page.getByLabel("Search").fill(anchor);
+  await searchFor(page, anchor);
   await (await personAction(page, anchor, "add")).click();
   await expect(page).toHaveURL(new RegExp(`anchor=${anchor}&mode=add`));
   await cards(page).first().waitFor();
@@ -118,11 +118,14 @@ test("Enter on a card adds faces, and U tags unknown faces", async ({ page }) =>
   expect((await chipState(page)).unnamedOnly).toBe("false");
 
   await page.getByRole("button", { name: "Change person" }).click();
+  await expect(page.getByTestId("people-browser")).toBeVisible();
   const person = await searchFor(page, anchor);
-  await person.focus();
-  await expect(person).toBeFocused();
-  await page.keyboard.press("u");
-  await expect(page).toHaveURL(new RegExp(`anchor=${anchor}&mode=unknown`));
+  await expect(async () => {
+    await person.focus();
+    await expect(person).toBeFocused({ timeout: 1000 });
+    await page.keyboard.press("u");
+    await expect(page).toHaveURL(new RegExp(`anchor=${anchor}&mode=unknown`), { timeout: 1000 });
+  }).toPass();
   await cards(page).first().waitFor();
   expect(await chipState(page)).toEqual({ unnamedOnly: "true", kind: "Both" });
 });
