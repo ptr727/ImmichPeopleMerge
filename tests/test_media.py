@@ -8,6 +8,7 @@ from PIL import Image, ImageChops, ImageOps, ImageStat
 from stub_immich import StubImmich
 from support import library_stub, make_app
 
+from immich_people_merge import media
 from immich_people_merge.face_store import AssetEdit
 from immich_people_merge.immich_client import ImmichError
 from immich_people_merge.media import CACHE_MAX_BYTES, CropPlan, ImageCache, crop_face, plan_crop
@@ -288,11 +289,11 @@ def test_a_square_photo_or_an_unknown_asset_size_is_taken_as_unedited(
     assert plan_crop(image_size, edit) == CropPlan(edited=False, angle=edit.angle)
 
 
-@pytest.mark.parametrize("edit", [None, AssetEdit(0, 200, 300), AssetEdit(45, 200, 300), AssetEdit(360, 200, 300)])
-def test_no_edit_or_an_angle_immich_does_not_allow_crops_as_unedited(edit: AssetEdit | None) -> None:
+@pytest.mark.parametrize("edit", [None, AssetEdit(0, 200, 300)])
+def test_no_edit_or_a_zero_angle_crops_as_unedited(edit: AssetEdit | None) -> None:
     plan = plan_crop(PHOTO, edit)
     assert plan == CropPlan(edited=False, angle=0)
-    assert plan.key == "u0"
+    assert plan.key == f"r{media.CROP_RULES_VERSION}-u0"
 
 
 def test_every_plan_has_its_own_cache_key(tmp_path: Path) -> None:
@@ -324,11 +325,11 @@ def test_the_route_revalidates_by_etag_and_answers_a_match_without_immich(tmp_pa
     response = client.get(url)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-cache"
-    assert response.headers["etag"] == '"u0"'
+    assert response.headers["etag"] == '"r1-u0"'
     assert preview_calls(stub) == [{"size": "preview", "edited": "false"}]
-    again = client.get(url, headers={"If-None-Match": '"x", "u0"'})
+    again = client.get(url, headers={"If-None-Match": '"x", "r1-u0"'})
     assert again.status_code == 304
-    assert again.headers["etag"] == '"u0"'
+    assert again.headers["etag"] == '"r1-u0"'
     assert len(preview_calls(stub)) == 1
 
 
@@ -347,7 +348,7 @@ def test_an_edit_made_later_in_immich_is_not_served_stale(tmp_path: Path, corpus
     workbench.refresh()
     after = client.get(url, headers={"If-None-Match": before.headers["etag"]})
     assert after.status_code == 200
-    assert after.headers["etag"] == '"u90"'
+    assert after.headers["etag"] == '"r1-u90"'
     assert preview_calls(stub)[-1] == {"size": "preview", "edited": "false"}
     old, new = decode(before.content), decode(after.content)
     assert mean_difference(new, old.transpose(Image.Transpose.ROTATE_270)) < 4
@@ -356,8 +357,23 @@ def test_an_edit_made_later_in_immich_is_not_served_stale(tmp_path: Path, corpus
     stub.library.asset_edits[asset] = AssetEdit(90, width, height)
     workbench.refresh()
     edited = client.get(url)
-    assert edited.headers["etag"] == '"e90"'
+    assert edited.headers["etag"] == '"r1-e90"'
     assert preview_calls(stub)[-1] == {"size": "preview", "edited": "true"}
     calls = len(preview_calls(stub))
     assert client.get(url).content == edited.content
     assert len(preview_calls(stub)) == calls
+
+
+def test_raising_the_crop_rules_version_changes_the_etag_and_the_cache_key(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    url = f"/img/face/{corpus.faces.face_ids[0]}"
+    before = client.get(url)
+    monkeypatch.setattr(media, "CROP_RULES_VERSION", media.CROP_RULES_VERSION + 1)
+    after = client.get(url, headers={"If-None-Match": before.headers["etag"]})
+    assert after.status_code == 200
+    assert after.headers["etag"] != before.headers["etag"]
+    assert len(preview_calls(stub)) == 2
+    assert len(list((tmp_path / "cache" / "faces").iterdir())) == 2

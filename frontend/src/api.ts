@@ -1,4 +1,5 @@
-// Raised when the crop rules change, since a browser holding a crop served as immutable never asks for it again.
+// Gets past the face crops 0.1 served as immutable, and is never raised again.
+// A later crop-rule change raises the server's CROP_RULES_VERSION instead.
 export const FACE_CROP_VERSION = 2;
 
 export const faceUrl = (faceId: string, size: 160 | 320): string =>

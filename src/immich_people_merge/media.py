@@ -20,6 +20,8 @@ NEUTRAL_GRAY = (128, 128, 128)
 JPEG_QUALITY = 85
 EVICT_TO_FRACTION = 0.9
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# Raised whenever the crop rules change, so no cached crop or browser revalidation outlives the rules that made it.
+CROP_RULES_VERSION = 1
 # The transpose that turns an image clockwise by each quarter turn, as Immich turns a rotate edit.
 _CLOCKWISE = {
     90: Image.Transpose.ROTATE_270,
@@ -45,8 +47,8 @@ class CropPlan:
 
     @property
     def key(self) -> str:
-        """A cache key part that changes whenever the crop would, such as after an edit made later in Immich."""
-        return f"{'e' if self.edited else 'u'}{self.angle}"
+        """A cache key part that changes whenever the crop would: after an edit made later in Immich, or new rules."""
+        return f"r{CROP_RULES_VERSION}-{'e' if self.edited else 'u'}{self.angle}"
 
 
 def plan_crop(image_size: tuple[int, int], edit: AssetEdit | None) -> CropPlan:
@@ -56,7 +58,7 @@ def plan_crop(image_size: tuple[int, int], edit: AssetEdit | None) -> CropPlan:
     edit has a box in the edited preview. A 90 or 270 degree edit swaps the preview's width and height. So on a
     photo that is not square, an edited-space box has the orientation of the asset's size after the edit. No
     stored field tells the two spaces apart for a 180 degree edit, so such a box is taken as unedited, as Immich
-    itself assumes. Any angle Immich does not allow counts as no edit.
+    itself assumes.
     """
     if edit is None or edit.angle not in _CLOCKWISE:
         return CropPlan(edited=False, angle=0)

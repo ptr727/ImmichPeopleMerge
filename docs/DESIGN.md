@@ -345,7 +345,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    - server version and features, current user, and key permissions (`GET /api-keys/me`),
    - `POST /people/merge`,
    - `PUT /faces/{personId}` to put a loose face on a person,
-   - asset images (`GET /assets/{id}/thumbnail` with `size` and `edited=false`, and `GET /assets/{id}/original` where `fullsize` redirects to it),
+   - asset images (`GET /assets/{id}/thumbnail` with `size` and `edited`, and `GET /assets/{id}/original` where `fullsize` redirects to it),
    - `GET /admin/config`, `PUT /admin/config`, `GET /admin/config/defaults`, and in 4.0 `GET /admin/config/fields`,
    - `GET /users/me/preferences` and `PUT /users/me/preferences`,
    - `GET /queues`.
@@ -537,16 +537,18 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   No stored field tells this case apart either.
   A square photo, or an asset with no recorded size, is taken as pre-edit too.
   The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
+  Only rotate edits are read, so a box detected after a crop edit is cut from the uncropped preview, off the face, tracked in #85.
   The verify views show the unedited preview, so a box detected after an edit lands off the face there.
   Showing them upright on a rotate-edited asset is tracked in #84.
   These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
 - The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
-  It sits in a size-bounded disk cache under `/cache/faces`, keyed by face id, size, and the preview and angle the crop used.
+  It sits in a size-bounded disk cache under `/cache/faces`.
+  Its key names the face id, the size, the crop rules version, and the preview and angle the crop used.
   So an edit made later in Immich, read at the next assignments read, gets a new cache entry rather than the old crop.
-  The frontend's face URL carries a crop version, `v` in `frontend/src/api.ts`, which the server ignores.
-  The 0.1 releases served the face URL as immutable for a year.
-  So only a raised `v` makes a browser that holds such a crop fetch the changed one.
-  Responses carry `Cache-Control: no-cache` and an `ETag` naming the preview and angle.
+  The frontend's face URL carries `v` from `frontend/src/api.ts`, which the server ignores.
+  It exists once, to get past the crops the 0.1 releases served as immutable for a year.
+  A later change to the crop rules raises `CROP_RULES_VERSION` in `media` instead, which both the ETag and the cache key carry.
+  Responses carry `Cache-Control: no-cache` and an `ETag` naming the crop rules version, the preview, and the angle.
   A request whose `If-None-Match` matches that tag answers 304 with no Immich call.
   The cache is 2 GiB by default and writes atomically.
   Once over the bound it evicts the oldest entries by mtime down to 90 percent.
@@ -1244,8 +1246,9 @@ No `v4.0.0` tag existed yet.
   The API sets no maximum on the number of ids, so the chunk size is the tool's own choice.
   A merge never writes the target's `faceAssetId`, so merging into a named person keeps its feature photo.
   It copies a source's name and birth date only where the target has none.
-- **`GET /assets/{id}/thumbnail?size=thumbnail|preview|fullsize&edited=false`** needs `asset.view`.
-  `edited` defaults to false and returns the unedited image, so the stored face boxes map onto it by plain scaling.
+- **`GET /assets/{id}/thumbnail?size=thumbnail|preview|fullsize&edited=true|false`** needs `asset.view`.
+  `edited` defaults to false and returns the unedited image, and true returns the image with the asset's edits applied.
+  Which of the two a face box maps onto by scaling depends on the asset's rotate edit (section 5 Images).
   `fullsize` may answer with a redirect to `/assets/{id}/original`, which needs `asset.download`.
   An unknown asset answers 400.
 - **`PUT /faces/{personId}` needs `face.update`** and returns the person's DTO.
