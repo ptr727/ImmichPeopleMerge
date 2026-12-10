@@ -30,6 +30,7 @@ from immich_people_merge.immich_schema import (
     FACES_COPY_SQL,
     FACES_COUNT_SQL,
     PEOPLE_SQL,
+    PERSON_FACES_SQL,
     ROTATE_EDITS_SQL,
 )
 
@@ -334,6 +335,19 @@ class PostgresSource:
         owner = self._owner_id(lambda: None)
         with self._connect() as conn, conn.cursor() as cur, cur.copy(FACES_BY_ID_COPY_SQL, (owner, ids)) as copy:
             return read_faces(copy, len(ids), lambda: None)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> dict[str, list[str]]:
+        """Every face of each named person that Immich has not deleted, whether or not it is a store face.
+
+        A hidden face, a face on an archived or trashed asset, and a face with no embedding are all included.
+        """
+        ids = [check_uuid(person_id, "a person id") for person_id in person_ids]
+        owner = self._owner_id(lambda: None)
+        faces: dict[str, list[str]] = {person_id: [] for person_id in ids}
+        with self._connect() as conn:
+            for group, face in conn.execute(PERSON_FACES_SQL, (owner, ids)).fetchall():
+                faces[str(group)].append(str(face))
+        return faces
 
     def load_assignments(self) -> AssignmentSnapshot:
         """The owner's people, the person of every store face, None for a loose one, and the rotate-edited assets."""
