@@ -8,13 +8,13 @@ import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
 import MergeBanner from "./MergeBanner";
-import MergeDialog from "./MergeDialog";
+import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
 import { mergeMode, pruneMerged } from "./merge";
 import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { clearJsonCache, useCandidates, useJson, useLocationChange, useSize, useStore, type RefreshResult } from "./hooks";
+import { clearJsonCache, personLabel, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -68,6 +68,9 @@ const emptySelection = (owner: CandidatesResponse | null): Selection => ({
   rangeBase: null,
 });
 
+// Every selection edit outside a Shift range drops the range's base, so the next range adds to the edited selection.
+const withSelected = (base: Selection, selected: Set<string>): Selection => ({ ...base, selected, rangeBase: null });
+
 // What a finished run leaves of the selection, applied to the first result that follows it.
 interface Carry {
   anchorId: string;
@@ -94,10 +97,14 @@ interface RunEnd {
   banner: Banner | null;
 }
 
-type Dialog = { kind: "confirm" } | { kind: "run"; run: MergeRun; readOnly: boolean };
+// The confirmation keeps the target, the candidates, and the view it opened with, so a result that arrives behind it cannot change what it sends,
+// or hide the ids a stopped run leaves selected.
+type ConfirmTarget = Pick<ConfirmInfo, "anchorId" | "chosen" | "hiddenSelected"> & { view: View };
+type Dialog = { kind: "confirm"; target: ConfirmTarget } | { kind: "run"; run: MergeRun; readOnly: boolean };
+const targetIds = (target: ConfirmTarget): Set<string> => new Set([...target.chosen, ...target.hiddenSelected].map((candidate) => candidate.id));
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
-const nameOf = (person: Person | null): string => (person ? person.name || "Unnamed" : "...");
+const nameOf = (person: Person | null): string => (person ? personName(person) : "...");
 
 export function readRoute(): { anchor: string | null; mode: OpenMode } {
   const params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
@@ -159,8 +166,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const data = fetched.data;
   // The header follows the URL, and everything tied to the grid follows the result that the grid shows.
   const resultAnchor = data?.anchor_id ?? null;
-  const pending = useJson<Person>(`/api/people/${encodeURIComponent(anchorId)}`).data;
-  const anchor = useJson<Person>(resultAnchor ? `/api/people/${encodeURIComponent(resultAnchor)}` : null).data;
+  const pending = usePerson(anchorId);
+  const anchor = usePerson(resultAnchor);
   const mismatch = data !== null && anchorId !== resultAnchor;
   const externalUrl = status?.immich.external_url ?? null;
 
@@ -201,6 +208,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const marker = useMemo(() => (faceSettings.loading ? null : immichMarker(faceSettings.data)), [faceSettings.loading, faceSettings.data]);
   const bounds = useMemo(() => (data ? sliderBounds(data.candidates, data.cap, marker?.distance ?? null) : EMPTY_BOUNDS), [data, marker]);
   const sliderValue = data && override?.owner === data ? override.value : bounds.initial;
+  const view = useMemo<View>(() => ({ slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort }), [sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort]);
   // A new result starts clean, except right after a run, when the failed and unattempted ids stay selected.
   const seeded = useMemo<Selection>(() => {
     if (data === null || carry === null || carry.owner !== data) return emptySelection(data);
@@ -308,11 +316,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     (row: Extract<Row, { type: "band" }>) => {
       const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
       const all = ids.length > 0 && ids.every((id) => scoped.selected.has(id));
-      update((base) => ({
-        ...base,
-        selected: all ? withoutIds(base.selected, ids) : withIds(base.selected, ids),
-        rangeBase: null,
-      }));
+      update((base) => withSelected(base, all ? withoutIds(base.selected, ids) : withIds(base.selected, ids)));
     },
     [visible, scoped.dismissed, scoped.selected, update],
   );
@@ -325,7 +329,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
         const dismissed = new Set(base.dismissed);
         if (dismissed.delete(candidate.id)) return { ...base, dismissed, rangeBase: null };
         dismissed.add(candidate.id);
-        return { ...base, dismissed, selected: withoutIds(base.selected, [candidate.id]), rangeBase: null };
+        return { ...withSelected(base, withoutIds(base.selected, [candidate.id])), dismissed };
       });
     },
     [visible, update],
@@ -391,9 +395,13 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
 
   const mergeInfo = status ? mergeMode(status) : null;
   const canMerge = counts.visible.length > 0 && mergeInfo !== null;
+  // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.
   const openConfirm = useCallback(() => {
-    if (canMerge) setDialog({ kind: "confirm" });
-  }, [canMerge]);
+    if (!canMerge || data === null) return;
+    const shown = new Set(visible.map((candidate) => candidate.id));
+    const hiddenSelected = data.candidates.filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id));
+    setDialog({ kind: "confirm", target: { anchorId: data.anchor_id, chosen: counts.visible, hiddenSelected, view } });
+  }, [canMerge, data, visible, scoped.selected, counts.visible, view]);
 
   // A run that is still going when the page loads gets its progress view back, whatever anchor is open.
   useEffect(() => {
@@ -407,25 +415,31 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   }, []);
 
   const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
-  const confirmInfo = useMemo(() => {
-    if (dialog?.kind !== "confirm" || mergeInfo === null) return null;
-    const shown = new Set(visible.map((candidate) => candidate.id));
-    return {
-      anchorId: resultAnchor ?? anchorId,
-      anchorName,
-      anchorFaces: anchor?.face_count ?? null,
-      anchorFace: anchor?.thumbnail_face_id ?? null,
-      chosen: counts.visible,
-      hiddenSelected: (data?.candidates ?? []).filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id)),
-      mode: mergeInfo,
-    };
-  }, [dialog, mergeInfo, visible, resultAnchor, anchorId, anchorName, anchor, counts.visible, data, scoped.selected]);
+  // A run started from the confirmation reports on the candidates it held, which a result that arrived behind it may not list.
+  const confirmLookup = useMemo(
+    () => (dialog?.kind === "confirm" ? new Map([...dialog.target.chosen, ...dialog.target.hiddenSelected].map((candidate) => [candidate.id, candidate])) : NO_LOOKUP),
+    [dialog],
+  );
+  const confirmTarget = dialog?.kind === "confirm" ? dialog.target : null;
+  const confirmAnchor = usePerson(confirmTarget?.anchorId ?? null);
+  const confirmInfo: ConfirmInfo | null =
+    confirmTarget === null || mergeInfo === null
+      ? null
+      : {
+          ...confirmTarget,
+          anchorName: personLabel(confirmAnchor, confirmTarget.anchorId),
+          anchorFaces: confirmAnchor?.face_count ?? null,
+          anchorFace: confirmAnchor?.thumbnail_face_id ?? null,
+          mode: mergeInfo,
+        };
 
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
-  const afterRun = (run: MergeRun) => {
-    const kept = pruneMerged(scoped.selected, run);
-    update((base) => ({ ...base, selected: pruneMerged(base.selected, run), rangeBase: null }));
-    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+  // A run keeps only ids chosen for its own anchor: its confirmation's, which a result that arrived behind it no longer holds,
+  // or else the selection on screen when that selection was made on the run's anchor.
+  const afterRun = (run: MergeRun, selected: ReadonlySet<string>, keptView: View) => {
+    const kept = pruneMerged(selected, run);
+    update((base) => withSelected(base, pruneMerged(base.selected, run)));
+    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: keptView });
     setBanner({ anchorId, run, note: null });
     if (run.mode === "live") onMerged();
     void refresh().then(({ status: store, error: problem }) => {
@@ -435,14 +449,31 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       retry();
     });
   };
+  // A selection belongs to the result it was made on, so the confirmation's selection is kept only when its anchor is the open one.
   const notReadyBeforeRun = () => {
-    setCarry({ anchorId, ids: scoped.selected, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
-    setBanner({ anchorId, run: null, note: "The merge did not start because the face store was not ready, so nothing was merged. The selection is kept." });
+    const target = dialog?.kind === "confirm" ? dialog.target : null;
+    const keep = target !== null && target.anchorId === anchorId;
+    if (keep) {
+      const ids = targetIds(target);
+      setCarry({ anchorId, ids, base: data, owner: null, view: target.view });
+      // The carry restores the selection after a store reload; without one, a result for the anchor that arrived behind the confirmation gets it back here.
+      if (data !== null && data.anchor_id === target.anchorId) {
+        const present = new Set(data.candidates.map((candidate) => candidate.id));
+        update((base) => withSelected(base, new Set([...ids].filter((id) => present.has(id)))));
+        setOverride({ owner: data, value: target.view.slider });
+      }
+    }
+    const note = "The merge did not start because the face store was not ready, so nothing was merged.";
+    setBanner({ anchorId, run: null, note: keep ? `${note} The selection is kept.` : note });
     recheck();
   };
   const closeDialog = (finished: MergeRun | null) => {
     setDialog(null);
-    if (finished !== null) afterRun(finished);
+    if (finished === null) return;
+    const ownRun = dialog?.kind === "confirm" && dialog.target.anchorId === finished.anchor_id;
+    const onScreen = data?.anchor_id === finished.anchor_id ? scoped.selected : new Set<string>();
+    if (ownRun) afterRun(finished, targetIds(dialog.target), dialog.target.view);
+    else afterRun(finished, onScreen, view);
   };
 
   useEffect(() => {
@@ -482,7 +513,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       }
       if (event.key === "Escape") {
         // Esc clears the selection first, and with nothing selected it goes back to the people browser.
-        if (scoped.selected.size > 0) update((base) => ({ ...base, selected: new Set(), rangeBase: null }));
+        if (scoped.selected.size > 0) update((base) => withSelected(base, new Set()));
         else onChangePerson();
         return;
       }
@@ -516,7 +547,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           const row = rows.find((candidate) => candidate.type === "band" && candidate.first === band.first);
           if (row?.type === "band") {
             const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
-            update((base) => ({ ...base, selected: withIds(base.selected, ids) }));
+            update((base) => withSelected(base, withIds(base.selected, ids)));
           }
         }
       } else if (key === "x" || key === "X") {
@@ -650,7 +681,6 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           {banner.run !== null && (
             <MergeBanner
               run={banner.run}
-              anchorName={anchorName}
               onReport={() => banner.run !== null && setDialog({ kind: "run", run: banner.run, readOnly: true })}
               onDismiss={() => setBanner(null)}
             />
@@ -821,7 +851,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           confirm={dialog.kind === "confirm" ? confirmInfo : null}
           initialRun={dialog.kind === "run" ? dialog.run : null}
           readOnly={dialog.kind === "run" && dialog.readOnly}
-          lookup={lookup}
+          lookup={dialog.kind === "confirm" ? confirmLookup : lookup}
           onClose={closeDialog}
           onNotReady={notReadyBeforeRun}
         />

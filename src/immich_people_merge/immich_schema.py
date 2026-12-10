@@ -81,6 +81,11 @@ ASSIGNMENTS_SQL: LiteralString = (
     ' LEFT JOIN person ON person."personGroupId" = asset_face."personGroupId"'
     ' AND person."ownerId" = asset_face."ownerId" ' + _VISIBLE_WHERE + ' AND asset_face."ownerId" = %s'
 )
+PERSON_FACES_SQL: LiteralString = (
+    'SELECT "personGroupId"::text, id::text FROM asset_face '
+    'WHERE "deletedAt" IS NULL AND "ownerId" = %s AND "personGroupId" = ANY(%s::uuid[]) '
+    'ORDER BY "personGroupId", id'
+)
 PEOPLE_SQL: LiteralString = (
     'SELECT "personGroupId"::text, name, "isHidden", "faceAssetId"::text FROM person WHERE "ownerId" = %s'
 )

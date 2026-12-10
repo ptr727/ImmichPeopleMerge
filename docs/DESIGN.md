@@ -264,7 +264,7 @@ One container, one process.
 | --- | --- | --- |
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
-| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. It also holds the face, count, assignment, and people queries that `postgres_source` runs, all scoped to one owner. |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks at startup that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. |
 | `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Every id put in a path is checked as a UUID first. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
@@ -400,6 +400,7 @@ The recognition distance shown as a marker on the slider comes from `GET /admin/
 
 Faces are read with the filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
 A face is read when `asset_face."deletedAt"` is null, `asset_face."isVisible"` is true, `asset.visibility` is `timeline`, and `asset."deletedAt"` is null.
+The merge journal's read of each merged person's faces is the one exception, and it reads every face whose `asset_face."deletedAt"` is null.
 `isVisible` is false only for a face outside an edited photo's crop.
 
 The status counts are faces, people, named people, and loose faces.
@@ -857,6 +858,7 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
   Escape clears the whole selection, and a further Escape returns to the people browser.
 - **Everything tied to the anchor follows the result on screen.**
   The merge target, the inspector's anchor, and the anchor faces come from the anchor of the held result.
+  An open confirmation keeps the target and the candidates it opened with, so a result that arrives behind it changes neither.
   Only the header's name follows the URL.
   While another anchor loads or fails, a notice names both anchors.
   A URL with no anchor shows the people browser, not the previous grid.
@@ -993,7 +995,8 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    The anchor's own result must be present and successful before anything else is trusted.
    Otherwise the run stops and the chunk's ids are recorded as failed and unverified.
    Every other id must report success.
-   A re-read of assignments must then show every face the journal recorded for the chunk's people on the anchor and those people gone.
+   A re-read of assignments must then show every store face the journal recorded for the chunk's people on the anchor and those people gone.
+   The faces outside the store are recorded for undo but are not verified.
    A mismatch stops the run after the per-id detail is recorded.
    A dry run skips the re-read verification, since nothing moved, and keeps the anchor check, which only reads.
    When Immich cannot be reached during a chunk, the re-read decides which of its ids merged, so the record never guesses.
@@ -1021,6 +1024,7 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    After a live run it also removes merged ids from the selection, which keeps failed and not-attempted ids selected.
    A dry run moved nothing, so it keeps the whole selection.
    A banner above the grid then states the result ("Merged 37 people and 12 faces into the anchor", "Simulated: ...", or "Merge stopped: 50 of 120 people merged"), with "View report" and a dismiss button.
+   A completed or simulated result names the anchor the run recorded, even when a reattached run ends while another anchor is open.
    A partial, failed, stopped, or interrupted outcome uses the attention style, and the banner stays until it is dismissed or the anchor changes.
    The Status page lists the ten newest runs from `GET /api/merges?limit=10` with time, anchor, mode, outcome, and counts, and a click opens that report read-only.
    The journal records the outcome, which is the first rule that applies:
