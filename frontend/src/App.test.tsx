@@ -65,6 +65,21 @@ describe("Status page", () => {
     await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
     expect(screen.queryByText(/only simulated/)).toBeNull();
     expect(screen.getAllByText(/Immich 9\.9\.9 is outside the range this release was tested on/).length).toBe(1);
+    expect(screen.queryByText(/outside the tested range/)).toBeNull();
+  });
+
+  it("keeps the dry-run badge and the version note when dry run is on and the version is untested", async () => {
+    window.location.hash = "#/status";
+    const gated: Status = {
+      ...status,
+      immich: { ...status.immich, version: "9.9.9" },
+      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Immich 9\.9\.9 is outside the tested range/)).toBeTruthy());
+    expect(screen.queryByText("Merge refused")).toBeNull();
+    expect(screen.getByText(/Dry run is on in Settings/)).toBeTruthy();
   });
 
   it("names a refused full-access key and an unreadable version", async () => {
