@@ -87,7 +87,7 @@ interface View {
   sort: SortKey;
 }
 
-type Banner = { anchorId: string; run: MergeRun; note: string | null };
+type Banner = { anchorId: string; run: MergeRun | null; note: string | null };
 
 interface RunEnd {
   carry: Carry | null;
@@ -435,6 +435,11 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       retry();
     });
   };
+  const notReadyBeforeRun = () => {
+    setCarry({ anchorId, ids: scoped.selected, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+    setBanner({ anchorId, run: null, note: "The merge did not start because the face store was not ready, so nothing was merged. The selection is kept." });
+    recheck();
+  };
   const closeDialog = (finished: MergeRun | null) => {
     setDialog(null);
     if (finished !== null) afterRun(finished);
@@ -642,10 +647,22 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       </div>
       {banner !== null && (
         <>
-          <MergeBanner run={banner.run} anchorName={anchorName} onReport={() => setDialog({ kind: "run", run: banner.run, readOnly: true })} onDismiss={() => setBanner(null)} />
+          {banner.run !== null && (
+            <MergeBanner
+              run={banner.run}
+              anchorName={anchorName}
+              onReport={() => banner.run !== null && setDialog({ kind: "run", run: banner.run, readOnly: true })}
+              onDismiss={() => setBanner(null)}
+            />
+          )}
           {banner.note !== null && (
-            <p role="alert" className="border-b border-line bg-bad-bg px-3 py-1.5 text-sm text-bad-fg">
-              {banner.note}
+            <p role="alert" className="flex items-center gap-3 border-b border-line bg-bad-bg px-3 py-1.5 text-sm text-bad-fg" data-testid="merge-note">
+              <span className="flex-1">{banner.note}</span>
+              {banner.run === null && (
+                <button type="button" onClick={() => setBanner(null)} className="rounded bg-raised px-2.5 py-1 font-medium text-fg hover:bg-line focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none">
+                  Dismiss
+                </button>
+              )}
             </p>
           )}
         </>
@@ -806,7 +823,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           readOnly={dialog.kind === "run" && dialog.readOnly}
           lookup={lookup}
           onClose={closeDialog}
-          onNotReady={recheck}
+          onNotReady={notReadyBeforeRun}
         />
       )}
     </div>

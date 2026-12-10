@@ -219,11 +219,22 @@ test.describe("merge flow on the dry-run stub", () => {
     expect(searches).toBeGreaterThan(0);
   });
 
-  test("a merge refused with 503 while a re-read reloads the store shows the store panel, and the workbench comes back once the store is ready", async ({ page }) => {
+  test("a merge refused with 503 while a re-read reloads the store shows the store panel, and keeps the selection and the view once the store is ready", async ({ page }) => {
     const anchor = await firstPersonId(SMALL);
+    const chosen = (await candidatesOf(SMALL, anchor)).filter((candidate) => candidate.kind === "person" && !candidate.name && !candidate.is_hidden && candidate.face_count >= 2).slice(0, 2);
+    expect(chosen.length).toBe(2);
     await openAll(page, SMALL, anchor);
-    const { people: chosen } = await choose(SMALL, anchor, 1, 0);
-    await selectCards(page, chosen.map((candidate) => candidate.id));
+    const slider = await page.getByTestId("slider-value").textContent();
+    const unnamedOnly = page.getByRole("button", { name: "Unnamed only" });
+    const hidden = page.getByRole("button", { name: "Hidden", exact: true });
+    const minFaces = page.getByRole("spinbutton", { name: "Min faces" });
+    const sort = page.getByRole("combobox", { name: "Sort" });
+    await unnamedOnly.click();
+    await hidden.click();
+    await minFaces.fill("2");
+    await sort.selectOption("faces");
+    for (const candidate of chosen) await revealAndSelect(page, candidate.id);
+    await expect(page.getByTestId("selected-count")).toHaveText("2 selected");
     await page.keyboard.press("m");
 
     let reloading = true;
@@ -237,6 +248,17 @@ test.describe("merge flow on the dry-run stub", () => {
     await expect(page.getByTestId("store-panel")).toBeHidden({ timeout: 10_000 });
     await expect(cards(page).first()).toBeVisible();
     await expect(page.getByTestId("candidates-error")).toHaveCount(0);
+
+    await expect(page.getByTestId("merge-note")).toContainText("nothing was merged");
+    await expect(page.getByTestId("selected-count")).toHaveText("2 selected");
+    for (const candidate of chosen) await expect(page.locator(`[data-candidate-id="${candidate.id}"]`)).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("slider-value")).toHaveText(slider ?? "");
+    await expect(unnamedOnly).toHaveAttribute("aria-pressed", "false");
+    await expect(hidden).toHaveAttribute("aria-pressed", "false");
+    await expect(minFaces).toHaveValue("2");
+    await expect(sort).toHaveValue("faces");
+    await page.getByTestId("merge-note").getByRole("button", { name: "Dismiss" }).click();
+    await expect(page.getByTestId("merge-note")).toHaveCount(0);
   });
 
   test("Esc clears the selection first, and with nothing selected returns to the people browser", async ({ page }) => {
