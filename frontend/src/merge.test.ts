@@ -99,6 +99,12 @@ describe("mergeMode", () => {
     expect(mode.reason).toBe("The API key lacks person.merge.");
   });
 
+  it("reports unreadable permissions as unknown rather than missing", () => {
+    const mode = mergeMode(status(null));
+    expect(mode.reason).toContain("could not be read");
+    expect(mode.reason).not.toContain("lacks");
+  });
+
   it("blocks a live merge on an untested version and names the version, the range, and the override", () => {
     const untested = { in_range: false, merge_allowed: false };
     const mode = mergeMode(status(["person.merge"], false, untested, "4.1.0"));

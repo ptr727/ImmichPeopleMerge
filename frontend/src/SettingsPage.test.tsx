@@ -84,7 +84,7 @@ function stub(doc: FaceSettingsDocument, handlers: Record<string, Handler> = {},
     else if (key === "GET /api/status") result = { body: status };
     else result = { status: 404, body: { detail: `unexpected ${key}` } };
     const code = result.status ?? 200;
-    return Promise.resolve({ ok: code < 400, status: code, json: () => Promise.resolve(result.body) });
+    return Promise.resolve({ ok: code < 400, status: code, json: () => Promise.resolve(result.body), text: () => Promise.resolve(JSON.stringify(result.body)) });
   });
   vi.stubGlobal("fetch", fetchMock);
   return calls;
@@ -170,6 +170,20 @@ describe("Settings page", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Setting changed since preview.");
     expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+  });
+
+  it("shows the field messages of a 422 from preview", async () => {
+    stub(document_(), {
+      "POST /api/face-settings/preview": () => ({
+        status: 422,
+        body: { detail: [{ msg: "Input should be less than or equal to 20" }, { msg: "Value is not a valid integer" }] },
+      }),
+    });
+    openSettings();
+    fireEvent.change(await screen.findByLabelText("New value"), { target: { value: "99" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview change" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Input should be less than or equal to 20; Value is not a valid integer");
   });
 
   it("warns about a running queue only when recognition_running is true", async () => {
