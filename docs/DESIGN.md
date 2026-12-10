@@ -915,7 +915,8 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    This is the recovery record and the basis for future undo.
    `results_json` holds what the run has done so far.
    It is rewritten before and after every chunk, listing the ids about to be sent as in flight.
-   A face group is rewritten before each face request, listing only the faces whose requests have started as in flight.
+   A face group is rewritten before its first face request and after its re-read, listing every face in the group as in flight.
+   A crash may then name a face that was never sent as in flight, but never names a sent face as unsent.
    So a crash leaves a true record of what may have reached Immich.
    At the end the run sets `outcome` and `finished_at`.
    At startup every row still without an outcome is set to `interrupted`.
