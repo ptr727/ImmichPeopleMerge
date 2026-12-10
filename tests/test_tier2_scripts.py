@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from support import default_sigint
+from support import default_signals
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -44,21 +44,31 @@ from immich_people_merge import interrupt
 
 marker = Path(sys.argv[1])
 
-def up(_self):
+def block(seconds):
     print("ready", flush=True)
-    time.sleep(60)
+    time.sleep(seconds)
+
+def up(_self):
+    {up}
+
+def down(_self):
+    {down}
 
 tier2.Stack.up = up
-tier2.Stack.down = lambda _self: marker.write_text("down")
+tier2.Stack.down = down
 tier2_corpus.load_manifest = lambda *_args: tier2_corpus.Corpus({{}}, ())
 tier2_corpus.fetch_all = lambda *_args: {{}}
 version = next(iter(tier2.load_versions()))
 entry = lambda: tier2.main(["--min-faces", "1", "--version", version])
 sys.exit(interrupt.run_interruptible(entry, "tier2", (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)))
 """
+SIGNAL_IN_RUN = TIER2_DRIVER.format(scripts=str(SCRIPTS), up="block(60)", down='marker.write_text("down")')
+SIGNAL_IN_TEARDOWN = TIER2_DRIVER.format(
+    scripts=str(SCRIPTS), up='raise tier2.HarnessError("stopped early")', down="block(1.5)"
+)
 
 
-def signal_driver(code: str, argument: Path, sent: signal.Signals) -> tuple[int, str]:
+def signal_driver(code: str, argument: Path, sent: signal.Signals) -> tuple[int, str, str]:
     """Run the driver with default signal dispositions, wait for it to say ready, signal it, and return its end."""
     process = subprocess.Popen(
         [sys.executable, "-c", code, str(argument)],
@@ -66,7 +76,7 @@ def signal_driver(code: str, argument: Path, sent: signal.Signals) -> tuple[int,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-        preexec_fn=default_sigint,
+        preexec_fn=default_signals,
     )
     try:
         assert process.stdout is not None
@@ -75,8 +85,8 @@ def signal_driver(code: str, argument: Path, sent: signal.Signals) -> tuple[int,
             assert line or process.poll() is None, (seen, process.communicate())
             seen.append(line)
         process.send_signal(sent)
-        _, errors = process.communicate(timeout=30)
-        return process.returncode, errors
+        output, errors = process.communicate(timeout=30)
+        return process.returncode, errors, "\n".join(seen) + "\n" + output
     finally:
         if process.poll() is None:
             process.kill()
@@ -85,7 +95,7 @@ def signal_driver(code: str, argument: Path, sent: signal.Signals) -> tuple[int,
 
 @pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
 def test_corpus_fetch_leaves_no_partial_file_when_signalled(sent: signal.Signals, tmp_path: Path) -> None:
-    status, errors = signal_driver(CORPUS_DRIVER.format(scripts=str(SCRIPTS)), tmp_path, sent)
+    status, errors, _ = signal_driver(CORPUS_DRIVER.format(scripts=str(SCRIPTS)), tmp_path, sent)
     assert status == -sent
     assert f"tier2_corpus: interrupted by {sent.name}" in errors
     assert "Traceback" not in errors
@@ -95,11 +105,20 @@ def test_corpus_fetch_leaves_no_partial_file_when_signalled(sent: signal.Signals
 @pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_tier2_tears_the_stack_down_when_signalled(sent: signal.Signals, tmp_path: Path) -> None:
     marker = tmp_path / "down"
-    status, errors = signal_driver(TIER2_DRIVER.format(scripts=str(SCRIPTS)), marker, sent)
+    status, errors, _ = signal_driver(SIGNAL_IN_RUN, marker, sent)
     assert status == -sent
     assert f"tier2: interrupted by {sent.name}" in errors
     assert "Traceback" not in errors
     assert marker.read_text() == "down"
+
+
+@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_in_teardown_keeps_the_finished_run_in_the_summary(sent: signal.Signals, tmp_path: Path) -> None:
+    status, errors, output = signal_driver(SIGNAL_IN_TEARDOWN, tmp_path / "unused", sent)
+    assert status == -sent
+    assert "Traceback" not in errors
+    assert "FAIL" in output
+    assert "stopped early" in output
 
 
 def test_a_signal_during_teardown_is_held_and_raised_afterwards(monkeypatch: pytest.MonkeyPatch) -> None:

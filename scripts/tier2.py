@@ -234,7 +234,7 @@ class Stack:
             ("network", ["network", "ls", "--filter", label, "--format", "{{.Name}}"]),
             ("volume", ["volume", "ls", "--filter", label, "--format", "{{.Name}}"]),
         ):
-            result = docker(*command, timeout=60)
+            result = docker(*command, timeout=60, new_session=True)
             if result.returncode != 0:
                 raise HarnessError(f"could not list {kind}s to prove teardown: {result.stderr.strip()[-300:]}")
             found += [f"{kind} {line}" for line in result.stdout.split() if line]
@@ -486,13 +486,20 @@ class RunResult:
 
 
 def one_run(
-    spec: VersionSpec, min_faces: int, args: argparse.Namespace, corpus: tier2_corpus.Corpus, paths: dict[str, Path]
+    spec: VersionSpec,
+    min_faces: int,
+    args: argparse.Namespace,
+    corpus: tier2_corpus.Corpus,
+    paths: dict[str, Path],
+    results: list[RunResult],
 ) -> RunResult:
+    """Prepare, test, and tear down one project; a signal that lands only in teardown still records this result."""
     started = time.monotonic()
     stack = Stack(spec, f"m{min_faces}", args.command_timeout)
     log(f"run {spec.name} with minimum recognized faces {min_faces}: project {stack.project}")
     note = ""
     code = 1
+    cut_short = False
     try:
         stack.up()
         immich_url = f"http://127.0.0.1:{stack.host_port('immich-server', 2283)}"
@@ -533,6 +540,9 @@ def one_run(
         library.identities = name_clusters(connect, immich, corpus, library.assets)
         with tempfile.TemporaryDirectory(prefix="ipm-tier2-state-") as scratch:
             code = run_suite(library, args.pytest_args, Path(scratch) / "corpus-state.json", args.suite_timeout)
+    except KeyboardInterrupt:
+        cut_short = True
+        raise
     except HarnessError as error:
         note = str(error)
         log(f"harness failure: {note}")
@@ -540,13 +550,18 @@ def one_run(
         note = f"timed out running {error.cmd[:3] if isinstance(error.cmd, list) else error.cmd}"  # pyright: ignore[reportUnknownMemberType]
         log(note)
     finally:
-        with signal_guard():
-            try:
-                stack.down()
-            except (HarnessError, subprocess.TimeoutExpired) as error:
-                note = f"{note}; {error}".strip("; ")
-                code = code or 1
-                log(f"teardown problem: {error}")
+        try:
+            with signal_guard():
+                try:
+                    stack.down()
+                except (HarnessError, subprocess.TimeoutExpired) as error:
+                    note = f"{note}; {error}".strip("; ")
+                    code = code or 1
+                    log(f"teardown problem: {error}")
+        except KeyboardInterrupt:
+            if not cut_short:
+                results.append(RunResult(spec.name, min_faces, time.monotonic() - started, code, note))
+            raise
     return RunResult(spec.name, min_faces, time.monotonic() - started, code, note)
 
 
@@ -632,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for name in chosen:
             for min_faces in settings:
-                results.append(one_run(versions[name], min_faces, args, corpus, paths))
+                results.append(one_run(versions[name], min_faces, args, corpus, paths, results))
     finally:
         for result in results:
             status = "pass" if result.exit_code == 0 and not result.note else "FAIL"

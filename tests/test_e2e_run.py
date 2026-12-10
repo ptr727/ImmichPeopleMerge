@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from support import default_sigint
+from support import default_signals
 
 SCRIPT = Path(__file__).resolve().parent.parent / "frontend" / "e2e" / "run.sh"
 
@@ -70,7 +70,7 @@ def test_a_signal_cleans_up_then_ends_the_script_by_that_signal(sent: signal.Sig
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-        preexec_fn=default_sigint,
+        preexec_fn=default_signals,
     )
     try:
         deadline = time.monotonic() + 30

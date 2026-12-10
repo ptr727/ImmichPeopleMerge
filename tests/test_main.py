@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import uvicorn
-from support import default_sigint, free_port
+from support import default_signals, free_port, isolated_environment
 
 from immich_people_merge import __main__ as entry
 from immich_people_merge.__main__ import build_parser, main
@@ -35,19 +35,19 @@ def test_parser_has_version() -> None:
 
 def test_main_runs_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[dict[str, Any]] = []
-    monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(os, "environ", isolated_environment(os.environ, tmp_path))
     monkeypatch.setenv("PEOPLEMERGE_PORT", "9999")
     monkeypatch.setattr(entry, "serve", lambda _app, **kwargs: calls.append(kwargs))  # pyright: ignore[reportUnknownLambdaType]
     assert main([]) == 0
     assert calls[0]["port"] == 9999
-    assert (tmp_path / "state.db").exists()
+    assert (tmp_path / "config" / "state.db").exists()
 
 
 def test_interrupt_propagates_to_the_entry_point(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def interrupt(_app: object, **_kwargs: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(os, "environ", isolated_environment(os.environ, tmp_path))
     monkeypatch.setattr(entry, "serve", interrupt)
     with pytest.raises(KeyboardInterrupt):
         main([])
@@ -70,7 +70,7 @@ def test_the_server_records_the_first_signal_it_captures(monkeypatch: pytest.Mon
 @pytest.mark.parametrize("sent", [(signal.SIGINT,), (signal.SIGTERM,), (signal.SIGINT, signal.SIGTERM)])
 def test_a_signal_ends_the_server_by_the_first_signal(sent: tuple[signal.Signals, ...], tmp_path: Path) -> None:
     port = free_port()
-    env = {**os.environ, "PEOPLEMERGE_CONFIG_DIR": str(tmp_path), "PEOPLEMERGE_PORT": str(port)}
+    env = {**isolated_environment(os.environ, tmp_path), "PEOPLEMERGE_PORT": str(port)}
     process = subprocess.Popen(
         [sys.executable, "-m", "immich_people_merge"],
         env=env,
@@ -78,7 +78,7 @@ def test_a_signal_ends_the_server_by_the_first_signal(sent: tuple[signal.Signals
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-        preexec_fn=default_sigint,
+        preexec_fn=default_signals,
     )
     try:
         deadline = time.monotonic() + 40
@@ -109,7 +109,7 @@ def test_main_starts_the_workbench(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     from fastapi.testclient import TestClient
 
     apps: list[FastAPI] = []
-    monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(os, "environ", isolated_environment(os.environ, tmp_path))
     monkeypatch.setattr(entry, "serve", lambda app, **_kwargs: apps.append(app))  # pyright: ignore[reportUnknownLambdaType]
     started: list[bool] = []
     from immich_people_merge.workbench import Workbench

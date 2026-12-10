@@ -53,7 +53,8 @@ def reraise_signal(name: str) -> int:
 def run_interruptible(entry: Callable[[], int], name: str, signals: Sequence[signal.Signals] = DEFAULT_SIGNALS) -> int:
     """Run entry with the handlers installed; an interrupt unwinds it, then ends the process by the signal.
 
-    The record decides after entry returns, since uvicorn.run swallows the KeyboardInterrupt its own shutdown raises.
+    The record decides after entry returns. uvicorn's capture_signals re-raises a captured signal after it restores
+    on_signal, which returns quietly because RecordingServer already recorded the first signal. Nothing then raises.
     """
     install_signal_handlers(signals)
     try:

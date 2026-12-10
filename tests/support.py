@@ -2,6 +2,7 @@
 
 import signal
 import socket
+from collections.abc import Mapping
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -25,9 +26,22 @@ def free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def default_sigint() -> None:
-    """Restore the default SIGINT in a child, which pytest's own ignored SIGINT would otherwise pass on."""
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+def default_signals() -> None:
+    """Restore the default signals in a child, which an ignored disposition of pytest's own would pass on."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def isolated_environment(base: Mapping[str, str], tmp_path: Path) -> dict[str, str]:
+    """A copy of base without the variables that configure the app, with its directories under tmp_path."""
+    kept = {
+        name: value for name, value in base.items() if not name.startswith(("IMMICH_", "DATABASE_URL", "PEOPLEMERGE_"))
+    }
+    return {
+        **kept,
+        "PEOPLEMERGE_CONFIG_DIR": str(tmp_path / "config"),
+        "PEOPLEMERGE_CACHE_DIR": str(tmp_path / "cache"),
+    }
 
 
 def library_stub(corpus: Corpus, permissions: list[str] | None = None) -> StubImmich:
