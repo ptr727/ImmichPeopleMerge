@@ -18,7 +18,14 @@ from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.immich_client import ImmichClient, ImmichError
 from immich_people_merge.merge import ApiExecutor, DryRunExecutor, MergeRun, _unmerged
-from immich_people_merge.state import finish_merge, get_merge, interrupt_open_merges, list_merges, start_merge
+from immich_people_merge.state import (
+    finish_merge,
+    get_merge,
+    interrupt_open_merges,
+    list_merges,
+    save_merge_results,
+    start_merge,
+)
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
 
@@ -91,6 +98,17 @@ def merge_calls(stub: StubImmich) -> list[list[str]]:
 def journal_rows(config_dir: Path) -> list[tuple[object, ...]]:
     with closing(sqlite3.connect(config_dir / "state.db")) as conn:
         return conn.execute("SELECT id, outcome, mode, payload_json, results_json FROM merge_journal").fetchall()
+
+
+def loosen(stub: StubImmich, corpus: Corpus, count: int) -> list[str]:
+    """Unassign `count` assigned faces in the stub; answer the first `count` loose faces in corpus order."""
+    assert stub.library is not None
+    victims = [face for face, owner in stub.library.face_person.items() if owner is not None][:count]
+    for face in victims:
+        stub.library.face_person[face] = None
+    loose = [face for face in corpus.faces.face_ids if stub.library.face_person[face] is None]
+    assert len(loose) >= count
+    return loose[:count]
 
 
 @pytest.fixture
@@ -224,15 +242,10 @@ def test_a_loose_face_failure_stops_the_run(live: Live) -> None:
 
 def test_loose_faces_verify_in_groups_of_fifty(tmp_path: Path, corpus: Corpus) -> None:
     stub = library_stub(corpus)
-    assert stub.library is not None
-    victims = [face for face, owner in stub.library.face_person.items() if owner is not None][:60]
-    for face in victims:
-        stub.library.face_person[face] = None
+    loose = loosen(stub, corpus, 60)
     client, workbench = make_app(tmp_path, stub)
     client.put("/api/settings", json={"dry_run": False})
     anchor = corpus.assignments.people[0].id
-    loose = [face for face in corpus.faces.face_ids if stub.library.face_person[face] is None]
-    assert len(loose) >= 60
     reads: list[int] = []
     real = workbench.merge_view
 
@@ -241,12 +254,33 @@ def test_loose_faces_verify_in_groups_of_fifty(tmp_path: Path, corpus: Corpus) -
         return real(people, faces)
 
     workbench.merge_view = counting  # type: ignore[method-assign]
-    response = client.post("/api/merge", json={"anchor_id": anchor, "face_ids": loose[:60]})
+    response = client.post("/api/merge", json={"anchor_id": anchor, "face_ids": loose})
     document = wait_done(client, response.json()["run_id"])
     assert document["outcome"] == "completed"
     assert document["done"] == {"people_merged": 0, "faces_assigned": 60}
     # The request's own read of all 60 comes first, then a read of each group before and after its writes.
     assert [count for count in reads if count] == [60, 50, 50, 10, 10]
+
+
+def test_loose_faces_are_journaled_once_before_and_once_after_each_group(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = library_stub(corpus)
+    loose = loosen(stub, corpus, 60)
+    client, _ = make_app(tmp_path, stub)
+    client.put("/api/settings", json={"dry_run": False})
+    flights: list[list[str]] = []
+    real = save_merge_results
+
+    def counting(config_dir: Path, journal_id: int, results: dict[str, Any]) -> None:
+        flights.append(ids_of(results["in_flight"]))
+        real(config_dir, journal_id, results)
+
+    monkeypatch.setattr("immich_people_merge.state.save_merge_results", counting)
+    response = client.post("/api/merge", json={"anchor_id": corpus.assignments.people[0].id, "face_ids": loose})
+    document = wait_done(client, response.json()["run_id"])
+    assert document["outcome"] == "completed"
+    assert flights == [loose[:50], [], loose[50:], []]
 
 
 def test_a_face_mismatch_after_a_group_stops_the_run(live: Live) -> None:
@@ -481,11 +515,11 @@ def test_an_interrupted_run_names_the_in_flight_and_unsent_people(tmp_path: Path
     assert {item["kind"] for item in document["in_flight"] + document["unsent"]} == {"person"}
 
 
-def test_an_interrupted_face_group_names_the_faces_never_sent(
+def test_an_interrupted_face_group_lists_its_whole_group_in_flight(
     tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     live = Live(tmp_path, corpus)
-    faces = live.loose[:3]
+    faces = loosen(live.stub, corpus, 51)
     reached = threading.Event()
     release = threading.Event()
     real = ImmichClient.reassign_face
@@ -508,7 +542,7 @@ def test_an_interrupted_face_group_names_the_faces_never_sent(
         release.set()
         wait_done(live.client, run_id)
     assert document["outcome"] == "interrupted"
-    assert (ids_of(document["in_flight"]), ids_of(document["unsent"])) == (faces[:2], faces[2:])
+    assert (ids_of(document["in_flight"]), ids_of(document["unsent"])) == (faces[:50], faces[50:])
     assert {item["kind"] for item in document["in_flight"] + document["unsent"]} == {"face"}
 
 
