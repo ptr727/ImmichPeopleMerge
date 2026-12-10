@@ -1,3 +1,4 @@
+import { mergeMode } from "./merge";
 import RecentMerges from "./RecentMerges";
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
@@ -29,17 +30,13 @@ function ImmichCard({ status }: { status: Status }) {
   );
 }
 
-function mergeMode(status: Status): { label: string; text: string } {
-  const { key, modes, settings, version_check: versionCheck } = status;
-  if (modes.merge_enabled) {
-    return { label: "Merge enabled", text: "Merges are sent to Immich." };
+function mergeText(status: Status): { label: string; text: string } {
+  const mode = mergeMode(status);
+  if (mode.blocked !== null) {
+    return { label: "Merge refused", text: mode.blocked };
   }
-  // Dry run off and the key can merge, so only the version verdict stops live merging, and the server refuses rather than simulates.
-  if (!settings.dry_run && !versionCheck.merge_allowed && (key.permissions ?? []).includes("person.merge")) {
-    return {
-      label: "Merge refused",
-      text: "Merges are refused, not simulated: the Immich version is outside the tested range.",
-    };
+  if (status.modes.merge_enabled) {
+    return { label: "Merge enabled", text: "Merges are sent to Immich." };
   }
   return { label: "Dry-run", text: "Merges are only simulated: dry-run is on or the key lacks person.merge." };
 }
@@ -47,7 +44,7 @@ function mergeMode(status: Status): { label: string; text: string } {
 function KeyCard({ status }: { status: Status }) {
   const { key, modes } = status;
   const settings = settingsMode(modes);
-  const merge = mergeMode(status);
+  const merge = mergeText(status);
   return (
     <Card title="API key">
       <Row label="Present">
@@ -59,7 +56,7 @@ function KeyCard({ status }: { status: Status }) {
         <Badge ok={modes.merge_enabled}>{merge.label}</Badge>
       </Row>
       <Note>{merge.text}</Note>
-      {!status.version_check.merge_allowed && (
+      {!status.version_check.merge_allowed && !mergeMode(status).blocked && (
         <Note>
           Immich {status.immich.version ?? "(version unreadable)"} is outside the tested range {status.version_check.tested_lowest} to{" "}
           {status.version_check.tested_highest}, so live merging is refused. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to lift this.

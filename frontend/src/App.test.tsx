@@ -64,8 +64,22 @@ describe("Status page", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
     expect(screen.queryByText(/only simulated/)).toBeNull();
-    expect(screen.getByText(/refused, not simulated/)).toBeTruthy();
-    expect(screen.getByText(/outside the tested range 3\.4\.2 to 4\.0\.0/)).toBeTruthy();
+    expect(screen.getAllByText(/Immich 9\.9\.9 is outside the range this release was tested on/).length).toBe(1);
+  });
+
+  it("names a refused full-access key and an unreadable version", async () => {
+    window.location.hash = "#/status";
+    const gated: Status = {
+      ...status,
+      settings: { ...status.settings, dry_run: false },
+      key: { present: true, permissions: ["all"], error: null },
+      immich: { ...status.immich, version: null },
+      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
+    expect(screen.getByText(/version could not be read/)).toBeTruthy();
   });
 
   it("shows an error banner when the request fails", async () => {
