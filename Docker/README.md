@@ -8,6 +8,11 @@ Container image for ImmichPeopleMerge, a self-hosted web app that finds and merg
 - **`develop`** - the current prerelease, built from `develop`.
 - Immutable version tags (NBGV SemVer2): `X.Y.Z` for stable releases, `X.Y.Z-g<sha>` for develop prereleases.
 
+## Platforms
+
+Release images are multi-arch, for amd64 and arm64.
+The `develop` image and smoke-test builds are amd64 only.
+
 ## Usage
 
 The tool has no login of its own, so run it only on a trusted network, behind a reverse proxy that does its own authentication.

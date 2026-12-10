@@ -1,4 +1,5 @@
-# Platforms: linux/amd64 and linux/arm64.
+# Platforms: release images are linux/amd64 and linux/arm64.
+# Develop and smoke-test images are linux/amd64 only.
 # Every dependency ships a manylinux wheel, so no step compiles native code.
 # Build from the repository root: docker build -f Docker/Dockerfile -t immichpeoplemerge:dev .
 
