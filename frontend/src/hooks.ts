@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { ApiError, HttpError, getJson, isAbort, messageOf, postJson } from "./api";
 import { isCurrentResponse } from "./logic";
+import { shortId } from "./merge";
 import { PEOPLE_PAGE, missingPages, pagesForRange, peopleUrl, queryKey } from "./people";
 import type { CandidatesResponse, MergeRun, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
 
@@ -218,6 +219,12 @@ export function useJson<T>(url: string | null): JsonState<T> {
     return { data: state.data, error: state.error, loading: state.error === null && state.data === null };
   }
   return { data: null, error: null, loading: true };
+}
+
+// A person's name, "Unnamed" for a person without one, and the id's tail until the person is read or when it cannot be.
+export function usePersonName(id: string): string {
+  const person = useJson<Person>(`/api/people/${encodeURIComponent(id)}`).data;
+  return person ? person.name || "Unnamed" : shortId(id);
 }
 
 export function useDebounced<T>(value: T, delayMs: number): T {

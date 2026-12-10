@@ -1,8 +1,8 @@
-import { useJson } from "./hooks";
+import { usePersonName } from "./hooks";
 import { CheckIcon, DismissIcon, WarnIcon } from "./icons";
-import { bannerText, shortId, toneOf } from "./merge";
+import { bannerText, toneOf } from "./merge";
 import { buttonClass } from "./Modal";
-import type { MergeRun, Person } from "./types";
+import type { MergeRun } from "./types";
 
 interface Props {
   run: MergeRun;
@@ -13,8 +13,7 @@ interface Props {
 // The line above the grid after a run, kept until it is dismissed or the anchor changes.
 // It names the anchor the run recorded, which a reattached run can hold apart from the anchor that is open.
 export default function MergeBanner({ run, onReport, onDismiss }: Props) {
-  const anchor = useJson<Person>(`/api/people/${encodeURIComponent(run.anchor_id)}`).data;
-  const anchorName = anchor ? anchor.name || "Unnamed" : shortId(run.anchor_id);
+  const anchorName = usePersonName(run.anchor_id);
   const good = toneOf(run) === "good";
   return (
     <div
