@@ -3,7 +3,7 @@ import { useCallback, useRef, useState } from "react";
 import { ApiError, faceUrl, getJson, messageOf, postJson } from "./api";
 import ContactSheet from "./ContactSheet";
 import { CheckIcon, WarnIcon } from "./icons";
-import { useJson, useMergePolling } from "./hooks";
+import { useMergePolling, usePersonName } from "./hooks";
 import {
   buildRequest,
   confirmLabel,
@@ -20,7 +20,7 @@ import {
   type MergeModeInfo,
 } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
-import type { Candidate, MergeRun, Person, RunPerson } from "./types";
+import type { Candidate, MergeRun, RunPerson } from "./types";
 
 const number = new Intl.NumberFormat("en-US");
 const ROW = 44;
@@ -241,7 +241,7 @@ function ItemList({ title, items, lookup, recorded, testId }: { title: string; i
 }
 
 function Report({ run, lookup, onClose }: { run: MergeRun; lookup: ReadonlyMap<string, Candidate>; onClose: () => void }) {
-  const anchor = useJson<Person>(`/api/people/${encodeURIComponent(run.anchor_id)}`).data;
+  const anchorName = usePersonName(run.anchor_id);
   const good = toneOf(run) === "good";
   const merged = run.merged.map((item) => ({ ...item, detail: null }));
   const failed = run.failed.map((item) => ({ id: item.id, kind: item.kind, detail: item.error }));
@@ -264,7 +264,7 @@ function Report({ run, lookup, onClose }: { run: MergeRun; lookup: ReadonlyMap<s
         {headline(run)}
       </p>
       <p className="text-xs text-muted">
-        Into {anchor ? anchor.name || "Unnamed" : shortId(run.anchor_id)}, started {new Date(run.started_at).toLocaleString()}
+        Into {anchorName}, started {new Date(run.started_at).toLocaleString()}
         {run.mode === "dry_run" && ", dry run, nothing was sent to Immich"}
       </p>
       {run.error !== null && (

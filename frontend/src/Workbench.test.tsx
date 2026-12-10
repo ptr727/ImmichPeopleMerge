@@ -1,10 +1,21 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import { useRoute } from "./Workbench";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearJsonCache } from "./hooks";
+import { workbenchHash } from "./people";
+import { IdleObserver } from "./testStubs";
+import type { Candidate, CandidatesResponse, MergeRun, Person, Status, StoreStatus } from "./types";
+import Workbench, { useRoute } from "./Workbench";
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", IdleObserver);
+});
 
 afterEach(() => {
   cleanup();
   window.history.replaceState(null, "", "#");
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  clearJsonCache();
 });
 
 // jsdom fires popstate on history.back() asynchronously, so wait for it.
@@ -41,5 +52,436 @@ describe("useRoute", () => {
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     expect(result.current.anchor).toBeNull();
+  });
+});
+
+const status: Status = {
+  tool: { version: "1.2.3", config_dir: "/config", settings_error: null },
+  settings: { schema_version: 1, default_distance_cap: 0.6, merge_chunk_size: 50, dry_run: false, theme: "dark", allow_immich_config_writes: false },
+  immich: { url: "http://immich-server.example.invalid:2283", external_url: null, reachable: true, version: "3.4.2", error: null },
+  key: { present: true, permissions: ["person.merge", "person.read", "face.update"], error: null },
+  admin_key: { present: false, permissions: null, error: null },
+  modes: { merge_enabled: true, settings_readable: false, settings_writable: false },
+  version_check: { tested_lowest: "3.4.2", tested_highest: "4.0.0", in_range: true, override: false, merge_allowed: true },
+  database: { reachable: true, schema_ok: true, missing: [], counts: { faces: 100 }, error: null },
+};
+
+const store: StoreStatus = { state: "ready", error: null, faces: 100, people: 10, named_people: 3, loose_faces: 5, dimension: 512, assignment_generation: 1 };
+
+const personOf = (id: string, name: string): Person => ({ id, name, is_hidden: false, face_count: 12, thumbnail_face_id: `${id}-face` });
+
+// Unnamed people, so the preset's Unnamed only chip leaves every card in view, all in one distance band below the slider.
+function candidate(id: string, distance: number): Candidate {
+  return {
+    kind: "person",
+    id,
+    person_id: id,
+    name: null,
+    is_hidden: false,
+    face_count: 2,
+    best_distance: distance,
+    best_face: { id: `${id}-face`, asset_id: `${id}-asset`, box: [0, 0, 1, 1] },
+    anchor_face_id: "anchor-face",
+    in_cap_count: 1,
+    photo_date: "2020-01-01T00:00:00",
+    co_occurrence: 0,
+    in_cap_distances: [distance],
+    known_companions: 0,
+  };
+}
+
+function result(anchorId: string, ids: readonly string[]): CandidatesResponse {
+  return {
+    anchor_id: anchorId,
+    cap: 0.6,
+    method: "exact",
+    anchor_faces: 12,
+    candidate_faces: 40,
+    survivors: ids.length,
+    seconds: 0.1,
+    assignment_generation: 1,
+    candidates: ids.map((id, index) => candidate(id, 0.21 + index * 0.005)),
+  };
+}
+
+function run(anchorId: string, state: MergeRun["state"], personIds: readonly string[]): MergeRun {
+  const done = state === "done";
+  return {
+    run_id: "run-1",
+    journal_id: 1,
+    state,
+    mode: "live",
+    outcome: done ? "completed" : null,
+    anchor_id: anchorId,
+    totals: { people: personIds.length, faces: 0 },
+    done: { people_merged: done ? personIds.length : 0, faces_assigned: 0 },
+    chunk: { index: 1, count: 1 },
+    merged: done ? personIds.map((id) => ({ id, kind: "person" as const })) : [],
+    failed: [],
+    not_attempted: [],
+    error: null,
+    started_at: "2026-01-01T00:00:00+00:00",
+    finished_at: done ? "2026-01-01T00:01:00+00:00" : null,
+  };
+}
+
+// Each answer is a fresh copy, as a parsed response is, so a repeated search yields a new result object.
+const answer = (code: number, body: unknown) =>
+  Promise.resolve({ ok: code >= 200 && code < 300, status: code, json: () => Promise.resolve(structuredClone(body)), text: () => Promise.resolve(JSON.stringify(body)) });
+
+interface Server {
+  people: Record<string, Person>;
+  // An anchor missing here answers when its promise in `later` settles, or never, which holds the search for it in flight.
+  candidates: Record<string, CandidatesResponse>;
+  later?: Record<string, Promise<CandidatesResponse>>;
+  current?: MergeRun;
+  polled?: MergeRun;
+  mergeAnswer?: { code: number; body: unknown };
+  // Store states answered before the ready store, one per read.
+  stores?: StoreStatus[];
+}
+
+function serve(server: Server): { merges: unknown[] } {
+  const merges: unknown[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      const path = url.split("?")[0];
+      if (path === "/api/store") {
+        const queued = server.stores?.shift();
+        // A queued state answers a moment later, as a network read does, so the view commits what it set before the store changes.
+        return queued ? new Promise((settle) => setTimeout(settle, 20)).then(() => answer(200, queued)) : answer(200, store);
+      }
+      if (path === "/api/refresh") return answer(200, store);
+      if (path === "/api/merge" && init?.method === "POST") {
+        merges.push(JSON.parse(String(init.body)));
+        const reply = server.mergeAnswer ?? { code: 409, body: { detail: "A merge is already running." } };
+        return answer(reply.code, reply.body);
+      }
+      if (path === "/api/merge/current") return server.current ? answer(200, server.current) : answer(404, { detail: "No run" });
+      if (path.startsWith("/api/merge/") && server.polled) return answer(200, server.polled);
+      if (path.startsWith("/api/people/")) {
+        const person = server.people[decodeURIComponent(path.slice("/api/people/".length))];
+        return person ? answer(200, person) : answer(404, { detail: "Unknown person" });
+      }
+      if (path === "/api/candidates") {
+        const anchor = new URLSearchParams(url.split("?")[1]).get("anchor") ?? "";
+        const found = server.candidates[anchor];
+        if (found) return answer(200, found);
+        const pending = server.later?.[anchor];
+        return pending ? pending.then((body) => answer(200, body)) : new Promise(() => undefined);
+      }
+      return answer(404, { detail: "Not stubbed" });
+    }),
+  );
+  return { merges };
+}
+
+const press = (key: string, shiftKey = false) => fireEvent.keyDown(document.body, { key, shiftKey });
+
+function showAnchor(id: string): void {
+  act(() => {
+    window.history.pushState(null, "", workbenchHash(id, "unknown"));
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+const shownAnchor = (id: string) => document.querySelector(`div[data-anchor="${id}"]`);
+
+// Anchor A's result is shown with its first card selected, while the URL has moved on to anchor B.
+async function mismatch(server: Omit<Server, "people" | "candidates">): Promise<{ merges: unknown[]; server: Server }> {
+  const full: Server = {
+    ...server,
+    people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+    candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
+  };
+  const { merges } = serve(full);
+  window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+  render(<Workbench status={status} />);
+  await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
+  press("ArrowRight", true);
+  expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
+  showAnchor("anchor-b");
+  await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("Showing results for Person A, loading Person B"));
+  return { merges, server: full };
+}
+
+describe("AnchorView", () => {
+  it("keeps the band the A key selected when a Shift range goes on", async () => {
+    serve({ people: { "anchor-a": personOf("anchor-a", "Person A") }, candidates: { "anchor-a": result("anchor-a", ["c0", "c1", "c2", "c3"]) } });
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("4 candidates"));
+
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
+    press("a");
+    expect(screen.getByTestId("selected-count").textContent).toBe("4 selected");
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("4 selected");
+  });
+
+  it("merges into the anchor of the result on screen while another anchor loads", async () => {
+    const { merges } = await mismatch({});
+    expect(screen.getByRole("button", { name: /^Merge 1 person -> / }).textContent).toBe("Merge 1 person -> Person A");
+    press("m");
+    expect(screen.getByTestId("merge-anchor").textContent).toContain("Person A");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(merges).toHaveLength(1));
+    expect(merges[0]).toEqual({ anchor_id: "anchor-a", person_ids: ["c0"], face_ids: [] });
+  });
+
+  it("keeps the confirmation's anchor and candidates when the loading anchor's result arrives behind it", async () => {
+    const later = deferred<CandidatesResponse>();
+    const { merges } = await mismatch({ later: { "anchor-b": later.promise } });
+    press("m");
+    expect(screen.getByTestId("merge-anchor").textContent).toContain("Person A");
+
+    await act(async () => later.resolve(result("anchor-b", ["c0", "c1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    expect(screen.getByTestId("merge-anchor").textContent).toContain("Person A");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(merges).toHaveLength(1));
+    expect(merges[0]).toEqual({ anchor_id: "anchor-a", person_ids: ["c0"], face_ids: [] });
+  });
+
+  it("reports a run from the confirmation's candidates when another anchor's result arrived behind it", async () => {
+    const later = deferred<CandidatesResponse>();
+    await mismatch({
+      later: { "anchor-b": later.promise },
+      mergeAnswer: { code: 202, body: run("anchor-a", "running", ["c0"]) },
+      polled: run("anchor-a", "done", ["c0"]),
+    });
+    press("m");
+    await act(async () => later.resolve(result("anchor-b", ["d0", "d1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    // jsdom has no layout, so the report's virtual list renders rows only when its scroller reports a size.
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(220);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(400);
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await screen.findByRole("button", { name: "Close" }, { timeout: 3000 });
+    const row = screen.getAllByTestId("report-item").find((item) => item.getAttribute("data-item-id") === "c0");
+    expect(row?.textContent).toMatch(/^Unnamed/);
+  });
+
+  it("keeps the selection through a store reload when the store refuses a merge into the open anchor", async () => {
+    const server: Server = {
+      people: { "anchor-a": personOf("anchor-a", "Person A") },
+      candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
+      mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } },
+    };
+    const { merges } = serve(server);
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
+    press("ArrowRight", true);
+    press("m");
+    server.stores = [{ ...store, state: "loading" }];
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(screen.queryByTestId("candidate-count")).toBeNull());
+    expect(merges).toHaveLength(1);
+
+    // The reload unmounts the view, so only the carry can bring the selection back to the fresh result.
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByTestId("selected-count").textContent).toBe("1 selected"));
+    expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged. The selection is kept.");
+  });
+
+  it("keeps the confirmation's selection and slider through a store reload when a fresh result arrived behind it", async () => {
+    const wide = result("anchor-a", ["c0", "c1"]);
+    wide.candidates[1].best_distance = 0.45;
+    const server: Server = {
+      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+      candidates: { "anchor-a": wide },
+      mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } },
+    };
+    serve(server);
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("1 candidate"));
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "0.5" } });
+    press("ArrowRight", true);
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("2 selected");
+    showAnchor("anchor-b");
+    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("loading Person B"));
+    press("m");
+
+    showAnchor("anchor-a");
+    await waitFor(() => expect(screen.queryByTestId("anchor-notice")).toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+    server.stores = [{ ...store, state: "loading" }];
+    fireEvent.click(screen.getByRole("button", { name: "Merge 2 people" }));
+    await waitFor(() => expect(screen.queryByTestId("candidate-count")).toBeNull());
+
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByTestId("selected-count").textContent).toBe("2 selected"));
+    expect(screen.getByTestId("slider-value").textContent).toBe("0.50");
+  });
+
+  it("gives the confirmation's selection and slider back when the store refuses it and reads ready again", async () => {
+    const wide = result("anchor-a", ["c0", "c1"]);
+    wide.candidates[1].best_distance = 0.45;
+    serve({
+      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+      candidates: { "anchor-a": wide },
+      mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } },
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("1 candidate"));
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "0.5" } });
+    press("ArrowRight", true);
+    press("ArrowRight", true);
+    showAnchor("anchor-b");
+    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("loading Person B"));
+    press("m");
+
+    showAnchor("anchor-a");
+    await waitFor(() => expect(screen.queryByTestId("anchor-notice")).toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 2 people" }));
+    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("The selection is kept."));
+    expect(screen.getByTestId("selected-count").textContent).toBe("2 selected");
+    expect(screen.getByTestId("slider-value").textContent).toBe("0.50");
+  });
+
+  it("gives the confirmation's selection back only to its own anchor's result when the store refuses it", async () => {
+    const server: Server = {
+      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+      candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]), "anchor-b": result("anchor-b", ["c0", "c1"]) },
+      mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } },
+    };
+    serve(server);
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
+    press("ArrowRight", true);
+    press("ArrowRight", true);
+    press("m");
+    showAnchor("anchor-b");
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+
+    delete server.candidates["anchor-a"];
+    showAnchor("anchor-a");
+    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("Showing results for Person B, loading Person A"));
+    fireEvent.click(screen.getByRole("button", { name: "Merge 2 people" }));
+    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("The selection is kept."));
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+  });
+
+  it("does not carry a selection to the loading anchor when the store refuses the merge", async () => {
+    const later = deferred<CandidatesResponse>();
+    await mismatch({ later: { "anchor-b": later.promise }, mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } } });
+    press("m");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged"));
+    expect(screen.getByTestId("merge-note").textContent).not.toContain("The selection is kept");
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+
+    await act(async () => later.resolve(result("anchor-b", ["c0", "c1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+  });
+
+  it("does not say the selection is kept when the store refuses a confirmation the loading anchor's result arrived behind", async () => {
+    const later = deferred<CandidatesResponse>();
+    const stores: StoreStatus[] = [];
+    await mismatch({ later: { "anchor-b": later.promise }, mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } }, stores });
+    press("m");
+    await act(async () => later.resolve(result("anchor-b", ["c0", "c1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    stores.push({ ...store, state: "loading" });
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(screen.queryByTestId("candidate-count")).toBeNull());
+
+    // The reload mounts the view again, so a carry kept for the open anchor would select its candidate on the fresh result.
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull(), { timeout: 5000 });
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+    expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged");
+    expect(screen.getByTestId("merge-note").textContent).not.toContain("The selection is kept");
+  });
+
+  it("keeps the confirmation's unmerged ids and slider when a fresh result for its anchor arrived behind it", async () => {
+    const stopped: MergeRun = {
+      ...run("anchor-a", "done", ["c0"]),
+      outcome: "stopped",
+      totals: { people: 2, faces: 0 },
+      not_attempted: [{ id: "c1", kind: "person", reason: "stopped" }],
+    };
+    const wide = result("anchor-a", ["c0", "c1"]);
+    // The unattempted id sits past the default slider, so only the slider the confirmation opened with keeps it in view.
+    wide.candidates[1].best_distance = 0.45;
+    serve({
+      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+      candidates: { "anchor-a": wide },
+      mergeAnswer: { code: 202, body: run("anchor-a", "running", ["c0", "c1"]) },
+      polled: stopped,
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("1 candidate"));
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "0.5" } });
+    expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates");
+    press("ArrowRight", true);
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("2 selected");
+    showAnchor("anchor-b");
+    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("loading Person B"));
+    press("m");
+
+    showAnchor("anchor-a");
+    await waitFor(() => expect(screen.queryByTestId("anchor-notice")).toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 2 people" }));
+    const close = await screen.findByRole("button", { name: "Close" }, { timeout: 3000 });
+    fireEvent.click(close);
+    await waitFor(() => expect(screen.getByTestId("selected-count").textContent).toBe("1 selected"));
+    expect(screen.getByTestId("slider-value").textContent).toBe("0.50");
+    expect(screen.getByTestId("merge-banner").textContent).toContain("Merge stopped");
+  });
+
+  it("does not carry a selection to the loading anchor from a run a 409 showed", async () => {
+    const { server } = await mismatch({});
+    // Another tab's run into the loading anchor starts after this page loaded, so only the 409 shows it.
+    server.current = run("anchor-b", "running", ["p1"]);
+    server.polled = run("anchor-b", "done", ["p1"]);
+    press("m");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Show the running merge" }));
+    const close = await screen.findByRole("button", { name: "Close" }, { timeout: 3000 });
+    // The search the run starts again is the first to answer for the loading anchor.
+    server.candidates["anchor-b"] = result("anchor-b", ["c0", "c1"]);
+    fireEvent.click(close);
+    expect(screen.getByTestId("merge-banner").textContent).toContain("into Person B");
+
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+  });
+
+  it("names the run's own anchor in the banner when the run ends while another anchor is open", async () => {
+    serve({
+      people: { "anchor-x": personOf("anchor-x", "Person X"), "anchor-y": personOf("anchor-y", "Person Y") },
+      candidates: { "anchor-y": result("anchor-y", ["c0", "c1"]) },
+      current: run("anchor-x", "running", ["p1", "p2"]),
+      polled: run("anchor-x", "done", ["p1", "p2"]),
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-y", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("merge-headline").textContent).toBe("Merge completed"), { timeout: 3000 });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    const banner = await screen.findByTestId("merge-banner");
+    expect(banner.getAttribute("data-run-anchor")).toBe("anchor-x");
+    await waitFor(() => expect(banner.textContent).toContain("Merged 2 people into Person X"));
+    expect(screen.getByTestId("anchor-identity").textContent).toContain("Person Y");
   });
 });

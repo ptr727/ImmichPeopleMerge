@@ -421,9 +421,10 @@ test.describe("merge flow on the live stub", () => {
     await stoppedRun(page, true);
   });
 
-  test("a reload during a slowed run reattaches to its progress view, whatever anchor is open", async ({ page }) => {
+  test("a reload during a slowed run reattaches to its progress view, whatever anchor is open, and the banner names the run's anchor", async ({ page }) => {
     await putSetting(MERGE, "merge_chunk_size", 1);
-    const [first, second] = (await people(MERGE, 3)).map((person) => person.id);
+    const [firstPerson, secondPerson] = await people(MERGE, 3);
+    const [first, second] = [firstPerson.id, secondPerson.id];
     await openAll(page, MERGE, first);
     const { people: chosen } = await choose(MERGE, first, 3, 0);
     await selectCards(page, chosen.map((candidate) => candidate.id));
@@ -444,6 +445,8 @@ test.describe("merge flow on the live stub", () => {
     expect(posts).toBe(0);
     await page.getByRole("button", { name: "Close" }).click();
     await expect(dialog(page)).toBeHidden();
+    await expect(page.getByTestId("merge-banner")).toHaveAttribute("data-run-anchor", first);
+    await expect(page.getByTestId("merge-banner")).toContainText(`into ${firstPerson.name || "Unnamed"}`);
   });
 
   test("a partial failure lists the failed person and keeps it, and the ids not attempted, selected", async ({ page }) => {
