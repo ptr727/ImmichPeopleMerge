@@ -320,6 +320,42 @@ describe("useStore cancel and refresh", () => {
     expect(result.current.error).toBeNull();
   });
 
+  it("keeps a failed retry's message while the poll of a store in error goes on, until the next refresh", async () => {
+    let refreshOk = false;
+    let polled = "error";
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/refresh") {
+        if (refreshOk) polled = "loading";
+        return Promise.resolve(
+          refreshOk
+            ? { ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(storeBody("loading"))) }
+            : { ok: false, status: 500, text: () => Promise.resolve(JSON.stringify({ detail: "the source is unreachable" })) },
+        );
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(storeBody(polled)) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => useStore());
+    await waitFor(() => expect(result.current.data?.state).toBe("error"));
+
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.error).toBe("the source is unreachable");
+    const polls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/store").length;
+    const before = polls();
+    await waitFor(() => expect(polls()).toBeGreaterThan(before + 1), { timeout: 4000 });
+    expect(result.current.data?.state).toBe("error");
+    expect(result.current.error).toBe("the source is unreachable");
+
+    refreshOk = true;
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.error).toBeNull();
+    expect(result.current.data?.state).toBe("loading");
+  });
+
   it("keeps the store it had when neither the refresh nor the store answers", async () => {
     let up = true;
     vi.stubGlobal(

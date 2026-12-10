@@ -29,6 +29,7 @@ export interface StoreState {
 export function useStore(): StoreState {
   const [state, setState] = useState<{ data: StoreStatus | null; error: string | null }>({ data: null, error: null });
   const [round, setRound] = useState(0);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const settled = state.data?.state === "ready";
 
   useEffect(() => {
@@ -37,7 +38,9 @@ export function useStore(): StoreState {
     const load = () => {
       getJson<StoreStatus>("/api/store").then(
         (data) => {
-          if (active) setState({ data, error: null });
+          if (!active) return;
+          setState({ data, error: null });
+          if (data.state === "loading" || data.state === "ready") setRefreshError(null);
         },
         (error: unknown) => {
           if (active) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
@@ -57,27 +60,25 @@ export function useStore(): StoreState {
   const refreshAbort = useRef<AbortController | null>(null);
 
   const readStore = useCallback(
-    (error: string | null): Promise<StoreStatus | null> =>
+    (): Promise<StoreStatus | null> =>
       getJson<StoreStatus>("/api/store").then(
         (data) => {
-          setState({ data, error });
+          setState({ data, error: null });
           setRound((previous) => previous + 1);
           return data;
         },
-        () => {
-          setState((previous) => ({ data: previous.data, error: error ?? previous.error }));
-          return null;
-        },
+        () => null,
       ),
     [],
   );
 
-  const recheck = useCallback(() => void readStore(null), [readStore]);
+  const recheck = useCallback(() => void readStore(), [readStore]);
 
   const refresh = useCallback((): Promise<RefreshResult> => {
     const controller = new AbortController();
     refreshAbort.current = controller;
     setRefreshing(true);
+    setRefreshError(null);
     setCancelSent(false);
     return postJson<StoreStatus>("/api/refresh", {}, controller.signal)
       .then(
@@ -89,7 +90,8 @@ export function useStore(): StoreState {
         (error: unknown): RefreshResult | Promise<RefreshResult> => {
           if (isAbort(error)) return { status: null, error: null };
           const message = messageOf(error);
-          return readStore(message).then((status) => ({ status, error: message }));
+          setRefreshError(message);
+          return readStore().then((status) => ({ status, error: message }));
         },
       )
       .finally(() => {
@@ -108,6 +110,7 @@ export function useStore(): StoreState {
 
   const cancelLoad = useCallback(() => {
     setCancelSent(true);
+    setRefreshError(null);
     postJson("/api/store/cancel", {})
       .catch((error: unknown) => {
         // A 409 means the load already ended, which the poll shows.
@@ -117,7 +120,7 @@ export function useStore(): StoreState {
   }, []);
 
   const cancelling = cancelSent && state.data?.state === "loading";
-  return { data: state.data, error: state.error, refreshing, cancelling, refresh, recheck, cancelRefresh, cancelLoad };
+  return { data: state.data, error: refreshError ?? state.error, refreshing, cancelling, refresh, recheck, cancelRefresh, cancelLoad };
 }
 
 export interface CandidatesState {
