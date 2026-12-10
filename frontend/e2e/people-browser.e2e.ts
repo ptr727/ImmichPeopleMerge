@@ -127,7 +127,7 @@ test("Enter on a card adds faces, and U tags unknown faces", async ({ page }) =>
     await expect(person).toBeFocused({ timeout: 1000 });
     await page.keyboard.press("u");
     await expect(page).toHaveURL(unknownMode, { timeout: 1000 });
-  }).toPass();
+  }).toPass({ timeout: 30_000 });
   await cards(page).first().waitFor();
   expect(await chipState(page)).toEqual({ unnamedOnly: "true", kind: "Both" });
 });

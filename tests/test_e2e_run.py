@@ -123,6 +123,7 @@ def test_a_clean_run_with_nothing_left_exits_zero(tmp_path: Path) -> None:
 def test_a_child_that_ignores_term_is_killed_after_the_grace(tmp_path: Path) -> None:
     env = fake_env(tmp_path, FAKE_RUN_IGNORES_TERM="1", E2E_KILL_GRACE="2")
     started = time.monotonic()
+    sink = (tmp_path / "sink").open("w")
     process = subprocess.Popen(
         [
             "bash",
@@ -136,21 +137,21 @@ def test_a_child_that_ignores_term_is_killed_after_the_grace(tmp_path: Path) -> 
             str(tmp_path / "out"),
         ],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        stdout=sink,
+        stderr=sink,
         start_new_session=True,
         preexec_fn=default_signals,
     )
     try:
         assert (tmp_path / "ready").exists() or wait_for(tmp_path / "ready")
-        process.communicate(timeout=30)
+        process.wait(timeout=30)
         assert process.returncode in (137, -signal.SIGKILL)
         assert time.monotonic() - started < 15
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=10)
+        sink.close()
 
 
 @pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
