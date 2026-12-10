@@ -161,7 +161,7 @@ def interrupt_open_merges(config_dir: Path) -> int:
         ).fetchall()
         now = _now()
         for journal_id, payload_json, results_json in open_rows:
-            results: dict[str, Any] = json.loads(results_json) if results_json else {}
+            results: dict[str, Any] = json.loads(results_json)
             results["unsent"] = _unsent_ids(json.loads(payload_json), results)
             conn.execute(
                 "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ?, results_json = ? WHERE id = ?",

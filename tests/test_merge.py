@@ -395,7 +395,7 @@ def test_gone_and_reassigned_ids_are_not_attempted_and_never_sent(live: Live) ->
 
 
 class Pause:
-    """Holds the first merge request until released, so a test can act while a run is in flight."""
+    """Holds the numbered merge request, the first by default, until released, so a test can act mid-run."""
 
     def __init__(self, stub: StubImmich, call: int = 1) -> None:
         self.call = call
