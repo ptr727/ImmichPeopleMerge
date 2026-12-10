@@ -130,7 +130,17 @@ def test_static_serving_with_fallback(tmp_path: Path) -> None:
     assert client.get("/some/route").text == "<html>index</html>"
     assert client.get("/favicon.txt").text == "icon"
     assert client.get("/assets/app.js").status_code == 200
-    assert client.get("/../etc/passwd").text == "<html>index</html>"
+
+
+def test_static_serving_refuses_traversal_outside_static_dir(tmp_path: Path) -> None:
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<html>index</html>", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
+    client = make_client(tmp_path, [])
+    response = client.get("/%2e%2e/secret.txt")
+    assert response.text == "<html>index</html>"
+    assert "secret" not in response.text
 
 
 @pytest.mark.parametrize("path", ["/healthz", "/api/status"])

@@ -205,6 +205,7 @@ export default function PeopleBrowser({ session, onOpen }: Props) {
         return;
       }
       if (target.closest("input, textarea, select, [contenteditable=true]")) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (event.key === "/") {
         event.preventDefault();
         search.current?.focus();
