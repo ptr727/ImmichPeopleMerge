@@ -927,6 +927,7 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    - the mode, announced from `/api/status` before the run exists, since the server decides it at the start.
      In dry run it says why ("Dry run is on in Settings" or "The API key lacks person.merge") and the button reads "Simulate merge".
      Live, the button reads "Merge N people and L faces".
+     With dry run off and the key's permissions unreadable or no key set, no mode is announced, since the server may run live. The dialog shows "Merging is off" with how to proceed, and the button is disabled.
      On an untested Immich version a live merge shows "Merging is off" with the version, the tested range, and the override.
      The button is disabled.
    - warnings, each counted and listed.

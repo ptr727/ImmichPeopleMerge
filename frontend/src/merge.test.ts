@@ -108,6 +108,7 @@ describe("mergeMode", () => {
     expect(mode.blocked).toContain("unknown");
     expect(mode.blocked).not.toContain("lacks");
     expect(confirmLabel(mode, [])).not.toContain("Simulate");
+    expect(confirmLabel(mode, [candidate("a")])).toBe("Merge");
   });
 
   it("blocks, naming the missing key, when no key is set and dry run is off", () => {

@@ -82,6 +82,7 @@ export function mergeMode(status: Status): MergeModeInfo {
 // Loose faces the key cannot assign are not part of what it promises.
 export function confirmLabel(mode: MergeModeInfo, chosen: readonly Candidate[]): string {
   if (mode.dryRun) return "Simulate merge";
+  if (mode.blocked !== null) return "Merge";
   const { people, faces } = split(chosen);
   const sendFaces = mode.canAssignFaces ? faces.length : 0;
   const what = [people.length > 0 ? plural(people.length, "person", "people") : null, sendFaces > 0 ? plural(sendFaces, "face", "faces") : null]
