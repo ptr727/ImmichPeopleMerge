@@ -274,7 +274,7 @@ describe("useStore cancel and refresh", () => {
     expect(outcome?.status?.state).toBe("ready");
     expect(outcome?.error).toContain("502");
     expect(result.current.data?.state).toBe("ready");
-    expect(result.current.error).toBe(outcome?.error);
+    expect(result.current.error).toBeNull();
   });
 
   it("polls again after a refresh refused with 503 because a re-read is reloading the store", async () => {
@@ -356,6 +356,28 @@ describe("useStore cancel and refresh", () => {
     expect(result.current.data?.state).toBe("loading");
   });
 
+  it("drops a failed refresh's message once the store reads ready, so a later failed store does not show it", async () => {
+    let polled = "ready";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url === "/api/refresh" ? { ok: false, status: 502, text: () => Promise.resolve("{}") } : { ok: true, status: 200, json: () => Promise.resolve(storeBody(polled)) },
+        ),
+      ),
+    );
+    const { result } = renderHook(() => useStore());
+    await waitFor(() => expect(result.current.data?.state).toBe("ready"));
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.error).toBeNull();
+    polled = "error";
+    act(() => result.current.recheck());
+    await waitFor(() => expect(result.current.data?.state).toBe("error"));
+    expect(result.current.error).toBeNull();
+  });
+
   it("keeps the store it had when neither the refresh nor the store answers", async () => {
     let up = true;
     vi.stubGlobal(
@@ -372,7 +394,7 @@ describe("useStore cancel and refresh", () => {
     expect(outcome?.status).toBeNull();
     expect(outcome?.error).toContain("502");
     expect(result.current.data?.state).toBe("ready");
-    expect(result.current.error).toBe(outcome?.error);
+    expect(result.current.error).toBeNull();
   });
 });
 

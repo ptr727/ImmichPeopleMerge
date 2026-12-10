@@ -27,9 +27,8 @@ export interface StoreState {
 
 // Polling stops once the store is ready, because a ready store only changes through an explicit refresh.
 export function useStore(): StoreState {
-  const [state, setState] = useState<{ data: StoreStatus | null; error: string | null }>({ data: null, error: null });
+  const [state, setState] = useState<{ data: StoreStatus | null; error: string | null; refreshError: string | null }>({ data: null, error: null, refreshError: null });
   const [round, setRound] = useState(0);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
   const settled = state.data?.state === "ready";
 
   useEffect(() => {
@@ -39,11 +38,10 @@ export function useStore(): StoreState {
       getJson<StoreStatus>("/api/store").then(
         (data) => {
           if (!active) return;
-          setState({ data, error: null });
-          if (data.state === "loading" || data.state === "ready") setRefreshError(null);
+          setState((previous) => ({ data, error: null, refreshError: data.state === "loading" || data.state === "ready" ? null : previous.refreshError }));
         },
         (error: unknown) => {
-          if (active) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+          if (active) setState((previous) => ({ ...previous, error: messageOf(error) }));
         },
       );
     };
@@ -63,11 +61,14 @@ export function useStore(): StoreState {
     (): Promise<StoreStatus | null> =>
       getJson<StoreStatus>("/api/store").then(
         (data) => {
-          setState({ data, error: null });
+          setState((previous) => ({ data, error: null, refreshError: data.state === "ready" ? null : previous.refreshError }));
           setRound((previous) => previous + 1);
           return data;
         },
-        () => null,
+        () => {
+          setState((previous) => (previous.data?.state === "ready" ? { ...previous, refreshError: null } : previous));
+          return null;
+        },
       ),
     [],
   );
@@ -78,19 +79,19 @@ export function useStore(): StoreState {
     const controller = new AbortController();
     refreshAbort.current = controller;
     setRefreshing(true);
-    setRefreshError(null);
+    setState((previous) => ({ ...previous, refreshError: null }));
     setCancelSent(false);
     return postJson<StoreStatus>("/api/refresh", {}, controller.signal)
       .then(
         (data): RefreshResult => {
-          setState({ data, error: null });
+          setState({ data, error: null, refreshError: null });
           setRound((previous) => previous + 1);
           return { status: data, error: null };
         },
         (error: unknown): RefreshResult | Promise<RefreshResult> => {
           if (isAbort(error)) return { status: null, error: null };
           const message = messageOf(error);
-          setRefreshError(message);
+          setState((previous) => ({ ...previous, refreshError: message }));
           return readStore().then((status) => ({ status, error: message }));
         },
       )
@@ -110,17 +111,17 @@ export function useStore(): StoreState {
 
   const cancelLoad = useCallback(() => {
     setCancelSent(true);
-    setRefreshError(null);
+    setState((previous) => ({ ...previous, refreshError: null }));
     postJson("/api/store/cancel", {})
       .catch((error: unknown) => {
         // A 409 means the load already ended, which the poll shows.
         if (error instanceof ApiError && error.status === 409) return;
-        setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        setState((previous) => ({ ...previous, error: messageOf(error) }));
       });
   }, []);
 
   const cancelling = cancelSent && state.data?.state === "loading";
-  return { data: state.data, error: refreshError ?? state.error, refreshing, cancelling, refresh, recheck, cancelRefresh, cancelLoad };
+  return { data: state.data, error: state.refreshError ?? state.error, refreshing, cancelling, refresh, recheck, cancelRefresh, cancelLoad };
 }
 
 export interface CandidatesState {
