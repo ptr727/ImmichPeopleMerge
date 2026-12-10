@@ -123,6 +123,15 @@ def record_flights(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return flights
 
 
+def break_journal(monkeypatch: pytest.MonkeyPatch, function: str) -> None:
+    """Make one journal function of the state module raise as a full disk would."""
+
+    def refuse(*_args: object) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(f"immich_people_merge.state.{function}", refuse)
+
+
 @pytest.fixture
 def live(tmp_path: Path, corpus: Corpus) -> Live:
     return Live(tmp_path, corpus)
@@ -746,10 +755,7 @@ def test_the_anchor_vanishing_during_a_face_group_fails_the_group(live: Live) ->
 def test_a_journal_write_failure_at_the_end_is_reported_in_the_document(
     live: Live, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_args: object) -> str:
-        raise sqlite3.OperationalError("disk full")
-
-    monkeypatch.setattr("immich_people_merge.state.finish_merge", refuse)
+    break_journal(monkeypatch, "finish_merge")
     document = live.run(live.sources[:2])
     assert document["outcome"] == "completed"
     assert "The journal could not be written: disk full" in document["error"]
@@ -758,10 +764,7 @@ def test_a_journal_write_failure_at_the_end_is_reported_in_the_document(
 def test_a_journal_write_failure_at_the_start_releases_the_executor(
     live: Live, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_args: object) -> tuple[int, str]:
-        raise sqlite3.OperationalError("disk full")
-
-    monkeypatch.setattr("immich_people_merge.state.start_merge", refuse)
+    break_journal(monkeypatch, "start_merge")
     closed: list[bool] = []
     created: list[ImmichClient] = []
     client, _ = make_app(live.tmp_path / "again", live.stub, created=created)
@@ -923,10 +926,7 @@ def test_an_unexpected_failure_mid_group_fails_only_the_sent_faces(live: Live, m
 def test_a_journal_write_failure_before_a_chunk_does_not_fail_the_unsent_chunk(
     live: Live, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_args: object) -> None:
-        raise sqlite3.OperationalError("disk full")
-
-    monkeypatch.setattr("immich_people_merge.state.save_merge_results", refuse)
+    break_journal(monkeypatch, "save_merge_results")
     document = live.run(live.sources[:2])
     assert document["outcome"] == "failed"
     assert document["failed"] == []
@@ -937,10 +937,7 @@ def test_a_journal_write_failure_before_a_chunk_does_not_fail_the_unsent_chunk(
 def test_a_journal_write_failure_before_a_face_group_does_not_fail_the_unsent_group(
     live: Live, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_args: object) -> None:
-        raise sqlite3.OperationalError("disk full")
-
-    monkeypatch.setattr("immich_people_merge.state.save_merge_results", refuse)
+    break_journal(monkeypatch, "save_merge_results")
     faces = live.loose[:2]
     document = live.run(faces=faces)
     assert document["outcome"] == "failed"
