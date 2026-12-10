@@ -106,8 +106,9 @@ class FaceSource(Protocol):
     def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
         """Every face id of each named person, by person, including the faces the store leaves out.
 
-        Those are hidden faces, faces on an archived or trashed asset, and faces with no embedding, such as one read
-        from EXIF. A merge journals them all, since a face missing from the journal cannot be added after the merge.
+        Those include hidden faces and faces with no embedding, such as an EXIF face. They also include faces on an
+        asset off the timeline, such as an archived, trashed, or locked one. A merge journals them all, since a face
+        missing from the journal cannot be added after the merge.
         """
         ...
 
