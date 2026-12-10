@@ -205,7 +205,8 @@ class MergeRun:
         """The state document."""
         with self._lock:
             outcome, finished = self._outcome, self._finished_at
-            in_flight = list(self._in_flight)
+            in_flight = [item for item in self._in_flight if item["id"] not in self._unsent]
+            unsent = [item for item in self._in_flight if item["id"] in self._unsent]
         return {
             "run_id": str(self.journal_id),
             "journal_id": self.journal_id,
@@ -215,7 +216,7 @@ class MergeRun:
             "anchor_id": self._anchor_id,
             **self.results(),
             "in_flight": in_flight,
-            "unsent": [],
+            "unsent": unsent,
             "people": _people_summary(self._people),
             "started_at": self._started_at,
             "finished_at": finished,
@@ -298,9 +299,12 @@ class MergeRun:
             raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
         return view.faces
 
-    def _begin_write(self, items: list[dict[str, str]]) -> None:
-        """Save the ids about to be sent, and only then count them as in flight."""
-        self._save(items)
+    def _begin_write(self, items: list[dict[str, str]], journaled: list[dict[str, str]] | None = None) -> None:
+        """Save the ids about to be sent, and only then count them as in flight.
+
+        A face group journals no id as in flight until its request starts, since the faces go one at a time.
+        """
+        self._save(items if journaled is None else journaled)
         with self._lock:
             self._in_flight = items
             self._unsent = {item["id"] for item in items}
@@ -310,8 +314,11 @@ class MergeRun:
             self._unsent = set()
 
     def _mark_sent(self, item_id: str) -> None:
+        """Count one id as sent and journal the ids whose requests have started as in flight."""
         with self._lock:
             self._unsent.discard(item_id)
+            started = [item for item in self._in_flight if item["id"] not in self._unsent]
+        self._save(started)
 
     def _execute(self) -> None:
         size = self._chunk_size
@@ -395,7 +402,7 @@ class MergeRun:
                 self._record(self._not_attempted, face.id, "face", "reason", ASSIGNED_SINCE)
             else:
                 loose.append(face)
-        self._begin_write([{"id": face.id, "kind": "face"} for face in loose])
+        self._begin_write([{"id": face.id, "kind": "face"} for face in loose], journaled=[])
         sent: list[MergeFace] = []
         send_error: str | None = None
         hard = False
