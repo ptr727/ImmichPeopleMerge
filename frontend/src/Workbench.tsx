@@ -8,7 +8,7 @@ import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
 import MergeBanner from "./MergeBanner";
-import MergeDialog from "./MergeDialog";
+import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
 import { mergeMode, pruneMerged } from "./merge";
 import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
@@ -94,7 +94,9 @@ interface RunEnd {
   banner: Banner | null;
 }
 
-type Dialog = { kind: "confirm" } | { kind: "run"; run: MergeRun; readOnly: boolean };
+// The confirmation keeps the target and the candidates it opened with, so a result that arrives behind it cannot change what it sends.
+type ConfirmTarget = Pick<ConfirmInfo, "anchorId" | "chosen" | "hiddenSelected">;
+type Dialog = { kind: "confirm"; target: ConfirmTarget } | { kind: "run"; run: MergeRun; readOnly: boolean };
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 const nameOf = (person: Person | null): string => (person ? person.name || "Unnamed" : "...");
@@ -391,9 +393,13 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
 
   const mergeInfo = status ? mergeMode(status) : null;
   const canMerge = resultAnchor !== null && counts.visible.length > 0 && mergeInfo !== null;
+  // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.
   const openConfirm = useCallback(() => {
-    if (canMerge) setDialog({ kind: "confirm" });
-  }, [canMerge]);
+    if (!canMerge || resultAnchor === null || data === null) return;
+    const shown = new Set(visible.map((candidate) => candidate.id));
+    const hiddenSelected = data.candidates.filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id));
+    setDialog({ kind: "confirm", target: { anchorId: resultAnchor, chosen: counts.visible, hiddenSelected } });
+  }, [canMerge, resultAnchor, data, visible, scoped.selected, counts.visible]);
 
   // A run that is still going when the page loads gets its progress view back, whatever anchor is open.
   useEffect(() => {
@@ -407,20 +413,18 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   }, []);
 
   const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
-  // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.
-  const confirmInfo = useMemo(() => {
-    if (dialog?.kind !== "confirm" || mergeInfo === null || resultAnchor === null) return null;
-    const shown = new Set(visible.map((candidate) => candidate.id));
-    return {
-      anchorId: resultAnchor,
-      anchorName,
-      anchorFaces: anchor?.face_count ?? null,
-      anchorFace: anchor?.thumbnail_face_id ?? null,
-      chosen: counts.visible,
-      hiddenSelected: (data?.candidates ?? []).filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id)),
-      mode: mergeInfo,
-    };
-  }, [dialog, mergeInfo, visible, resultAnchor, anchorName, anchor, counts.visible, data, scoped.selected]);
+  const confirmTarget = dialog?.kind === "confirm" ? dialog.target : null;
+  const confirmAnchor = useJson<Person>(confirmTarget ? `/api/people/${encodeURIComponent(confirmTarget.anchorId)}` : null).data;
+  const confirmInfo: ConfirmInfo | null =
+    confirmTarget === null || mergeInfo === null
+      ? null
+      : {
+          ...confirmTarget,
+          anchorName: nameOf(confirmAnchor),
+          anchorFaces: confirmAnchor?.face_count ?? null,
+          anchorFace: confirmAnchor?.thumbnail_face_id ?? null,
+          mode: mergeInfo,
+        };
 
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
   const afterRun = (run: MergeRun) => {
@@ -436,9 +440,12 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       retry();
     });
   };
+  // A selection belongs to the result it was made on, so it is kept only when that result is the open anchor's.
   const notReadyBeforeRun = () => {
-    setCarry({ anchorId, ids: scoped.selected, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
-    setBanner({ anchorId, run: null, note: "The merge did not start because the face store was not ready, so nothing was merged. The selection is kept." });
+    const keep = resultAnchor === anchorId;
+    if (keep) setCarry({ anchorId, ids: scoped.selected, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+    const note = "The merge did not start because the face store was not ready, so nothing was merged.";
+    setBanner({ anchorId, run: null, note: keep ? `${note} The selection is kept.` : note });
     recheck();
   };
   const closeDialog = (finished: MergeRun | null) => {

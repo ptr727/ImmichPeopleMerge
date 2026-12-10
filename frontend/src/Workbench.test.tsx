@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearJsonCache } from "./hooks";
 import { workbenchHash } from "./people";
@@ -129,10 +129,12 @@ const answer = (code: number, body: unknown) =>
 
 interface Server {
   people: Record<string, Person>;
-  // An anchor missing here never answers, which holds the search for it in flight.
+  // An anchor missing here answers when its promise in `later` settles, or never, which holds the search for it in flight.
   candidates: Record<string, CandidatesResponse>;
+  later?: Record<string, Promise<CandidatesResponse>>;
   current?: MergeRun;
   polled?: MergeRun;
+  mergeAnswer?: { code: number; body: unknown };
 }
 
 function serve(server: Server): { merges: unknown[] } {
@@ -145,7 +147,8 @@ function serve(server: Server): { merges: unknown[] } {
       if (path === "/api/refresh") return answer(200, store);
       if (path === "/api/merge" && init?.method === "POST") {
         merges.push(JSON.parse(String(init.body)));
-        return answer(409, { detail: "A merge is already running." });
+        const reply = server.mergeAnswer ?? { code: 409, body: { detail: "A merge is already running." } };
+        return answer(reply.code, reply.body);
       }
       if (path === "/api/merge/current") return server.current ? answer(200, server.current) : answer(404, { detail: "No run" });
       if (path.startsWith("/api/merge/") && server.polled) return answer(200, server.polled);
@@ -154,8 +157,11 @@ function serve(server: Server): { merges: unknown[] } {
         return person ? answer(200, person) : answer(404, { detail: "Unknown person" });
       }
       if (path === "/api/candidates") {
-        const found = server.candidates[new URLSearchParams(url.split("?")[1]).get("anchor") ?? ""];
-        return found ? answer(200, found) : new Promise(() => undefined);
+        const anchor = new URLSearchParams(url.split("?")[1]).get("anchor") ?? "";
+        const found = server.candidates[anchor];
+        if (found) return answer(200, found);
+        const pending = server.later?.[anchor];
+        return pending ? pending.then((body) => answer(200, body)) : new Promise(() => undefined);
       }
       return answer(404, { detail: "Not stubbed" });
     }),
@@ -170,6 +176,33 @@ function showAnchor(id: string): void {
     window.history.pushState(null, "", workbenchHash(id, "unknown"));
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+const shownAnchor = (id: string) => document.querySelector(`div[data-anchor="${id}"]`);
+
+// Anchor A's result is shown with its first card selected, while the URL has moved on to anchor B.
+async function mismatch(server: Omit<Server, "people" | "candidates">): Promise<{ merges: unknown[] }> {
+  const served = serve({
+    ...server,
+    people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+    candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
+  });
+  window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+  render(<Workbench status={status} />);
+  await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
+  press("ArrowRight", true);
+  expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
+  showAnchor("anchor-b");
+  await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("Showing results for Person A, loading Person B"));
+  return served;
 }
 
 describe("AnchorView", () => {
@@ -188,24 +221,41 @@ describe("AnchorView", () => {
   });
 
   it("merges into the anchor of the result on screen while another anchor loads", async () => {
-    const { merges } = serve({
-      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
-      candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
-    });
-    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
-    render(<Workbench status={status} />);
-    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
-    press("ArrowRight", true);
-    expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
-
-    showAnchor("anchor-b");
-    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("Showing results for Person A, loading Person B"));
+    const { merges } = await mismatch({});
     expect(screen.getByRole("button", { name: /^Merge 1 person -> / }).textContent).toBe("Merge 1 person -> Person A");
     press("m");
     expect(screen.getByTestId("merge-anchor").textContent).toContain("Person A");
     fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
     await waitFor(() => expect(merges).toHaveLength(1));
     expect(merges[0]).toEqual({ anchor_id: "anchor-a", person_ids: ["c0"], face_ids: [] });
+  });
+
+  it("keeps the confirmation's anchor and candidates when the loading anchor's result arrives behind it", async () => {
+    const later = deferred<CandidatesResponse>();
+    const { merges } = await mismatch({ later: { "anchor-b": later.promise } });
+    press("m");
+    expect(screen.getByTestId("merge-anchor").textContent).toContain("Person A");
+
+    await act(async () => later.resolve(result("anchor-b", ["c0", "c1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    expect(screen.getByTestId("merge-anchor").textContent).toContain("Person A");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(merges).toHaveLength(1));
+    expect(merges[0]).toEqual({ anchor_id: "anchor-a", person_ids: ["c0"], face_ids: [] });
+  });
+
+  it("does not carry a selection to the loading anchor when the store refuses the merge", async () => {
+    const later = deferred<CandidatesResponse>();
+    await mismatch({ later: { "anchor-b": later.promise }, mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } } });
+    press("m");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged"));
+    expect(screen.getByTestId("merge-note").textContent).not.toContain("The selection is kept");
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+
+    await act(async () => later.resolve(result("anchor-b", ["c0", "c1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
   });
 
   it("names the run's own anchor in the banner when the run ends while another anchor is open", async () => {
