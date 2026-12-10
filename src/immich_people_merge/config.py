@@ -63,7 +63,7 @@ def _clean_url(value: str | None) -> str | None:
 
 
 def load_environment(env: Mapping[str, str] | None = None) -> Environment:
-    """Read the environment; never raises for a missing value, raises ValueError for an invalid PEOPLEMERGE_PORT."""
+    """Read the environment. A missing value never raises, an invalid PEOPLEMERGE_PORT raises ValueError."""
     source = os.environ if env is None else env
     raw_port = source.get("PEOPLEMERGE_PORT", "").strip() or "8080"
     try:
