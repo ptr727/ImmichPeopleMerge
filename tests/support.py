@@ -1,5 +1,6 @@
 """Builders shared by the tests that run the app against a stub library."""
 
+import signal
 import socket
 from pathlib import Path
 
@@ -22,6 +23,11 @@ def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
+
+
+def default_sigint() -> None:
+    """Restore the default SIGINT in a child, which pytest's own ignored SIGINT would otherwise pass on."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
 def library_stub(corpus: Corpus, permissions: list[str] | None = None) -> StubImmich:

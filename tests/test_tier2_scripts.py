@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from support import default_sigint
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -65,6 +66,7 @@ def signal_driver(code: str, argument: Path, sent: signal.Signals) -> tuple[int,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=default_sigint,
     )
     try:
         assert process.stdout is not None

@@ -9,8 +9,9 @@ from typing import Any
 
 import pytest
 import uvicorn
-from support import free_port
+from support import default_sigint, free_port
 
+from immich_people_merge import __main__ as entry
 from immich_people_merge.__main__ import build_parser, main
 
 
@@ -36,7 +37,7 @@ def test_main_runs_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     calls: list[dict[str, Any]] = []
     monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("PEOPLEMERGE_PORT", "9999")
-    monkeypatch.setattr(uvicorn, "run", lambda _app, **kwargs: calls.append(kwargs))  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(entry, "serve", lambda _app, **kwargs: calls.append(kwargs))  # pyright: ignore[reportUnknownLambdaType]
     assert main([]) == 0
     assert calls[0]["port"] == 9999
     assert (tmp_path / "state.db").exists()
@@ -47,14 +48,27 @@ def test_interrupt_propagates_to_the_entry_point(monkeypatch: pytest.MonkeyPatch
         raise KeyboardInterrupt
 
     monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
-    monkeypatch.setattr(uvicorn, "run", interrupt)
+    monkeypatch.setattr(entry, "serve", interrupt)
     with pytest.raises(KeyboardInterrupt):
         main([])
 
 
+def test_the_server_records_the_first_signal_it_captures(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+
+    from immich_people_merge import interrupt
+
+    received: list[int] = []
+    monkeypatch.setattr(interrupt, "received", received)
+    server = entry.RecordingServer(uvicorn.Config(FastAPI()))
+    server.handle_exit(signal.SIGINT, None)
+    server.handle_exit(signal.SIGTERM, None)
+    assert received == [signal.SIGINT]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM to a process there")
-@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
-def test_a_signal_ends_the_server_by_that_signal(sent: signal.Signals, tmp_path: Path) -> None:
+@pytest.mark.parametrize("sent", [(signal.SIGINT,), (signal.SIGTERM,), (signal.SIGINT, signal.SIGTERM)])
+def test_a_signal_ends_the_server_by_the_first_signal(sent: tuple[signal.Signals, ...], tmp_path: Path) -> None:
     port = free_port()
     env = {**os.environ, "PEOPLEMERGE_CONFIG_DIR": str(tmp_path), "PEOPLEMERGE_PORT": str(port)}
     process = subprocess.Popen(
@@ -64,6 +78,7 @@ def test_a_signal_ends_the_server_by_that_signal(sent: signal.Signals, tmp_path:
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=default_sigint,
     )
     try:
         deadline = time.monotonic() + 40
@@ -75,10 +90,11 @@ def test_a_signal_ends_the_server_by_that_signal(sent: signal.Signals, tmp_path:
             except OSError:
                 assert time.monotonic() < deadline, "the server never answered"
                 time.sleep(0.2)
-        process.send_signal(sent)
+        for number in sent:
+            process.send_signal(number)
         _, errors = process.communicate(timeout=30)
-        assert process.returncode == -sent
-        assert f"interrupted by {sent.name}" in errors
+        assert process.returncode == -sent[0]
+        assert f"interrupted by {sent[0].name}" in errors
         assert "Traceback" not in errors
     finally:
         if process.poll() is None:
@@ -94,7 +110,7 @@ def test_main_starts_the_workbench(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
     apps: list[FastAPI] = []
     monkeypatch.setenv("PEOPLEMERGE_CONFIG_DIR", str(tmp_path))
-    monkeypatch.setattr(uvicorn, "run", lambda app, **_kwargs: apps.append(app))  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(entry, "serve", lambda app, **_kwargs: apps.append(app))  # pyright: ignore[reportUnknownLambdaType]
     started: list[bool] = []
     from immich_people_merge.workbench import Workbench
 

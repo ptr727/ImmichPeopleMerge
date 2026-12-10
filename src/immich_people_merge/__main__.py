@@ -2,14 +2,15 @@
 
 import argparse
 import sys
+import types
 from collections.abc import Sequence
 
 import uvicorn
+from fastapi import FastAPI
 
-from immich_people_merge import get_version
+from immich_people_merge import get_version, interrupt
 from immich_people_merge.api import create_app, default_app_dependencies
 from immich_people_merge.config import load_environment
-from immich_people_merge.interrupt import run_interruptible
 from immich_people_merge.state import open_state
 
 
@@ -23,6 +24,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class RecordingServer(uvicorn.Server):
+    """A server that records the first signal it captures, since uvicorn re-raises the captured ones last first."""
+
+    def handle_exit(self, sig: int, frame: types.FrameType | None) -> None:
+        if not interrupt.received:
+            interrupt.received.append(sig)
+        super().handle_exit(sig, frame)
+
+
+def serve(app: FastAPI, *, host: str, port: int, log_level: str) -> None:
+    """Run the app until it is stopped; the signal that stopped it stays recorded for the entry point."""
+    RecordingServer(uvicorn.Config(app, host=host, port=port, log_level=log_level)).run()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the server until it is stopped; an interrupt propagates to interrupt.run_interruptible."""
     build_parser().parse_args(argv)
@@ -31,9 +46,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     deps = default_app_dependencies(env)
     deps.workbench.start()
     app = create_app(deps)
-    uvicorn.run(app, host="0.0.0.0", port=env.port, log_level="info")
+    serve(app, host="0.0.0.0", port=env.port, log_level="info")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(run_interruptible(main, "immich_people_merge"))
+    sys.exit(interrupt.run_interruptible(main, "immich_people_merge"))

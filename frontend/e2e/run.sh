@@ -82,6 +82,7 @@ while (($#)); do
         ;;
     --timeout)
         value_of "$@"
+        [[ "$2" =~ ^[1-9][0-9]*$ ]] || refuse "--timeout needs a positive whole number of seconds, not: $2"
         limit="$2"
         shift 2
         ;;

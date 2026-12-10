@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+from support import default_sigint
 
 SCRIPT = Path(__file__).resolve().parent.parent / "frontend" / "e2e" / "run.sh"
 
@@ -39,7 +40,9 @@ def test_help_exits_zero_and_names_the_statuses() -> None:
     assert result.stdout.startswith("Usage: frontend/e2e/run.sh")
 
 
-@pytest.mark.parametrize("arguments", [("--bogus",), ("--out",), ("--grep", "--no-build")])
+@pytest.mark.parametrize(
+    "arguments", [("--bogus",), ("--out",), ("--grep", "--no-build"), ("--timeout", "abc"), ("--timeout", "0")]
+)
 def test_a_refused_argument_exits_64(arguments: tuple[str, ...]) -> None:
     result = run_script(*arguments)
     assert result.returncode == 64
@@ -67,6 +70,7 @@ def test_a_signal_cleans_up_then_ends_the_script_by_that_signal(sent: signal.Sig
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=default_sigint,
     )
     try:
         deadline = time.monotonic() + 30

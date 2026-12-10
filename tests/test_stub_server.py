@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 import stub_server
-from support import free_port
+from support import default_sigint, free_port
 
 from immich_people_merge.workbench import Workbench
 
@@ -69,6 +69,7 @@ def start(stub_port: int, app_port: int, tmpdir: Path | None = None) -> subproce
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=default_sigint,
         env=env,
     )
 
