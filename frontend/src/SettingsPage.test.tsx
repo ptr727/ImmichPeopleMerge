@@ -152,10 +152,10 @@ describe("Settings page", () => {
     const toggle: FaceSetting = { ...base, key: "user.faces.enabled", scope: "user", title: "Face toggle", kind: "bool", value: true, default: true };
     stub(document_({ settings: [toggle] }));
     openSettings();
-    const box = await screen.findByLabelText("New value: on");
+    const box = await screen.findByLabelText("New value: On");
     fireEvent.click(box);
-    expect(await screen.findByLabelText("New value: off")).toBe(box);
-    expect(screen.queryByLabelText("New value: on")).toBeNull();
+    expect(await screen.findByLabelText("New value: Off")).toBe(box);
+    expect(screen.queryByLabelText("New value: On")).toBeNull();
   });
 
   it("shows the detail of a 409 from apply", async () => {
