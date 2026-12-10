@@ -64,6 +64,7 @@ The hooks in `.pre-commit-config.yaml` run ruff, mypy, the prose gate, and the l
 
 The [README](./README.md#setup) Setup section gives every step, from the read-only database role to turning off dry run.
 An upgrade pulls the new image and starts the service again, and `/config` and `/cache` carry over.
+A new version can read a table the read-only role was not granted, and README Setup step 1 gives each grant it needs.
 Stop the tool while Immich is upgraded across a major version, and check the Status page once it is back.
 
 ### Review the UI Against the Stub
@@ -82,7 +83,9 @@ Never point a test or a review at a live Immich library, since the tool can merg
 
 ### Add a Tested Immich Version
 
-Add the version's entry to `tests/tier2/versions.json`, copying the images and the machine learning model revision from that version's own `docker-compose.yml` at its tag.
+Add the version's entry to `tests/tier2/versions.json`, with its `tag` and the `reported` version its server reports.
+Copy the images and the machine learning model revision into it from that version's own `docker-compose.yml` at its tag.
+A release candidate reports the version it leads to, so `v4.0.0-rc.1` reports `4.0.0`.
 Add its matrix line to `.github/workflows/test-immich-tier2.yml`.
 `TESTED_LOWEST` and `TESTED_HIGHEST` in `src/immich_people_merge/tested_versions.py` mirror the lowest and highest `reported` value in `tests/tier2/versions.json`, and a test keeps them equal.
 Where the new version widens the tested range, update the range the README's Requirements section states.
@@ -94,7 +97,8 @@ The tool keeps its state in two directories, and never writes to Immich's databa
 
 - `/config` holds `settings.json` and `state.db`, and is the one directory to back up.
 - `/cache` holds face crops only.
-  Deleting it while the tool is stopped is safe, since a missing crop is cut again from Immich's preview.
+  Deleting its contents while the tool is stopped is safe, since a missing crop is cut again from Immich's preview.
+  Keep the directory itself, since the example Compose file refuses to start without it.
 
 `settings.json` is recreated with its defaults, dry run on, when it is missing.
 While it cannot be read, the tool keeps the last good settings and the Status page says why.
@@ -194,6 +198,8 @@ Search these before writing a helper that does the same job.
 - `ImageCache` in `src/immich_people_merge/media.py` is the size-bounded disk cache, evicting the oldest entries first.
 - `write_refusal()` in `src/immich_people_merge/tested_versions.py` is the version gate that merges and settings writes both check.
 - `run_interruptible()` in `src/immich_people_merge/interrupt.py` handles SIGINT and SIGTERM for the entry point, the scripts, and the stub server.
+- `grants()` in `frontend/src/merge.ts` is the frontend's reading of a key's permission list, with the same `all` rule as `has_permission()`.
+- `faceUrl()`, `assetUrl()`, and `immichLink()` in `frontend/src/api.ts` build the face and asset image URLs and the workbench's Immich links, from ids and the configured Immich URL.
 - `tests/stub_immich.py` is the stub Immich, and `tests/support.py` builds the app against it for tests.
 
 Atomic file replacement is not consolidated yet.
