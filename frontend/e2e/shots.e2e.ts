@@ -1,4 +1,4 @@
-import { test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT, SMALL } from "./env";
 import { candidatesOf, cards, openBrowser, personCards, pickAnchor, revealAndSelect, setSlider, useTheme } from "./helpers";
 
@@ -20,11 +20,13 @@ const storeBody = (state: string, error: string | null) => ({
   assignment_generation: 0,
 });
 
-async function settle(page: Page): Promise<void> {
+async function settle(page: Page, problems: string[]): Promise<void> {
   await page.waitForLoadState("networkidle");
   await page
     .waitForFunction(() => [...document.images].every((image) => image.complete), undefined, { timeout: 20_000 })
-    .catch(() => undefined);
+    .catch(() => {
+      problems.push(`images still loading after 20 s at ${page.url()}`);
+    });
   await page.waitForTimeout(250);
 }
 
@@ -42,9 +44,17 @@ for (const size of sizes) {
       await page.setViewportSize({ width: size.width, height: size.height });
       const appMode = { live: false };
       await useTheme(page, theme, appMode);
-      const failed: string[] = [];
+      const problems: string[] = [];
       page.on("response", (response) => {
-        if (response.status() >= 400 && response.url().includes("/img/")) failed.push(`${response.status()} ${response.url()}`);
+        if (response.status() >= 400 && (response.url().includes("/img/") || response.request().resourceType() === "image")) {
+          problems.push(`${response.status()} ${response.url()}`);
+        }
+      });
+      page.on("requestfailed", (request) => {
+        const reason = request.failure()?.errorText ?? "failed";
+        if (reason !== "net::ERR_ABORTED" && (request.url().includes("/img/") || request.resourceType() === "image")) {
+          problems.push(`${reason} ${request.url()}`);
+        }
       });
       const take = (state: string) => shot(page, size.name, theme, state);
 
@@ -52,21 +62,21 @@ for (const size of sizes) {
       await page.route("**/api/store", (route) => route.fulfill({ json: storeBody("loading", null) }));
       await page.goto(`${SMALL}/#/`);
       await page.getByTestId("store-panel").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("01-startup-indexing");
       await page.unroute("**/api/store");
 
       await page.route("**/api/store", (route) => route.fulfill({ json: storeBody("unconfigured", "No face source is wired into this build.") }));
       await page.goto(`${SMALL}/#/`);
       await page.getByText("The face store is not configured").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("02-unconfigured");
       await page.unroute("**/api/store");
 
       await page.route("**/api/store", (route) => route.fulfill({ json: storeBody("error", "Could not connect to the database: connection refused") }));
       await page.goto(`${SMALL}/#/`);
       await page.getByText("Loading the face store failed").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("03-store-error");
       await page.unroute("**/api/store");
 
@@ -78,12 +88,12 @@ for (const size of sizes) {
         ["Large cards", "large"],
       ] as const) {
         await page.getByRole("radio", { name: label }).click();
-        await settle(page);
+        await settle(page, problems);
         await take(`04-people-browser-${name}`);
       }
       await page.getByRole("radio", { name: "Medium cards" }).click();
       await personCards(page).nth(1).focus();
-      await settle(page);
+      await settle(page, problems);
       await take("04-people-card-actions");
 
       await page.route("**/api/candidates?anchor=**", async (route) => {
@@ -95,17 +105,17 @@ for (const size of sizes) {
       await take("05-busy-search");
       await page.unroute("**/api/candidates?anchor=**");
       await cards(page).first().waitFor();
-      await settle(page);
+      await settle(page, problems);
 
       await take("06-populated-grid");
       await page.getByLabel("Sort").selectOption("matching");
-      await settle(page);
+      await settle(page, problems);
       await take("06-sort-matching");
       await page.getByLabel("Sort").selectOption("companions");
-      await settle(page);
+      await settle(page, problems);
       await take("06-sort-companions");
       await page.getByLabel("Sort").selectOption("distance");
-      await settle(page);
+      await settle(page, problems);
       for (const [index, fraction] of [0.25, 0.5, 1].entries()) {
         await setSlider(page, fraction);
         await take(`07-slider-${index + 1}`);
@@ -138,7 +148,7 @@ for (const size of sizes) {
 
       await page.getByRole("button", { name: "Change person" }).click();
       await personCards(page).first().waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("13-change-person-browser");
 
       await page.route("**/api/candidates?anchor=**", async (route) => {
@@ -150,14 +160,14 @@ for (const size of sizes) {
       await page.goto(`${BASE}/#/?anchor=${anchor}&mode=add`);
       await page.reload();
       await page.getByTestId("empty").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("14-empty");
       await page.unroute("**/api/candidates?anchor=**");
 
       await page.route("**/api/candidates?anchor=**", (route) => route.fulfill({ status: 500, body: "boom" }));
       await page.reload();
       await page.getByTestId("candidates-error").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("15-candidates-error");
       await page.unroute("**/api/candidates?anchor=**");
 
@@ -173,18 +183,18 @@ for (const size of sizes) {
       await page.keyboard.press("a");
       await page.keyboard.press("m");
       await dialog.waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("19-merge-confirm-dry");
       await dialog.getByRole("button", { name: "Simulate merge" }).click();
       await page.getByTestId("merge-headline").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("20-merge-report-simulated");
       // Closing the report refreshes the store and searches again, and the shots wait for that new result.
       const searched = page.waitForResponse((response) => response.url().includes("/api/candidates"), { timeout: 60_000 });
       await page.getByRole("button", { name: "Close" }).click();
       await page.getByTestId("merge-banner").waitFor();
       await searched;
-      await settle(page);
+      await settle(page, problems);
       await take("21-merge-banner-simulated");
       // The new result starts the slider over.
       await setSlider(page, 1);
@@ -206,7 +216,7 @@ for (const size of sizes) {
       await page.waitForResponse((response) => response.url().includes("/api/status"), { timeout: 20_000 });
       await page.keyboard.press("m");
       await dialog.waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("22-merge-confirm-live-warnings");
 
       const chosenPeople = chosen.filter((candidate) => candidate.kind === "person");
@@ -251,17 +261,17 @@ for (const size of sizes) {
       await page.route("**/api/merge/9001", (route) => route.fulfill({ json: finished ? partial : mid }));
       await dialog.getByRole("button", { name: /^Merge \d+ people/ }).click();
       await page.getByTestId("merge-progress-bar").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("23-merge-progress");
       finished = true;
       await page.getByTestId("merge-headline").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("24-merge-report-partial");
       const searchedAgain = page.waitForResponse((response) => response.url().includes("/api/candidates"), { timeout: 60_000 });
       await page.getByRole("button", { name: "Close" }).click();
       await page.getByTestId("merge-banner").waitFor();
       await searchedAgain;
-      await settle(page);
+      await settle(page, problems);
       await take("25-merge-banner-partial");
       await page.unroute("**/api/merge");
       await page.unroute("**/api/merge/9001");
@@ -270,25 +280,25 @@ for (const size of sizes) {
       await page.goto(`${BASE}/#/status`);
       await page.reload();
       await page.getByTestId("recent-merges").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("26-status-recent-merges");
 
       await page.route("**/api/store", (route) => route.fulfill({ json: storeBody("cancelled", null) }));
       await page.goto(`${SMALL}/#/`);
       await page.getByText("Loading was cancelled").waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("18-store-cancelled");
       await page.unroute("**/api/store");
 
       await page.goto(`${SMALL}/#/status`);
       await page.getByText("Immich", { exact: true }).first().waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("16-status");
       await page.goto(`${SMALL}/#/settings`);
       await page.getByRole("heading", { name: "Queue status" }).waitFor();
-      await settle(page);
+      await settle(page, problems);
       await take("17-settings");
-      console.log(`IMG FAILURES ${failed.length} ${failed.slice(0, 3).join(" | ")}`);
+      expect(problems, "image problems during the run").toEqual([]);
     });
   }
 }
