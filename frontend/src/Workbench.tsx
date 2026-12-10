@@ -14,7 +14,7 @@ import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { clearJsonCache, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
+import { clearJsonCache, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -99,7 +99,7 @@ type ConfirmTarget = Pick<ConfirmInfo, "anchorId" | "chosen" | "hiddenSelected">
 type Dialog = { kind: "confirm"; target: ConfirmTarget } | { kind: "run"; run: MergeRun; readOnly: boolean };
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
-const nameOf = (person: Person | null): string => (person ? person.name || "Unnamed" : "...");
+const nameOf = (person: Person | null): string => (person ? personName(person) : "...");
 
 export function readRoute(): { anchor: string | null; mode: OpenMode } {
   const params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
@@ -414,8 +414,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
 
   const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
   const confirmTarget = dialog?.kind === "confirm" ? dialog.target : null;
-  // The view's own read of the same person stands in while the confirmation's read is on its way.
-  const confirmAnchor = usePerson(confirmTarget?.anchorId ?? null) ?? (anchor !== null && anchor.id === confirmTarget?.anchorId ? anchor : null);
+  const confirmAnchor = usePerson(confirmTarget?.anchorId ?? null);
   const confirmInfo: ConfirmInfo | null =
     confirmTarget === null || mergeInfo === null
       ? null

@@ -445,7 +445,7 @@ test.describe("merge flow on the live stub", () => {
     expect(posts).toBe(0);
     await page.getByRole("button", { name: "Close" }).click();
     await expect(dialog(page)).toBeHidden();
-    await expect(page.getByTestId("merge-banner")).toHaveAttribute("data-anchor", first);
+    await expect(page.getByTestId("merge-banner")).toHaveAttribute("data-run-anchor", first);
     await expect(page.getByTestId("merge-banner")).toContainText(`into ${firstPerson.name || "Unnamed"}`);
   });
 

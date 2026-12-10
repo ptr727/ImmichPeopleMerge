@@ -284,7 +284,7 @@ describe("AnchorView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     const banner = await screen.findByTestId("merge-banner");
-    expect(banner.getAttribute("data-anchor")).toBe("anchor-x");
+    expect(banner.getAttribute("data-run-anchor")).toBe("anchor-x");
     await waitFor(() => expect(banner.textContent).toContain("Merged 2 people into Person X"));
     expect(screen.getByTestId("anchor-identity").textContent).toContain("Person Y");
   });

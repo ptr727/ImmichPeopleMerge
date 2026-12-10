@@ -225,10 +225,14 @@ export function usePerson(id: string | null): Person | null {
   return useJson<Person>(id === null ? null : `/api/people/${encodeURIComponent(id)}`).data;
 }
 
-// A person's name, "Unnamed" for a person without one, and the id's tail until the person is read or when it cannot be.
+export function personName(person: Person): string {
+  return person.name || "Unnamed";
+}
+
+// A person's name, and the id's tail until the person is read or when it cannot be.
 export function usePersonName(id: string): string {
   const person = usePerson(id);
-  return person ? person.name || "Unnamed" : shortId(id);
+  return person ? personName(person) : shortId(id);
 }
 
 export function useDebounced<T>(value: T, delayMs: number): T {

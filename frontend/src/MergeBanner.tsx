@@ -19,7 +19,7 @@ export default function MergeBanner({ run, onReport, onDismiss }: Props) {
     <div
       role="status"
       data-testid="merge-banner"
-      data-anchor={run.anchor_id}
+      data-run-anchor={run.anchor_id}
       data-tone={good ? "good" : "attention"}
       className={`flex items-center gap-3 border-b border-line px-3 py-2 text-sm ${good ? "bg-ok-bg text-ok-fg" : "bg-warn-bg text-warn-fg"}`}
     >
