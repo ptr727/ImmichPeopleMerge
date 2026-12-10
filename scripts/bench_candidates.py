@@ -1,11 +1,11 @@
 """Time the candidate engine on the large synthetic corpus.
 
 Run it as `uv run python scripts/bench_candidates.py`. It is a measurement script, not a test, so pytest does not
-collect it. The targets are under 5 s for the 2,000-face anchor and under 20 s for the 36,000-face anchor.
+collect it. It runs on Linux and macOS; on Windows the `resource` module is absent, so the "rss MB" column shows
+"n/a". The targets are under 5 s for the 2,000-face anchor and under 20 s for the 36,000-face anchor.
 """
 
 import argparse
-import resource
 import sys
 import time
 
@@ -15,11 +15,20 @@ from immich_people_merge import interrupt, synthetic
 from immich_people_merge.candidates import DEFAULT_BUDGET, DEFAULT_MAX_EXEMPLARS, CandidateEngine
 from immich_people_merge.face_store import FaceStore, FixtureSource
 
+try:
+    import resource
+except ImportError:
+    resource = None
+
 TARGETS = {0: 20.0, 1: 5.0}
 
 
-def peak_rss_mb() -> float:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+def peak_rss_mb() -> float | None:
+    """Return peak RSS in MiB, or None without `resource`; ru_maxrss counts bytes on macOS and KiB elsewhere."""
+    if resource is None:
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
 
 
 def main() -> int:
@@ -48,9 +57,11 @@ def main() -> int:
         # The identity's person with the most faces is the anchor, as in the browser's anchor picker.
         person_row = store.person_index[corpus.largest_person[identity]]
         result = engine.search(corpus.largest_person[identity], args.cap)
+        rss = peak_rss_mb()
+        rss_text = "n/a" if rss is None else f"{rss:.0f}"
         print(
             f"{int(store.person_face_counts[person_row]):>12} {result.method:>12} {result.survivors:>12} "
-            f"{len(result.candidates):>12} {result.seconds:>12.2f} {TARGETS[identity]:>12.0f} {peak_rss_mb():>12.0f}"
+            f"{len(result.candidates):>12} {result.seconds:>12.2f} {TARGETS[identity]:>12.0f} {rss_text:>12}"
         )
     print(f"numpy {np.__version__}, cap {args.cap}, budget {args.budget:g}, max exemplars {args.max_exemplars}")
     return 0
