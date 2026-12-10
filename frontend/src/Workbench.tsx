@@ -390,7 +390,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   useEffect(() => cancelDwell, [cancelDwell]);
 
   const mergeInfo = status ? mergeMode(status) : null;
-  const canMerge = counts.visible.length > 0 && mergeInfo !== null;
+  const canMerge = resultAnchor !== null && counts.visible.length > 0 && mergeInfo !== null;
   const openConfirm = useCallback(() => {
     if (canMerge) setDialog({ kind: "confirm" });
   }, [canMerge]);
@@ -407,11 +407,12 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   }, []);
 
   const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
+  // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.
   const confirmInfo = useMemo(() => {
-    if (dialog?.kind !== "confirm" || mergeInfo === null) return null;
+    if (dialog?.kind !== "confirm" || mergeInfo === null || resultAnchor === null) return null;
     const shown = new Set(visible.map((candidate) => candidate.id));
     return {
-      anchorId: resultAnchor ?? anchorId,
+      anchorId: resultAnchor,
       anchorName,
       anchorFaces: anchor?.face_count ?? null,
       anchorFace: anchor?.thumbnail_face_id ?? null,
@@ -419,7 +420,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       hiddenSelected: (data?.candidates ?? []).filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id)),
       mode: mergeInfo,
     };
-  }, [dialog, mergeInfo, visible, resultAnchor, anchorId, anchorName, anchor, counts.visible, data, scoped.selected]);
+  }, [dialog, mergeInfo, visible, resultAnchor, anchorName, anchor, counts.visible, data, scoped.selected]);
 
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
   const afterRun = (run: MergeRun) => {
@@ -516,7 +517,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           const row = rows.find((candidate) => candidate.type === "band" && candidate.first === band.first);
           if (row?.type === "band") {
             const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
-            update((base) => ({ ...base, selected: withIds(base.selected, ids) }));
+            update((base) => ({ ...base, selected: withIds(base.selected, ids), rangeBase: null }));
           }
         }
       } else if (key === "x" || key === "X") {
@@ -650,7 +651,6 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           {banner.run !== null && (
             <MergeBanner
               run={banner.run}
-              anchorName={anchorName}
               onReport={() => banner.run !== null && setDialog({ kind: "run", run: banner.run, readOnly: true })}
               onDismiss={() => setBanner(null)}
             />

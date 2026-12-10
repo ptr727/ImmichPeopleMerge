@@ -1,10 +1,20 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import { useRoute } from "./Workbench";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearJsonCache } from "./hooks";
+import { workbenchHash } from "./people";
+import { IdleObserver } from "./testStubs";
+import type { Candidate, CandidatesResponse, MergeRun, Person, Status, StoreStatus } from "./types";
+import Workbench, { useRoute } from "./Workbench";
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", IdleObserver);
+});
 
 afterEach(() => {
   cleanup();
   window.history.replaceState(null, "", "#");
+  vi.unstubAllGlobals();
+  clearJsonCache();
 });
 
 // jsdom fires popstate on history.back() asynchronously, so wait for it.
@@ -41,5 +51,178 @@ describe("useRoute", () => {
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     expect(result.current.anchor).toBeNull();
+  });
+});
+
+const status: Status = {
+  tool: { version: "1.2.3", config_dir: "/config", settings_error: null },
+  settings: { schema_version: 1, default_distance_cap: 0.6, merge_chunk_size: 50, dry_run: false, theme: "dark", allow_immich_config_writes: false },
+  immich: { url: "http://immich-server.example.invalid:2283", external_url: null, reachable: true, version: "3.4.2", error: null },
+  key: { present: true, permissions: ["person.merge", "person.read", "face.update"], error: null },
+  admin_key: { present: false, permissions: null, error: null },
+  modes: { merge_enabled: true, settings_readable: false, settings_writable: false },
+  version_check: { tested_lowest: "3.4.2", tested_highest: "4.0.0", in_range: true, override: false, merge_allowed: true },
+  database: { reachable: true, schema_ok: true, missing: [], counts: { faces: 100 }, error: null },
+};
+
+const store: StoreStatus = { state: "ready", error: null, faces: 100, people: 10, named_people: 3, loose_faces: 5, dimension: 512, assignment_generation: 1 };
+
+const personOf = (id: string, name: string): Person => ({ id, name, is_hidden: false, face_count: 12, thumbnail_face_id: `${id}-face` });
+
+// Unnamed people, so the preset's Unnamed only chip leaves every card in view, all in one distance band below the slider.
+function candidate(id: string, distance: number): Candidate {
+  return {
+    kind: "person",
+    id,
+    person_id: id,
+    name: null,
+    is_hidden: false,
+    face_count: 2,
+    best_distance: distance,
+    best_face: { id: `${id}-face`, asset_id: `${id}-asset`, box: [0, 0, 1, 1] },
+    anchor_face_id: "anchor-face",
+    in_cap_count: 1,
+    photo_date: "2020-01-01T00:00:00",
+    co_occurrence: 0,
+    in_cap_distances: [distance],
+    known_companions: 0,
+  };
+}
+
+function result(anchorId: string, ids: readonly string[]): CandidatesResponse {
+  return {
+    anchor_id: anchorId,
+    cap: 0.6,
+    method: "exact",
+    anchor_faces: 12,
+    candidate_faces: 40,
+    survivors: ids.length,
+    seconds: 0.1,
+    assignment_generation: 1,
+    candidates: ids.map((id, index) => candidate(id, 0.21 + index * 0.005)),
+  };
+}
+
+function run(anchorId: string, state: MergeRun["state"], personIds: readonly string[]): MergeRun {
+  const done = state === "done";
+  return {
+    run_id: "run-1",
+    journal_id: 1,
+    state,
+    mode: "live",
+    outcome: done ? "completed" : null,
+    anchor_id: anchorId,
+    totals: { people: personIds.length, faces: 0 },
+    done: { people_merged: done ? personIds.length : 0, faces_assigned: 0 },
+    chunk: { index: 1, count: 1 },
+    merged: done ? personIds.map((id) => ({ id, kind: "person" as const })) : [],
+    failed: [],
+    not_attempted: [],
+    error: null,
+    started_at: "2026-01-01T00:00:00+00:00",
+    finished_at: done ? "2026-01-01T00:01:00+00:00" : null,
+  };
+}
+
+const answer = (code: number, body: unknown) =>
+  Promise.resolve({ ok: code >= 200 && code < 300, status: code, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
+
+interface Server {
+  people: Record<string, Person>;
+  // An anchor missing here never answers, which holds the search for it in flight.
+  candidates: Record<string, CandidatesResponse>;
+  current?: MergeRun;
+  polled?: MergeRun;
+}
+
+function serve(server: Server): { merges: unknown[] } {
+  const merges: unknown[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      const path = url.split("?")[0];
+      if (path === "/api/store") return answer(200, store);
+      if (path === "/api/refresh") return answer(200, store);
+      if (path === "/api/merge" && init?.method === "POST") {
+        merges.push(JSON.parse(String(init.body)));
+        return answer(409, { detail: "A merge is already running." });
+      }
+      if (path === "/api/merge/current") return server.current ? answer(200, server.current) : answer(404, { detail: "No run" });
+      if (path.startsWith("/api/merge/") && server.polled) return answer(200, server.polled);
+      if (path.startsWith("/api/people/")) {
+        const person = server.people[decodeURIComponent(path.slice("/api/people/".length))];
+        return person ? answer(200, person) : answer(404, { detail: "Unknown person" });
+      }
+      if (path === "/api/candidates") {
+        const found = server.candidates[new URLSearchParams(url.split("?")[1]).get("anchor") ?? ""];
+        return found ? answer(200, found) : new Promise(() => undefined);
+      }
+      return answer(404, { detail: "Not stubbed" });
+    }),
+  );
+  return { merges };
+}
+
+const press = (key: string, shiftKey = false) => fireEvent.keyDown(document.body, { key, shiftKey });
+
+function showAnchor(id: string): void {
+  act(() => {
+    window.history.pushState(null, "", workbenchHash(id, "unknown"));
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+}
+
+describe("AnchorView", () => {
+  it("keeps the band the A key selected when a Shift range goes on", async () => {
+    serve({ people: { "anchor-a": personOf("anchor-a", "Person A") }, candidates: { "anchor-a": result("anchor-a", ["c0", "c1", "c2", "c3"]) } });
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("4 candidates"));
+
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
+    press("a");
+    expect(screen.getByTestId("selected-count").textContent).toBe("4 selected");
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("4 selected");
+  });
+
+  it("merges into the anchor of the result on screen while another anchor loads", async () => {
+    const { merges } = serve({
+      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+      candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("1 selected");
+
+    showAnchor("anchor-b");
+    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("Showing results for Person A, loading Person B"));
+    expect(screen.getByRole("button", { name: /^Merge 1 person -> / }).textContent).toBe("Merge 1 person -> Person A");
+    press("m");
+    expect(screen.getByTestId("merge-anchor").textContent).toContain("Person A");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(merges).toHaveLength(1));
+    expect(merges[0]).toEqual({ anchor_id: "anchor-a", person_ids: ["c0"], face_ids: [] });
+  });
+
+  it("names the run's own anchor in the banner when the run ends while another anchor is open", async () => {
+    serve({
+      people: { "anchor-x": personOf("anchor-x", "Person X"), "anchor-y": personOf("anchor-y", "Person Y") },
+      candidates: { "anchor-y": result("anchor-y", ["c0", "c1"]) },
+      current: run("anchor-x", "running", ["p1", "p2"]),
+      polled: run("anchor-x", "done", ["p1", "p2"]),
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-y", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("merge-headline").textContent).toBe("Merge completed"), { timeout: 3000 });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    const banner = await screen.findByTestId("merge-banner");
+    expect(banner.getAttribute("data-anchor")).toBe("anchor-x");
+    await waitFor(() => expect(banner.textContent).toContain("Merged 2 people into Person X"));
+    expect(screen.getByTestId("anchor-identity").textContent).toContain("Person Y");
   });
 });
