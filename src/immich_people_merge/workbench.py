@@ -5,7 +5,7 @@ FastAPI runs its sync endpoints on a thread pool, so every access to either goes
 """
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal, Protocol, cast
@@ -121,8 +121,8 @@ class Searched:
 class MergePerson:
     """A person as a merge sees it: the identity fields and its faces, recorded before the person is merged.
 
-    In a view read with `every_face`, as the merge journal's view is, `face_ids` is every face the source holds.
-    That includes the faces the store leaves out. In any other view it is the person's store faces.
+    For a person the view named in `every_face_of`, as the merge journal's view names each merged person, `face_ids`
+    is every face the source holds. That includes the faces the store leaves out. Otherwise it is the store faces.
     """
 
     id: str
@@ -454,11 +454,13 @@ class Workbench:
             del store
             return self._status
 
-    def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str], *, every_face: bool = False) -> MergeView:
+    def merge_view(
+        self, person_ids: Sequence[str], face_ids: Sequence[str], *, every_face_of: Collection[str] = ()
+    ) -> MergeView:
         """Re-read assignments, then report the requested people and faces that still exist, as one step.
 
-        With `every_face`, each person's `face_ids` is read from the source and holds the faces the store leaves out.
-        Otherwise it holds the person's store faces, and the view costs no read beyond the assignments.
+        The `face_ids` of each person named in `every_face_of` is read from the source and holds the faces the store
+        leaves out. Every other person's `face_ids` is its store faces, which need no source read of their own.
         """
         with self._lock:
             store, _ = self._ready()
@@ -466,12 +468,14 @@ class Workbench:
                 del store
                 raise NotReady(self._state, self._error)
             rows = {pid: store.person_index[pid] for pid in person_ids if pid in store.person_index}
-            faces_of: Mapping[str, Sequence[str]]
-            if every_face:
+            wanted = set(every_face_of)
+            every = [pid for pid in rows if pid in wanted]
+            faces_of: dict[str, Sequence[str]] = dict(
+                _store_faces(store, {pid: row for pid, row in rows.items() if pid not in wanted})
+            )
+            if every:
                 assert self._source is not None
-                faces_of = self._source.load_person_faces(list(rows)) if rows else {}
-            else:
-                faces_of = _store_faces(store, rows)
+                faces_of.update(self._source.load_person_faces(every))
             people: dict[str, MergePerson] = {}
             for pid, row in rows.items():
                 record = store.people[row]
