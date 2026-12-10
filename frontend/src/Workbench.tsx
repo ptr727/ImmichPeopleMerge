@@ -448,7 +448,16 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const notReadyBeforeRun = () => {
     const target = dialog?.kind === "confirm" ? dialog.target : null;
     const keep = target !== null && target.anchorId === anchorId;
-    if (keep) setCarry({ anchorId, ids: targetIds(target), base: data, owner: null, view: target.view });
+    if (keep) {
+      const ids = targetIds(target);
+      setCarry({ anchorId, ids, base: data, owner: null, view: target.view });
+      // The carry restores the selection after a store reload; without one, a result that arrived behind the confirmation gets it back here.
+      if (data !== null) {
+        const present = new Set(data.candidates.map((candidate) => candidate.id));
+        update((base) => withSelected(base, new Set([...ids].filter((id) => present.has(id)))));
+        setOverride({ owner: data, value: target.view.slider });
+      }
+    }
     const note = "The merge did not start because the face store was not ready, so nothing was merged.";
     setBanner({ anchorId, run: null, note: keep ? `${note} The selection is kept.` : note });
     recheck();

@@ -307,6 +307,33 @@ describe("AnchorView", () => {
     expect(screen.getByTestId("slider-value").textContent).toBe("0.50");
   });
 
+  it("gives the confirmation's selection and slider back when the store refuses it and reads ready again", async () => {
+    const wide = result("anchor-a", ["c0", "c1"]);
+    wide.candidates[1].best_distance = 0.45;
+    serve({
+      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+      candidates: { "anchor-a": wide },
+      mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } },
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("1 candidate"));
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "0.5" } });
+    press("ArrowRight", true);
+    press("ArrowRight", true);
+    showAnchor("anchor-b");
+    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("loading Person B"));
+    press("m");
+
+    showAnchor("anchor-a");
+    await waitFor(() => expect(screen.queryByTestId("anchor-notice")).toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 2 people" }));
+    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("The selection is kept."));
+    expect(screen.getByTestId("selected-count").textContent).toBe("2 selected");
+    expect(screen.getByTestId("slider-value").textContent).toBe("0.50");
+  });
+
   it("does not carry a selection to the loading anchor when the store refuses the merge", async () => {
     const later = deferred<CandidatesResponse>();
     await mismatch({ later: { "anchor-b": later.promise }, mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } } });
