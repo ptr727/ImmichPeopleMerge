@@ -48,6 +48,10 @@ export async function postJson<T>(url: string, body: unknown, signal?: AbortSign
   return parsed as T;
 }
 
+export function postEmpty(url: string, signal?: AbortSignal): Promise<Response> {
+  return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", signal });
+}
+
 export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal });
   if (!response.ok) throw new HttpError(url, response.status);
