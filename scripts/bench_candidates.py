@@ -15,9 +15,9 @@ from immich_people_merge import interrupt, synthetic
 from immich_people_merge.candidates import DEFAULT_BUDGET, DEFAULT_MAX_EXEMPLARS, CandidateEngine
 from immich_people_merge.face_store import FaceStore, FixtureSource
 
-try:
+if sys.platform != "win32":
     import resource
-except ImportError:
+else:
     resource = None
 
 TARGETS = {0: 20.0, 1: 5.0}
