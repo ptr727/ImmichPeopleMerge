@@ -378,7 +378,7 @@ describe("useStore cancel and refresh", () => {
     expect(result.current.error).toBeNull();
   });
 
-  it("keeps the store it had when neither the refresh nor the store answers", async () => {
+  it("keeps the store it had and reports the store's failure when neither the refresh nor the store answers", async () => {
     let up = true;
     vi.stubGlobal(
       "fetch",
@@ -394,7 +394,7 @@ describe("useStore cancel and refresh", () => {
     expect(outcome?.status).toBeNull();
     expect(outcome?.error).toContain("502");
     expect(result.current.data?.state).toBe("ready");
-    expect(result.current.error).toBeNull();
+    expect(result.current.error).toContain("/api/store");
   });
 });
 

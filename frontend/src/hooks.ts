@@ -31,49 +31,50 @@ export function useStore(): StoreState {
   const [round, setRound] = useState(0);
   const settled = state.data?.state === "ready";
 
-  useEffect(() => {
-    if (settled) return;
-    let active = true;
-    const load = () => {
-      getJson<StoreStatus>("/api/store").then(
-        (data) => {
-          if (!active) return;
-          setState((previous) => ({ data, error: null, refreshError: data.state === "loading" || data.state === "ready" ? null : previous.refreshError }));
-        },
-        (error: unknown) => {
-          if (active) setState((previous) => ({ ...previous, error: messageOf(error) }));
-        },
-      );
-    };
-    load();
-    const timer = setInterval(load, STORE_POLL_MS);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [settled, round]);
-
-  const [refreshing, setRefreshing] = useState(false);
-  const [cancelSent, setCancelSent] = useState(false);
-  const refreshAbort = useRef<AbortController | null>(null);
-
   const readStore = useCallback(
-    (): Promise<StoreStatus | null> =>
+    (active: () => boolean = () => true): Promise<StoreStatus | null> =>
       getJson<StoreStatus>("/api/store").then(
         (data) => {
-          setState((previous) => ({ data, error: null, refreshError: data.state === "ready" ? null : previous.refreshError }));
-          setRound((previous) => previous + 1);
+          if (!active()) return null;
+          const past = data.state === "loading" || data.state === "ready";
+          setState((previous) => ({ data, error: null, refreshError: past ? null : previous.refreshError }));
           return data;
         },
-        () => {
-          setState((previous) => (previous.data?.state === "ready" ? { ...previous, refreshError: null } : previous));
+        (error: unknown) => {
+          if (!active()) return null;
+          setState((previous) => ({ ...previous, error: messageOf(error), refreshError: previous.data?.state === "ready" ? null : previous.refreshError }));
           return null;
         },
       ),
     [],
   );
 
-  const recheck = useCallback(() => void readStore(), [readStore]);
+  useEffect(() => {
+    if (settled) return;
+    let active = true;
+    const load = () => void readStore(() => active);
+    load();
+    const timer = setInterval(load, STORE_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [settled, round, readStore]);
+
+  const [refreshing, setRefreshing] = useState(false);
+  const [cancelSent, setCancelSent] = useState(false);
+  const refreshAbort = useRef<AbortController | null>(null);
+
+  const reread = useCallback(
+    (): Promise<StoreStatus | null> =>
+      readStore().then((status) => {
+        if (status !== null) setRound((previous) => previous + 1);
+        return status;
+      }),
+    [readStore],
+  );
+
+  const recheck = useCallback(() => void reread(), [reread]);
 
   const refresh = useCallback((): Promise<RefreshResult> => {
     const controller = new AbortController();
@@ -92,13 +93,13 @@ export function useStore(): StoreState {
           if (isAbort(error)) return { status: null, error: null };
           const message = messageOf(error);
           setState((previous) => ({ ...previous, refreshError: message }));
-          return readStore().then((status) => ({ status, error: message }));
+          return reread().then((status) => ({ status, error: message }));
         },
       )
       .finally(() => {
         if (refreshAbort.current === controller) setRefreshing(false);
       });
-  }, [readStore]);
+  }, [reread]);
 
   // The server may already have the refresh.
   // Cancelling only stops waiting for its answer, and the poll reports the state.
