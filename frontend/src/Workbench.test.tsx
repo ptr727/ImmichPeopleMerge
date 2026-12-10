@@ -290,15 +290,20 @@ describe("AnchorView", () => {
 
   it("does not say the selection is kept when the store refuses a confirmation the loading anchor's result arrived behind", async () => {
     const later = deferred<CandidatesResponse>();
-    await mismatch({ later: { "anchor-b": later.promise }, mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } } });
+    const stores: StoreStatus[] = [];
+    await mismatch({ later: { "anchor-b": later.promise }, mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } }, stores });
     press("m");
     await act(async () => later.resolve(result("anchor-b", ["c0", "c1"])));
     await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    stores.push({ ...store, state: "loading" });
     fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
-    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged"));
-    expect(screen.getByTestId("merge-note").textContent).not.toContain("The selection is kept");
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByTestId("candidate-count")).toBeNull());
+
+    // The reload mounts the view again, so a carry kept for the open anchor would select its candidate on the fresh result.
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull(), { timeout: 5000 });
     expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+    expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged");
+    expect(screen.getByTestId("merge-note").textContent).not.toContain("The selection is kept");
   });
 
   it("keeps the confirmation's unmerged ids when a fresh result for its anchor arrived behind it", async () => {
