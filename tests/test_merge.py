@@ -397,13 +397,14 @@ def test_gone_and_reassigned_ids_are_not_attempted_and_never_sent(live: Live) ->
 class Pause:
     """Holds the first merge request until released, so a test can act while a run is in flight."""
 
-    def __init__(self, stub: StubImmich) -> None:
+    def __init__(self, stub: StubImmich, call: int = 1) -> None:
+        self.call = call
         self.reached = threading.Event()
         self.release = threading.Event()
         stub.merge_hook = self
 
     def __call__(self, call: int, phase: str) -> None:
-        if (call, phase) == (1, "before"):
+        if (call, phase) == (self.call, "before"):
             self.reached.set()
             assert self.release.wait(20)
 
@@ -457,23 +458,18 @@ def test_startup_marks_open_journal_rows_interrupted(tmp_path: Path, corpus: Cor
 
 def test_an_interrupted_run_names_the_in_flight_and_unsent_people(tmp_path: Path, corpus: Corpus) -> None:
     live = Live(tmp_path, corpus, chunk=2)
-    second_chunk = threading.Event()
-    release = threading.Event()
-
-    def hold_second_chunk(call: int, phase: str) -> None:
-        if (call, phase) == (2, "before"):
-            second_chunk.set()
-            assert release.wait(20)
-
-    live.stub.merge_hook = hold_second_chunk
+    pause = Pause(live.stub, call=2)
     sources = live.sources[:6]
     run_id = live.start(sources).json()["run_id"]
-    assert second_chunk.wait(20)
-    running = live.client.get(f"/api/merge/{run_id}").json()
-    assert (running["state"], ids_of(running["in_flight"]), running["unsent"]) == ("running", sources[2:4], [])
-    restarted, _ = make_app(tmp_path, library_stub(corpus))
-    document = restarted.get(f"/api/merge/{run_id}").json()
-    release.set()
+    try:
+        assert pause.reached.wait(20)
+        running = live.client.get(f"/api/merge/{run_id}").json()
+        assert (running["state"], ids_of(running["in_flight"]), running["unsent"]) == ("running", sources[2:4], [])
+        restarted, _ = make_app(tmp_path, library_stub(corpus))
+        document = restarted.get(f"/api/merge/{run_id}").json()
+    finally:
+        pause.release.set()
+        wait_done(live.client, run_id)
     assert document["outcome"] == "interrupted"
     assert ids_of(document["merged"]) == sources[:2]
     assert ids_of(document["in_flight"]) == sources[2:4]
