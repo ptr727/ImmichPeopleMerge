@@ -364,7 +364,7 @@ export function useMergePolling(runId: string | null, onState: (run: MergeRun) =
   return error;
 }
 
-// Calls the handler on any location change.
+// Calls the handler on each hashchange or popstate.
 // Calling pushState fires no event, and a Back or Forward may fire only popstate.
 export function useLocationChange(handler: () => void): void {
   useEffect(() => {
