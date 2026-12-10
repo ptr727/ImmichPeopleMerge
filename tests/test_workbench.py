@@ -353,9 +353,13 @@ def test_a_faces_rotate_edit_is_read_at_load_and_follows_every_refresh(corpus: C
     rows = bench.person_faces(person, limit=10_000).faces
     assert {row.id: row.edit for row in rows}[face_id] == edit
     assert all(row.edit == (edit if row.asset_id == asset_id else None) for row in rows)
+    published = bench._lookup  # pyright: ignore[reportPrivateUsage]
+    assert published is not None
     source.assignments = corpus.assignments
     assert bench.refresh().assignment_generation == generation
     assert bench.face(face_id).edit is None
+    # A reader still holding the earlier snapshot sees that read's faces and edits together.
+    assert published.face(face_id).edit == edit
     assert all(row.edit is None for row in bench.person_faces(person, limit=10_000).faces)
 
 

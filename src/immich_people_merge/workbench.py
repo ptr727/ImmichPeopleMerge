@@ -148,7 +148,10 @@ class MergeView:
 
 @dataclass(frozen=True)
 class _Lookup:
-    """What never changes after a load: face and asset ids with their boxes, sizes, and dates. Read without the lock."""
+    """Face and asset ids with their boxes, sizes, dates, and rotate edits, read without the lock.
+
+    A refresh publishes a new one whole, so a reader never pairs one read's faces with another read's edits.
+    """
 
     face_index: dict[str, int]
     face_ids: list[str]
@@ -157,6 +160,7 @@ class _Lookup:
     image_sizes: NDArray[np.int32]
     assets: list[AssetRecord]
     asset_index: dict[str, int]
+    asset_edits: Mapping[str, AssetEdit]
 
     def face(self, face_id: str) -> FaceRow:
         row = self.face_index.get(face_id)
@@ -171,6 +175,7 @@ class _Lookup:
             image_width=int(self.image_sizes[row][0]),
             image_height=int(self.image_sizes[row][1]),
             photo_date=asset.local_datetime,
+            edit=self.asset_edits.get(asset.id),
         )
 
 
@@ -208,8 +213,6 @@ class Workbench:
         self._error: str | None = unconfigured_reason if source is None else None
         self._status = StoreStatus(self._state, self._error)
         self._lookup: _Lookup | None = None
-        # Replaced whole after every assignments read, so `face` reads it without the lock, as it reads `_lookup`.
-        self._asset_edits: Mapping[str, AssetEdit] = {}
         self._asset_index: dict[str, int] = {}
         self._asset_us: NDArray[np.int64] = np.empty(0, dtype=np.int64)
         self._asset_order: NDArray[np.intp] = np.empty(0, dtype=np.intp)
@@ -301,7 +304,6 @@ class Workbench:
                 self._store, self._engine = store, engine
                 self._derived_generation = -1
                 self._index_faces(store)
-                self._asset_edits = store.asset_edits
                 with self._transition:
                     self._publish(store)
                     self._settled.set()
@@ -380,12 +382,12 @@ class Workbench:
             store.image_sizes,
             store.assets,
             self._asset_index,
+            store.asset_edits,
         )
 
     def _release(self) -> None:
         """Drop the store, the engine, and everything derived from them. Caller holds the lock."""
         self._store = self._engine = self._lookup = None
-        self._asset_edits = {}
         self._asset_index = {}
         self._asset_us = np.empty(0, dtype=np.int64)
         self._asset_order = np.empty(0, dtype=np.intp)
@@ -412,7 +414,8 @@ class Workbench:
             return True
         if changed:
             self._index_faces(store)
-        self._asset_edits = store.asset_edits
+        elif self._lookup is not None and self._lookup.asset_edits is not store.asset_edits:
+            self._lookup = replace(self._lookup, asset_edits=store.asset_edits)
         if store.assignment_generation != self._status.assignment_generation:
             with self._transition:
                 self._publish(store)
@@ -591,7 +594,7 @@ class Workbench:
             image_width=int(store.image_sizes[row][0]),
             image_height=int(store.image_sizes[row][1]),
             photo_date=asset.local_datetime,
-            edit=self._asset_edits.get(asset.id),
+            edit=store.asset_edits.get(asset.id),
         )
 
     def person_faces(self, person_id: str, near: datetime | None = None, limit: int = 100) -> PersonFaces:
@@ -648,8 +651,7 @@ class Workbench:
 
         It reads an immutable snapshot, so it never waits for a search. The edit is as of the last assignments read.
         """
-        row = self._lookup_or_raise().face(face_id)
-        return replace(row, edit=self._asset_edits.get(row.asset_id))
+        return self._lookup_or_raise().face(face_id)
 
     def has_asset(self, asset_id: str) -> bool:
         """Whether the store holds the asset. Like `face`, it never takes the lock."""
