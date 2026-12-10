@@ -305,12 +305,13 @@ class MergeRun:
             raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
         return view.faces
 
-    def _begin_write(self, items: list[dict[str, str]], journaled: list[dict[str, str]] | None = None) -> None:
-        """Save the ids about to be sent, and only then count them as in flight.
+    def _begin_write(self, items: list[dict[str, str]]) -> None:
+        """Journal the ids about to be sent as in flight, and only then hold them in memory as in flight and unsent.
 
-        A face group journals no id as in flight until its request starts, since the faces go one at a time.
+        A face group journals its loose faces before its first request, so it costs one write, not one per face.
+        A crash may then list a face never sent as in flight, but never lists a face that was sent as unsent.
         """
-        self._save(items if journaled is None else journaled)
+        self._save(items)
         with self._lock:
             self._in_flight = items
             self._unsent = {item["id"] for item in items}
@@ -320,10 +321,7 @@ class MergeRun:
             self._unsent = set()
 
     def _mark_sent(self, item_id: str) -> None:
-        """Count one id as sent and journal the ids whose requests have started as in flight."""
-        with self._lock:
-            started = [item for item in self._in_flight if item["id"] not in self._unsent or item["id"] == item_id]
-        self._save(started)
+        """Count one id as sent; the journal already lists it as in flight."""
         with self._lock:
             self._unsent.discard(item_id)
 
@@ -409,7 +407,7 @@ class MergeRun:
                 self._record(self._not_attempted, face.id, "face", "reason", ASSIGNED_SINCE)
             else:
                 loose.append(face)
-        self._begin_write([{"id": face.id, "kind": "face"} for face in loose], journaled=[])
+        self._begin_write([{"id": face.id, "kind": "face"} for face in loose])
         sent: list[MergeFace] = []
         send_error: str | None = None
         hard = False

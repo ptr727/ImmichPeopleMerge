@@ -372,10 +372,10 @@ The required schema in `immich_schema` is verified against Immich 3.4.2.
 - `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "sourceType", "deletedAt", "isVisible", "ownerId")`
 - `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden", "thumbnailPath")`
 - `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height, "isEdited")`
-- `system_metadata(key, value)`, key `system-config`, for the recognition distance shown as a marker on the slider.
+- `system_metadata(key, value)`, which the schema check requires, though no query reads it.
 
-All five reads are identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column on 2026-12-06.
-`system_metadata` stores only the values that differ from the defaults, as nested JSON, so a missing `machineLearning.facialRecognition.maxDistance` means the default `0.5`.
+All five tables are identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column on 2026-12-06.
+The recognition distance shown as a marker on the slider comes from `GET /admin/config` through `/api/face-settings`, not from the database.
 
 Faces are read with the filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
 A face is read when `asset_face."deletedAt"` is null, `asset_face."isVisible"` is true, `asset.visibility` is `timeline`, and `asset."deletedAt"` is null.
@@ -687,7 +687,7 @@ The tool starts no job.
 +--------------------------------------------------------------------------------------------+
 | (face) Name  12,404 faces [Change person]  [Unnamed only] [Hidden] [Min faces]  Sort: Distance |
 | Distance  0.20 |--#####=====O-------------| 0.60   0.42      412 candidates  37 selected    |
-|                 histogram under the track, marker at Immich's 0.30         [Merge 37 -> Name]|
+|                 histogram under the track, marker at Immich's maxDistance  [Merge 37 -> Name]|
 +----------------------------------------------------------+---------------------------------+
 | 0.30 to 0.35   (84)                    [select band]     | COMPARE                         |
 | [face][face][face][face][face][face][face][face][face]   | [candidate face] [anchor face]  |
@@ -773,11 +773,14 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
   Cancel aborts the fetch and returns to the people browser.
   The server search runs to completion regardless, because the engine cannot be interrupted, and its result is cached for the next request.
 - **The slider track** runs from the smallest candidate distance, floored to 0.05, up to the response `cap`.
-  When the cap is above 0.30 the track starts no higher than 0.30, so the marker always shows.
+  When the cap is above the marker's distance the track starts no higher than the marker, so the marker always shows.
   The histogram has empty bins below the data.
   Its default is the smaller of the cap and 0.40.
-  A histogram of best distances in 0.01 bins sits under the track, with a fixed marker at 0.30 labeled as Immich's default.
-  The marker is omitted only when the cap is at or below 0.30 and the track starts above it.
+  A histogram of best distances in 0.01 bins sits under the track, with a marker at the library's configured `machineLearning.facialRecognition.maxDistance`, labeled as the Immich setting.
+  The value comes from the `/api/face-settings` document, which reads it with `GET /admin/config`.
+  When that read fails, or the admin key cannot read the config, the marker sits at Immich's default 0.50 and is labeled as the default.
+  The marker is hidden while the read is pending, and the track extends down to it once the read settles.
+  It is omitted only when it lies above the cap.
   The slider, the chips, and the sort act on the held result only, in memoized steps: sort once per sort key, filter per control change.
 - **Defaults of the chips:** both kinds shown, "Unnamed only" on or off by the preset, "Hidden" on, and a minimum of 1 face.
   Hidden people are included and carry the hidden mark.
@@ -912,7 +915,9 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    This is the recovery record and the basis for future undo.
    `results_json` holds what the run has done so far.
    It is rewritten before and after every chunk, listing the ids about to be sent as in flight.
-   A face group is rewritten before each face request, listing only the faces whose requests have started as in flight.
+   A face group is rewritten before its first face request, listing its loose faces as in flight, and again after its re-read.
+   The rest of a group that a transport error splits off is written the same way.
+   A crash may then name a face that was never sent as in flight, but never names a sent face as unsent.
    So a crash leaves a true record of what may have reached Immich.
    At the end the run sets `outcome` and `finished_at`.
    At startup every row still without an outcome is set to `interrupted`.
@@ -1221,7 +1226,7 @@ No `v4.0.0` tag existed yet.
   A field set by the file or the environment is locked, and a write that changes a locked field is refused with 400.
 - **`GET /admin/config/fields` (4.0 only)** needs `adminConfig.read` and returns an array.
   Each element holds the field's key, environment variable name, effective value, its sources lowest priority first, and `isEditable`.
-- **The `asset` and `system_metadata` reads** are identical at both tags (section 5).
+- **The `asset` read and the `system_metadata` table** are identical at both tags (section 5).
 
 ### Still to Verify
 
