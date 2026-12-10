@@ -428,7 +428,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
 
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
   // A run started here keeps what its confirmation chose, which a result that arrived behind it no longer holds.
-  // A run shown after a 409 started elsewhere, so it keeps the selection on screen instead.
+  // A run into another anchor, which a 409 can show, keeps the selection on screen instead.
   const afterRun = (run: MergeRun, selected: ReadonlySet<string>) => {
     const kept = pruneMerged(selected, run);
     update((base) => withSelected(base, pruneMerged(base.selected, run)));
