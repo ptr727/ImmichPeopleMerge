@@ -18,7 +18,14 @@ from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.immich_client import ImmichClient, ImmichError
 from immich_people_merge.merge import ApiExecutor, DryRunExecutor, MergeRun, _unmerged
-from immich_people_merge.state import finish_merge, get_merge, interrupt_open_merges, list_merges, start_merge
+from immich_people_merge.state import (
+    finish_merge,
+    get_merge,
+    interrupt_open_merges,
+    list_merges,
+    save_merge_results,
+    start_merge,
+)
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
 
@@ -91,6 +98,38 @@ def merge_calls(stub: StubImmich) -> list[list[str]]:
 def journal_rows(config_dir: Path) -> list[tuple[object, ...]]:
     with closing(sqlite3.connect(config_dir / "state.db")) as conn:
         return conn.execute("SELECT id, outcome, mode, payload_json, results_json FROM merge_journal").fetchall()
+
+
+def loosen(stub: StubImmich, corpus: Corpus, count: int) -> list[str]:
+    """Unassign `count` assigned faces in the stub; answer the first `count` loose faces in corpus order."""
+    assert stub.library is not None
+    victims = [face for face, owner in stub.library.face_person.items() if owner is not None][:count]
+    for face in victims:
+        stub.library.face_person[face] = None
+    loose = [face for face in corpus.faces.face_ids if stub.library.face_person[face] is None]
+    assert len(loose) >= count
+    return loose[:count]
+
+
+def record_flights(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Record the in-flight ids of every journal write a run makes, in order."""
+    flights: list[list[str]] = []
+
+    def recording(config_dir: Path, journal_id: int, results: dict[str, Any]) -> None:
+        flights.append(ids_of(results["in_flight"]))
+        save_merge_results(config_dir, journal_id, results)
+
+    monkeypatch.setattr("immich_people_merge.state.save_merge_results", recording)
+    return flights
+
+
+def break_journal(monkeypatch: pytest.MonkeyPatch, function: str) -> None:
+    """Make one journal function of the state module raise as a full disk would."""
+
+    def refuse(*_args: object) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(f"immich_people_merge.state.{function}", refuse)
 
 
 @pytest.fixture
@@ -224,15 +263,10 @@ def test_a_loose_face_failure_stops_the_run(live: Live) -> None:
 
 def test_loose_faces_verify_in_groups_of_fifty(tmp_path: Path, corpus: Corpus) -> None:
     stub = library_stub(corpus)
-    assert stub.library is not None
-    victims = [face for face, owner in stub.library.face_person.items() if owner is not None][:60]
-    for face in victims:
-        stub.library.face_person[face] = None
+    loose = loosen(stub, corpus, 60)
     client, workbench = make_app(tmp_path, stub)
     client.put("/api/settings", json={"dry_run": False})
     anchor = corpus.assignments.people[0].id
-    loose = [face for face in corpus.faces.face_ids if stub.library.face_person[face] is None]
-    assert len(loose) >= 60
     reads: list[int] = []
     real = workbench.merge_view
 
@@ -241,12 +275,26 @@ def test_loose_faces_verify_in_groups_of_fifty(tmp_path: Path, corpus: Corpus) -
         return real(people, faces)
 
     workbench.merge_view = counting  # type: ignore[method-assign]
-    response = client.post("/api/merge", json={"anchor_id": anchor, "face_ids": loose[:60]})
+    response = client.post("/api/merge", json={"anchor_id": anchor, "face_ids": loose})
     document = wait_done(client, response.json()["run_id"])
     assert document["outcome"] == "completed"
     assert document["done"] == {"people_merged": 0, "faces_assigned": 60}
     # The request's own read of all 60 comes first, then a read of each group before and after its writes.
     assert [count for count in reads if count] == [60, 50, 50, 10, 10]
+
+
+def test_loose_faces_are_journaled_once_before_and_once_after_each_group(
+    tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = library_stub(corpus)
+    loose = loosen(stub, corpus, 60)
+    client, _ = make_app(tmp_path, stub)
+    client.put("/api/settings", json={"dry_run": False})
+    flights = record_flights(monkeypatch)
+    response = client.post("/api/merge", json={"anchor_id": corpus.assignments.people[0].id, "face_ids": loose})
+    document = wait_done(client, response.json()["run_id"])
+    assert document["outcome"] == "completed"
+    assert flights == [loose[:50], [], loose[50:], []]
 
 
 def test_a_face_mismatch_after_a_group_stops_the_run(live: Live) -> None:
@@ -481,11 +529,11 @@ def test_an_interrupted_run_names_the_in_flight_and_unsent_people(tmp_path: Path
     assert {item["kind"] for item in document["in_flight"] + document["unsent"]} == {"person"}
 
 
-def test_an_interrupted_face_group_names_the_faces_never_sent(
+def test_an_interrupted_face_group_lists_its_whole_group_in_flight(
     tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     live = Live(tmp_path, corpus)
-    faces = live.loose[:3]
+    faces = loosen(live.stub, corpus, 51)
     reached = threading.Event()
     release = threading.Event()
     real = ImmichClient.reassign_face
@@ -508,7 +556,7 @@ def test_an_interrupted_face_group_names_the_faces_never_sent(
         release.set()
         wait_done(live.client, run_id)
     assert document["outcome"] == "interrupted"
-    assert (ids_of(document["in_flight"]), ids_of(document["unsent"])) == (faces[:2], faces[2:])
+    assert (ids_of(document["in_flight"]), ids_of(document["unsent"])) == (faces[:50], faces[50:])
     assert {item["kind"] for item in document["in_flight"] + document["unsent"]} == {"face"}
 
 
@@ -707,10 +755,7 @@ def test_the_anchor_vanishing_during_a_face_group_fails_the_group(live: Live) ->
 def test_a_journal_write_failure_at_the_end_is_reported_in_the_document(
     live: Live, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_args: object) -> str:
-        raise sqlite3.OperationalError("disk full")
-
-    monkeypatch.setattr("immich_people_merge.state.finish_merge", refuse)
+    break_journal(monkeypatch, "finish_merge")
     document = live.run(live.sources[:2])
     assert document["outcome"] == "completed"
     assert "The journal could not be written: disk full" in document["error"]
@@ -719,10 +764,7 @@ def test_a_journal_write_failure_at_the_end_is_reported_in_the_document(
 def test_a_journal_write_failure_at_the_start_releases_the_executor(
     live: Live, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_args: object) -> tuple[int, str]:
-        raise sqlite3.OperationalError("disk full")
-
-    monkeypatch.setattr("immich_people_merge.state.start_merge", refuse)
+    break_journal(monkeypatch, "start_merge")
     closed: list[bool] = []
     created: list[ImmichClient] = []
     client, _ = make_app(live.tmp_path / "again", live.stub, created=created)
@@ -794,6 +836,17 @@ def test_a_face_call_lost_to_a_transport_error_is_verified_by_the_re_read(
     assert document["not_attempted"] == []
     assert live.face_owners(faces) == {live.anchor}
     assert [json.loads(request.content)["id"] for request in live.writes()] == faces
+
+
+def test_the_faces_a_transport_error_splits_off_are_journaled_as_a_group_of_their_own(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    faces = live.loose[:3]
+    break_reassign(monkeypatch, faces[1], ImmichError("Immich is unreachable: ReadTimeout"), apply=True)
+    flights = record_flights(monkeypatch)
+    document = live.run(faces=faces)
+    assert document["outcome"] == "completed"
+    assert flights == [faces, [], faces[2:], []]
 
 
 def test_a_face_call_lost_to_a_transport_error_that_never_applied_is_failed_by_the_re_read(
@@ -873,14 +926,23 @@ def test_an_unexpected_failure_mid_group_fails_only_the_sent_faces(live: Live, m
 def test_a_journal_write_failure_before_a_chunk_does_not_fail_the_unsent_chunk(
     live: Live, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_args: object) -> None:
-        raise sqlite3.OperationalError("disk full")
-
-    monkeypatch.setattr("immich_people_merge.state.save_merge_results", refuse)
+    break_journal(monkeypatch, "save_merge_results")
     document = live.run(live.sources[:2])
     assert document["outcome"] == "failed"
     assert document["failed"] == []
     assert ids_of(document["not_attempted"]) == live.sources[:2]
+    assert not live.writes()
+
+
+def test_a_journal_write_failure_before_a_face_group_does_not_fail_the_unsent_group(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    break_journal(monkeypatch, "save_merge_results")
+    faces = live.loose[:2]
+    document = live.run(faces=faces)
+    assert document["outcome"] == "failed"
+    assert document["failed"] == []
+    assert ids_of(document["not_attempted"]) == faces
     assert not live.writes()
 
 
