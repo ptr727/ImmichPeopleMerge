@@ -100,6 +100,7 @@ interface RunEnd {
 // The confirmation keeps the target and the candidates it opened with, so a result that arrives behind it cannot change what it sends.
 type ConfirmTarget = Pick<ConfirmInfo, "anchorId" | "chosen" | "hiddenSelected">;
 type Dialog = { kind: "confirm"; target: ConfirmTarget } | { kind: "run"; run: MergeRun; readOnly: boolean };
+const targetIds = (target: ConfirmTarget): Set<string> => new Set([...target.chosen, ...target.hiddenSelected].map((candidate) => candidate.id));
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 const nameOf = (person: Person | null): string => (person ? personName(person) : "...");
@@ -426,8 +427,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
         };
 
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
-  const afterRun = (run: MergeRun) => {
-    const kept = pruneMerged(scoped.selected, run);
+  // A run started here keeps what its confirmation chose, which a result that arrived behind it no longer holds.
+  const afterRun = (run: MergeRun, selected: ReadonlySet<string>) => {
+    const kept = pruneMerged(selected, run);
     update((base) => withSelected(base, pruneMerged(base.selected, run)));
     setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
     setBanner({ anchorId, run, note: null });
@@ -443,17 +445,14 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const notReadyBeforeRun = () => {
     const target = dialog?.kind === "confirm" ? dialog.target : null;
     const keep = target !== null && target.anchorId === anchorId;
-    if (keep) {
-      const ids = new Set([...target.chosen, ...target.hiddenSelected].map((candidate) => candidate.id));
-      setCarry({ anchorId, ids, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
-    }
+    if (keep) setCarry({ anchorId, ids: targetIds(target), base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
     const note = "The merge did not start because the face store was not ready, so nothing was merged.";
     setBanner({ anchorId, run: null, note: keep ? `${note} The selection is kept.` : note });
     recheck();
   };
   const closeDialog = (finished: MergeRun | null) => {
     setDialog(null);
-    if (finished !== null) afterRun(finished);
+    if (finished !== null) afterRun(finished, dialog?.kind === "confirm" ? targetIds(dialog.target) : scoped.selected);
   };
 
   useEffect(() => {
