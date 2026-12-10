@@ -1,14 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
+import { IdleObserver } from "./testStubs";
 import type { Candidate, MergeRun } from "./types";
-
-// jsdom has no layout, so the contact sheet's size observer is a no-op.
-class IdleObserver {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", IdleObserver);
