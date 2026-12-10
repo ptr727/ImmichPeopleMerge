@@ -307,22 +307,27 @@ describe("AnchorView", () => {
     expect(screen.getByTestId("merge-note").textContent).not.toContain("The selection is kept");
   });
 
-  it("keeps the confirmation's unmerged ids when a fresh result for its anchor arrived behind it", async () => {
+  it("keeps the confirmation's unmerged ids and slider when a fresh result for its anchor arrived behind it", async () => {
     const stopped: MergeRun = {
       ...run("anchor-a", "done", ["c0"]),
       outcome: "stopped",
       totals: { people: 2, faces: 0 },
       not_attempted: [{ id: "c1", kind: "person", reason: "stopped" }],
     };
+    const wide = result("anchor-a", ["c0", "c1"]);
+    // The unattempted id sits past the default slider, so only the slider the confirmation opened with keeps it in view.
+    wide.candidates[1].best_distance = 0.45;
     serve({
       people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
-      candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
+      candidates: { "anchor-a": wide },
       mergeAnswer: { code: 202, body: run("anchor-a", "running", ["c0", "c1"]) },
       polled: stopped,
     });
     window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
     render(<Workbench status={status} />);
-    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("1 candidate"));
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "0.5" } });
+    expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates");
     press("ArrowRight", true);
     press("ArrowRight", true);
     expect(screen.getByTestId("selected-count").textContent).toBe("2 selected");
@@ -337,6 +342,7 @@ describe("AnchorView", () => {
     const close = await screen.findByRole("button", { name: "Close" }, { timeout: 3000 });
     fireEvent.click(close);
     await waitFor(() => expect(screen.getByTestId("selected-count").textContent).toBe("1 selected"));
+    expect(screen.getByTestId("slider-value").textContent).toBe("0.50");
     expect(screen.getByTestId("merge-banner").textContent).toContain("Merge stopped");
   });
 

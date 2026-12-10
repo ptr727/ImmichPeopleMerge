@@ -97,8 +97,9 @@ interface RunEnd {
   banner: Banner | null;
 }
 
-// The confirmation keeps the target and the candidates it opened with, so a result that arrives behind it cannot change what it sends.
-type ConfirmTarget = Pick<ConfirmInfo, "anchorId" | "chosen" | "hiddenSelected">;
+// The confirmation keeps the target, the candidates, and the view it opened with, so a result that arrives behind it cannot change what it sends,
+// or hide the ids a stopped run leaves selected.
+type ConfirmTarget = Pick<ConfirmInfo, "anchorId" | "chosen" | "hiddenSelected"> & { view: View };
 type Dialog = { kind: "confirm"; target: ConfirmTarget } | { kind: "run"; run: MergeRun; readOnly: boolean };
 const targetIds = (target: ConfirmTarget): Set<string> => new Set([...target.chosen, ...target.hiddenSelected].map((candidate) => candidate.id));
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
@@ -207,6 +208,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const marker = useMemo(() => (faceSettings.loading ? null : immichMarker(faceSettings.data)), [faceSettings.loading, faceSettings.data]);
   const bounds = useMemo(() => (data ? sliderBounds(data.candidates, data.cap, marker?.distance ?? null) : EMPTY_BOUNDS), [data, marker]);
   const sliderValue = data && override?.owner === data ? override.value : bounds.initial;
+  const view = useMemo<View>(() => ({ slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort }), [sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort]);
   // A new result starts clean, except right after a run, when the failed and unattempted ids stay selected.
   const seeded = useMemo<Selection>(() => {
     if (data === null || carry === null || carry.owner !== data) return emptySelection(data);
@@ -398,8 +400,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     if (!canMerge || data === null) return;
     const shown = new Set(visible.map((candidate) => candidate.id));
     const hiddenSelected = data.candidates.filter((candidate) => scoped.selected.has(candidate.id) && !shown.has(candidate.id));
-    setDialog({ kind: "confirm", target: { anchorId: data.anchor_id, chosen: counts.visible, hiddenSelected } });
-  }, [canMerge, data, visible, scoped.selected, counts.visible]);
+    setDialog({ kind: "confirm", target: { anchorId: data.anchor_id, chosen: counts.visible, hiddenSelected, view } });
+  }, [canMerge, data, visible, scoped.selected, counts.visible, view]);
 
   // A run that is still going when the page loads gets its progress view back, whatever anchor is open.
   useEffect(() => {
@@ -429,10 +431,10 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   // After a run the merged ids leave the selection, the store re-reads Immich, and the search runs again for the anchor.
   // A run keeps only ids chosen for its own anchor: its confirmation's, which a result that arrived behind it no longer holds,
   // or else the selection on screen when that selection was made on the run's anchor.
-  const afterRun = (run: MergeRun, selected: ReadonlySet<string>) => {
+  const afterRun = (run: MergeRun, selected: ReadonlySet<string>, keptView: View) => {
     const kept = pruneMerged(selected, run);
     update((base) => withSelected(base, pruneMerged(base.selected, run)));
-    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: keptView });
     setBanner({ anchorId, run, note: null });
     if (run.mode === "live") onMerged();
     void refresh().then(({ status: store, error: problem }) => {
@@ -446,7 +448,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const notReadyBeforeRun = () => {
     const target = dialog?.kind === "confirm" ? dialog.target : null;
     const keep = target !== null && target.anchorId === anchorId;
-    if (keep) setCarry({ anchorId, ids: targetIds(target), base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+    if (keep) setCarry({ anchorId, ids: targetIds(target), base: data, owner: null, view: target.view });
     const note = "The merge did not start because the face store was not ready, so nothing was merged.";
     setBanner({ anchorId, run: null, note: keep ? `${note} The selection is kept.` : note });
     recheck();
@@ -456,7 +458,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     if (finished === null) return;
     const ownRun = dialog?.kind === "confirm" && dialog.target.anchorId === finished.anchor_id;
     const onScreen = data?.anchor_id === finished.anchor_id ? scoped.selected : new Set<string>();
-    afterRun(finished, ownRun ? targetIds(dialog.target) : onScreen);
+    if (ownRun) afterRun(finished, targetIds(dialog.target), dialog.target.view);
+    else afterRun(finished, onScreen, view);
   };
 
   useEffect(() => {
