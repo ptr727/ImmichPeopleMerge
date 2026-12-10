@@ -139,14 +139,20 @@ describe("Routing", () => {
 
   it("follows a popstate that changes the page", async () => {
     window.location.hash = "#/status";
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(status) }));
+    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === "/api/store" ? unconfigured : status) }),
+      ),
+    );
     render(<App />);
     expect(screen.getByRole("link", { name: "Status" }).getAttribute("aria-current")).toBe("page");
     act(() => {
-      window.history.replaceState(null, "", "#/settings");
+      window.history.replaceState(null, "", "#/");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
-    expect(screen.getByRole("link", { name: "Settings" }).getAttribute("aria-current")).toBe("page");
-    await waitFor(() => expect(screen.getByRole("link", { name: "Status" }).getAttribute("aria-current")).toBeNull());
+    expect(screen.getByRole("link", { name: "Workbench" }).getAttribute("aria-current")).toBe("page");
+    await waitFor(() => expect(screen.getByText("The face store is not configured")).toBeTruthy());
   });
 });
