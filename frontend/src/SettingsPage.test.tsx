@@ -148,6 +148,16 @@ describe("Settings page", () => {
     expect(calls.filter((c) => c.key === "GET /api/face-settings/changes").length).toBeGreaterThan(1);
   });
 
+  it("labels a bool setting with the value the checkbox holds", async () => {
+    const toggle: FaceSetting = { ...base, key: "user.faces.enabled", scope: "user", title: "Face toggle", kind: "bool", value: true, default: true };
+    stub(document_({ settings: [toggle] }));
+    openSettings();
+    const box = await screen.findByLabelText("New value: On");
+    fireEvent.click(box);
+    expect(await screen.findByLabelText("New value: Off")).toBe(box);
+    expect(screen.queryByLabelText("New value: On")).toBeNull();
+  });
+
   it("shows the detail of a 409 from apply", async () => {
     stub(document_(), {
       "POST /api/face-settings/preview": () => ({ body: { key: base.key, value: 4, changes: [], fingerprint: "fp2" } }),

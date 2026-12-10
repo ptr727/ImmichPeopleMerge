@@ -153,7 +153,7 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
                 onChange={(e) => edit(e.target.checked)}
                 className={focus}
               />
-              New value: on
+              New value: {formatValue(draft === true)}
             </label>
           ) : (
             <div className="flex items-center gap-2">
