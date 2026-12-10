@@ -220,21 +220,48 @@ Contributions from people and from AI agents are welcome, and both are held to t
 
 The third-party tools, libraries, and actions this project depends on.
 
+- [actionlint][actionlint-link]: GitHub Actions workflow linter.
 - [Claude Code][claude-code-link]: AI coding agent that writes most of this project.
 - [Codecov][codecov-link]: Coverage reporting service.
 - [cspell][cspell-link]: Spell checker.
 - [Docker][docker-link]: Container build and runtime platform.
 - [editorconfig-checker][editorconfig-checker-link]: Line-ending and whitespace linter.
+- [ESLint][eslint-link]: JavaScript and TypeScript linter, with [typescript-eslint][typescript-eslint-link] and the React Hooks plugin.
+- [FastAPI][fastapi-link]: Web framework for the backend.
 - [GitHub Actions][github-actions-link]: CI and automation runner.
 - [GitHub Dependabot][dependabot-link]: Dependency update bot.
+- [Hatchling][hatchling-link]: Python build backend.
+- [HTTPX][httpx-link]: HTTP client for the Immich API.
 - [Immich][immich-link]: Self-hosted photo and video management platform.
+- [jsdom][jsdom-link]: Browser environment for the frontend unit tests.
 - [markdownlint-cli2][markdownlint-link]: Markdown linter.
+- [mypy][mypy-link]: Static type checker for Python, the one CI runs.
 - [Nerdbank.GitVersioning][nbgv-link]: Version computation from git height.
+- [Node.js][nodejs-link]: JavaScript runtime and npm, which build and test the frontend.
+- [NumPy][numpy-link]: Array math for the face embeddings.
 - [Paths Filter][paths-filter-link]: GitHub action that filters jobs by changed paths.
+- [Pillow][pillow-link]: Image library that cuts the face crops.
+- [Playwright][playwright-link]: Browser test runner for the end-to-end tests.
+- [PostgreSQL][postgresql-link]: Immich's database, which the tool reads through a read-only role.
 - [pre-commit][pre-commit-link]: Git hook manager.
-- [pyright][pyright-link]: Static type checker for Python.
+- [psycopg][psycopg-link]: PostgreSQL driver.
+- [Pydantic][pydantic-link]: Data validation for settings and requests.
+- [pyright][pyright-link]: Static type checker for Python, run in the editor through Pylance.
+- [pytest][pytest-link]: Python test runner, with [pytest-cov][pytest-cov-link] for coverage.
+- [Python][python-link]: Backend language and runtime.
+- [React][react-link]: UI library for the frontend.
 - [ruff][ruff-link]: Python linter and formatter.
+- [ShellCheck][shellcheck-link]: Shell script linter.
+- [shfmt][shfmt-link]: Shell script formatter.
+- [SQLite][sqlite-link]: Embedded database that holds the tool's state.
+- [Tailwind CSS][tailwindcss-link]: Utility-first CSS framework for the frontend.
+- [TanStack Virtual][tanstack-virtual-link]: Virtualized rendering for the long grids and lists.
+- [Testing Library][testing-library-link]: Component test helpers for React.
+- [TypeScript][typescript-link]: Typed language of the frontend.
 - [uv][uv-link]: Python package and project manager.
+- [Uvicorn][uvicorn-link]: ASGI server that runs the backend.
+- [Vite][vite-link]: Frontend build tool and development server.
+- [Vitest][vitest-link]: Frontend unit test runner.
 
 ## License
 
@@ -277,18 +304,47 @@ Licensed under the [MIT License][license]\
 
 <!-- External -->
 
+[actionlint-link]: https://github.com/rhysd/actionlint
 [claude-code-link]: https://claude.com/claude-code
 [codecov-link]: https://about.codecov.io/
 [cspell-link]: https://cspell.org
 [dependabot-link]: https://github.com/dependabot
 [docker-link]: https://www.docker.com/
 [editorconfig-checker-link]: https://github.com/editorconfig-checker/editorconfig-checker
+[eslint-link]: https://eslint.org/
+[fastapi-link]: https://fastapi.tiangolo.com/
 [github-actions-link]: https://github.com/actions
+[hatchling-link]: https://hatch.pypa.io/
+[httpx-link]: https://www.python-httpx.org/
 [immich-link]: https://immich.app
+[jsdom-link]: https://github.com/jsdom/jsdom
 [markdownlint-link]: https://github.com/DavidAnson/markdownlint-cli2
+[mypy-link]: https://mypy-lang.org/
 [nbgv-link]: https://github.com/dotnet/Nerdbank.GitVersioning
+[nodejs-link]: https://nodejs.org/
+[numpy-link]: https://numpy.org/
 [paths-filter-link]: https://github.com/dorny/paths-filter
+[pillow-link]: https://python-pillow.github.io/
+[playwright-link]: https://playwright.dev/
+[postgresql-link]: https://www.postgresql.org/
 [pre-commit-link]: https://pre-commit.com/
+[psycopg-link]: https://www.psycopg.org/
+[pydantic-link]: https://docs.pydantic.dev/
 [pyright-link]: https://github.com/microsoft/pyright
+[pytest-cov-link]: https://github.com/pytest-dev/pytest-cov
+[pytest-link]: https://docs.pytest.org/
+[python-link]: https://www.python.org/
+[react-link]: https://react.dev/
 [ruff-link]: https://docs.astral.sh/ruff/
+[shellcheck-link]: https://www.shellcheck.net/
+[shfmt-link]: https://github.com/mvdan/sh
+[sqlite-link]: https://sqlite.org/
+[tailwindcss-link]: https://tailwindcss.com/
+[tanstack-virtual-link]: https://tanstack.com/virtual
+[testing-library-link]: https://testing-library.com/
+[typescript-eslint-link]: https://typescript-eslint.io/
+[typescript-link]: https://www.typescriptlang.org/
 [uv-link]: https://docs.astral.sh/uv/
+[uvicorn-link]: https://www.uvicorn.org/
+[vite-link]: https://vite.dev/
+[vitest-link]: https://vitest.dev/

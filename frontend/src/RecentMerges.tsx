@@ -1,17 +1,16 @@
 import { useEffect, useState } from "react";
 import { getJson, isAbort, messageOf } from "./api";
-import { useJson } from "./hooks";
+import { usePersonName } from "./hooks";
 import MergeDialog from "./MergeDialog";
-import { outcomeLabel, shortId, toneOf } from "./merge";
+import { outcomeLabel, toneOf } from "./merge";
 import { Card } from "./ui";
-import type { Candidate, MergeRun, Person } from "./types";
+import type { Candidate, MergeRun } from "./types";
 
 const number = new Intl.NumberFormat("en-US");
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 function Anchor({ id }: { id: string }) {
-  const person = useJson<Person>(`/api/people/${encodeURIComponent(id)}`).data;
-  return <span title={id}>{person ? person.name || "Unnamed" : shortId(id)}</span>;
+  return <span title={id}>{usePersonName(id)}</span>;
 }
 
 export function counts(run: MergeRun): string {

@@ -5,7 +5,7 @@ FastAPI runs its sync endpoints on a thread pool, so every access to either goes
 """
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal, Protocol, cast
@@ -119,7 +119,11 @@ class Searched:
 
 @dataclass(frozen=True)
 class MergePerson:
-    """A person as a merge sees it: the identity fields and every face, recorded before the person is merged."""
+    """A person as a merge sees it: the identity fields and its faces, recorded before the person is merged.
+
+    For a person the view named in `every_face_of`, as the merge journal's view names each merged person, `face_ids`
+    is every face the source holds. That includes the faces the store leaves out. Otherwise it is the store faces.
+    """
 
     id: str
     name: str | None
@@ -450,24 +454,33 @@ class Workbench:
             del store
             return self._status
 
-    def merge_view(self, person_ids: Sequence[str], face_ids: Sequence[str]) -> MergeView:
-        """Re-read assignments, then report the requested people and faces that still exist, as one step."""
+    def merge_view(
+        self, person_ids: Sequence[str], face_ids: Sequence[str], *, every_face_of: Collection[str] = ()
+    ) -> MergeView:
+        """Re-read assignments, then report the requested people and faces that still exist, as one step.
+
+        The `face_ids` of each person named in `every_face_of` is read from the source and holds the faces the store
+        leaves out. Every other person's `face_ids` is its store faces, which need no source read of their own.
+        """
         with self._lock:
             store, _ = self._ready()
             if self._reread(store):
                 del store
                 raise NotReady(self._state, self._error)
             rows = {pid: store.person_index[pid] for pid in person_ids if pid in store.person_index}
-            faces_of: dict[int, list[str]] = {row: [] for row in rows.values()}
-            if rows:
-                owned = np.flatnonzero(np.isin(store.face_person, np.fromiter(rows.values(), dtype=np.int32)))
-                for face_row, person_row in zip(owned.tolist(), store.face_person[owned].tolist(), strict=True):
-                    faces_of[person_row].append(store.face_ids[face_row])
+            wanted = set(every_face_of)
+            every = [pid for pid in rows if pid in wanted]
+            faces_of: dict[str, Sequence[str]] = dict(
+                _store_faces(store, {pid: row for pid, row in rows.items() if pid not in wanted})
+            )
+            if every:
+                assert self._source is not None
+                faces_of.update(self._source.load_person_faces(every))
             people: dict[str, MergePerson] = {}
             for pid, row in rows.items():
                 record = store.people[row]
                 people[pid] = MergePerson(
-                    pid, record.name, record.is_hidden, record.feature_face_id, tuple(faces_of[row])
+                    pid, record.name, record.is_hidden, record.feature_face_id, tuple(faces_of.get(pid, ()))
                 )
             faces: dict[str, MergeFace] = {}
             for face_id in face_ids:
@@ -675,3 +688,14 @@ def _face_row(rows: _FaceRows, face_id: str, row: int) -> FaceRow:
 def _box(store: FaceStore, row: int) -> tuple[int, int, int, int]:
     box = store.boxes[row]
     return int(box[0]), int(box[1]), int(box[2]), int(box[3])
+
+
+def _store_faces(store: FaceStore, rows: Mapping[str, int]) -> dict[str, list[str]]:
+    """The store faces of each person, by person id, from the person rows given."""
+    faces_of: dict[str, list[str]] = {pid: [] for pid in rows}
+    if rows:
+        ids = {row: pid for pid, row in rows.items()}
+        owned = np.flatnonzero(np.isin(store.face_person, np.fromiter(rows.values(), dtype=np.int32)))
+        for face_row, person_row in zip(owned.tolist(), store.face_person[owned].tolist(), strict=True):
+            faces_of[ids[person_row]].append(store.face_ids[face_row])
+    return faces_of

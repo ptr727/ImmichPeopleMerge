@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 import type { ApplyResult, ChangeRecord, FaceSetting, FaceSettingsDocument, Preview, Settings, Status } from "./types";
+import { ApiError, messageOf, postJson, putJson } from "./api";
 import { Card, Note, Row } from "./ui";
 import { useChanges, useFaceSettings } from "./useFaceSettings";
 import { usePolled } from "./usePolled";
@@ -16,33 +17,6 @@ export function formatValue(value: unknown): string {
   if (typeof value === "boolean") return value ? "On" : "Off";
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
-}
-
-async function request<T>(url: string, method: string, body?: unknown): Promise<T> {
-  const response = await fetch(url, {
-    method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (!response.ok) {
-    let detail = `Request failed with HTTP ${response.status}`;
-    try {
-      const payload = (await response.json()) as { detail?: unknown };
-      if (typeof payload.detail === "string") detail = payload.detail;
-    } catch {
-      // The body was not JSON, so the HTTP status stands as the message.
-    }
-    throw new RequestError(response.status, detail);
-  }
-  return (await response.json()) as T;
-}
-
-class RequestError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
 }
 
 function Alert({ children }: { children: ReactNode }) {
@@ -84,10 +58,10 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
     setError(null);
     setSuccess(null);
     try {
-      setPreview(await request<Preview>("/api/face-settings/preview", "POST", { key: setting.key, value: parsed() }));
+      setPreview(await postJson<Preview>("/api/face-settings/preview", { key: setting.key, value: parsed() }));
     } catch (e) {
       setPreview(null);
-      setError(e instanceof Error ? e.message : String(e));
+      setError(messageOf(e));
     } finally {
       setBusy(false);
     }
@@ -98,7 +72,7 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
     setBusy(true);
     setError(null);
     try {
-      const result = await request<ApplyResult>("/api/face-settings/apply", "POST", {
+      const result = await postJson<ApplyResult>("/api/face-settings/apply", {
         key: preview.key,
         value: preview.value,
         fingerprint: preview.fingerprint,
@@ -107,12 +81,12 @@ function SettingCard({ setting, onApplied }: { setting: FaceSetting; onApplied: 
       setSuccess(result);
       onApplied();
     } catch (e) {
-      if (e instanceof RequestError && e.status === 409) {
+      if (e instanceof ApiError && e.status === 409) {
         setPreview(null);
         // A 409 means the preview no longer describes Immich; the server's detail says why.
         setError(e.message);
       } else {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(messageOf(e));
       }
     } finally {
       setBusy(false);
@@ -254,11 +228,11 @@ function ToolSettings({ onChanged }: { onChanged: () => void }) {
     setBusy(true);
     setPutError(null);
     try {
-      await request<Settings>("/api/settings", "PUT", { allow_immich_config_writes: value });
+      await putJson<Settings>("/api/settings", { allow_immich_config_writes: value });
       refetch();
       onChanged();
     } catch (e) {
-      setPutError(e instanceof Error ? e.message : String(e));
+      setPutError(messageOf(e));
     } finally {
       setBusy(false);
     }

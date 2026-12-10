@@ -99,6 +99,38 @@ describe("mergeMode", () => {
     expect(mode.reason).toBe("The API key lacks person.merge.");
   });
 
+  it("blocks, rather than announcing a simulation, when the permissions cannot be read and dry run is off", () => {
+    const mode = mergeMode(status(null));
+    expect(mode.dryRun).toBe(false);
+    expect(mode.reason).toBeNull();
+    expect(mode.blocked).not.toBeNull();
+    expect(mode.blocked).toContain("could not be read");
+    expect(mode.blocked).toContain("unknown");
+    expect(mode.blocked).not.toContain("lacks");
+    expect(confirmLabel(mode, [])).not.toContain("Simulate");
+    expect(confirmLabel(mode, [candidate("a")])).toBe("Merge");
+  });
+
+  it("blocks, naming the missing key, when no key is set and dry run is off", () => {
+    const base = status(null);
+    const mode = mergeMode({ ...base, key: { ...base.key, present: false } });
+    expect(mode.dryRun).toBe(false);
+    expect(mode.blocked).not.toBeNull();
+    expect(mode.blocked).toContain("No API key is set");
+  });
+
+  it("names the key problem first when the version check also fails", () => {
+    const mode = mergeMode(status(null, false, { in_range: false, merge_allowed: false }, "4.1.0"));
+    expect(mode.blocked).toContain("could not be read");
+    expect(mode.blocked).not.toContain("PEOPLEMERGE_ALLOW_UNTESTED_VERSION");
+  });
+
+  it("still simulates when dry run is on and the permissions cannot be read", () => {
+    const mode = mergeMode(status(null, true));
+    expect(mode).toMatchObject({ dryRun: true, reason: "Dry run is on in Settings.", blocked: null });
+    expect(confirmLabel(mode, [])).toBe("Simulate merge");
+  });
+
   it("blocks a live merge on an untested version and names the version, the range, and the override", () => {
     const untested = { in_range: false, merge_allowed: false };
     const mode = mergeMode(status(["person.merge"], false, untested, "4.1.0"));

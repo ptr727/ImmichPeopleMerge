@@ -23,11 +23,13 @@ Options:
   --no-merge       skip the two live stubs, and with them the merge specs
   --timeout SECS   upper bound for the whole run: build, containers, and tests together (default 1500).
                    The run is stopped and cleaned up when it is exceeded, and the exit status is 124.
+                   A run still going 120 s after that is killed outright (exit status 137, or a kill signal), so the script ends within
+                   SECS + 120 s even when a child ignores TERM. A killed run cannot clean up, so look for leftover ipm-e2e-* containers.
   --no-build       reuse frontend/dist instead of building it first
   --help           show this text
 
 Exit status: 0 when the tests pass, 64 when an argument is refused (nothing was started), 124 when the
-bound is exceeded. SIGINT or SIGTERM cleans up, then ends the script by that signal.
+bound is exceeded, and non-zero when cleanup leaves a container or network behind. SIGINT or SIGTERM cleans up, then ends the script by that signal.
 USAGE
 }
 
@@ -37,6 +39,7 @@ grep_pattern=""
 use_large=1
 use_merge=1
 limit=1500
+kill_grace="${E2E_KILL_GRACE:-120}"
 build=1
 extra=()
 
@@ -107,7 +110,7 @@ while (($#)); do
 done
 
 if [[ -z "${E2E_RUN_BOUNDED:-}" ]]; then
-    E2E_RUN_BOUNDED=1 exec timeout "$limit" "${BASH_SOURCE[0]}" "${args_copy[@]}"
+    E2E_RUN_BOUNDED=1 exec timeout --kill-after="$kill_grace" "$limit" "${BASH_SOURCE[0]}" "${args_copy[@]}"
 fi
 
 version="$(node -p "require('$root/frontend/package.json').devDependencies['@playwright/test']")"
@@ -116,25 +119,36 @@ python_image="python:3.14-slim"
 uv_version="0.13.13"
 name="ipm-e2e-$(date +%s)-$$"
 containers=()
+docker_bound=30
 
 cleanup() {
     local status=$?
     trap - EXIT
+    trap "" INT TERM
+    set +e
     if ((status == 64)); then
         status=1
     fi
-    local container
+    local container leftover
     for container in "${containers[@]}"; do
-        if docker container inspect "$container" >/dev/null 2>&1; then
-            docker rm -f "$container"
+        if timeout "$docker_bound" docker container inspect "$container" >/dev/null 2>&1; then
+            timeout "$docker_bound" docker rm -f "$container" || echo "run.sh: could not remove container $container" >&2
         fi
     done
-    if docker network inspect "$name" >/dev/null 2>&1; then
-        docker network rm "$name"
+    if timeout "$docker_bound" docker network inspect "$name" >/dev/null 2>&1; then
+        timeout "$docker_bound" docker network rm "$name" || echo "run.sh: could not remove network $name" >&2
     fi
     echo "--- left over after the run (both lists must be empty)"
-    docker ps -a --filter "network=$name" --format '{{.Names}}'
-    docker network ls --filter "name=$name" --format '{{.Name}}'
+    leftover="$(timeout "$docker_bound" docker ps -a --filter "name=^$name-" --format '{{.Names}}')" || leftover="could not list containers"
+    [[ -z "$leftover" ]] || {
+        echo "$leftover"
+        status=$((status == 0 ? 1 : status))
+    }
+    leftover="$(timeout "$docker_bound" docker network ls --filter "name=^$name\$" --format '{{.Name}}')" || leftover="could not list networks"
+    [[ -z "$leftover" ]] || {
+        echo "$leftover"
+        status=$((status == 0 ? 1 : status))
+    }
     exit "$status"
 }
 trap cleanup EXIT

@@ -25,6 +25,7 @@ from immich_people_merge.face_store import (
     FaceSource,
     FixtureSource,
     PersonRecord,
+    faces_by_person,
 )
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import render_asset
@@ -80,7 +81,11 @@ class StubPerson:
 
 @dataclass
 class Library:
-    """The people, faces, and photos a stub serves, mutable through merge and face reassignment."""
+    """The people, faces, and photos a stub serves, mutable through merge and face reassignment.
+
+    `outside_store` maps each face the store never loads, such as a hidden one, to its person.
+    A merge moves those faces with the person, as Immich moves every face.
+    """
 
     corpus: Corpus
     people: dict[str, StubPerson]
@@ -89,6 +94,7 @@ class Library:
     asset_sizes: dict[str, tuple[int, int]]
     # The edited image is the unedited one turned clockwise by the edit's angle, as Immich turns it.
     asset_edits: dict[str, AssetEdit] = field(default_factory=lambda: {})
+    outside_store: dict[str, str] = field(default_factory=lambda: {})
 
     @classmethod
     def from_corpus(cls, corpus: Corpus) -> Library:
@@ -127,6 +133,10 @@ class _LibrarySource:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self._faces.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> dict[str, list[str]]:
+        with self._stub.lock:
+            return faces_by_person(person_ids, [self._library.face_person, self._library.outside_store])
 
     def load_assignments(self) -> AssignmentSnapshot:
         with self._stub.lock:
@@ -323,9 +333,10 @@ class StubImmich:
                         results[source_id] = {"id": source_id, "success": False, "error": "unknown"}
                         continue
                     source = library.people[source_id]
-                    for face_id, person_id in library.face_person.items():
-                        if person_id == source_id:
-                            library.face_person[face_id] = target_id
+                    for owner_of in (library.face_person, library.outside_store):
+                        for face_id, person_id in owner_of.items():
+                            if person_id == source_id:
+                                owner_of[face_id] = target_id
                     # The target keeps its own name, and its feature face is never touched.
                     if not target.name and source.name:
                         target.name = source.name

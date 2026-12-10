@@ -243,6 +243,8 @@ INSERT_PERSON = sql.SQL("INSERT INTO {schema}.person VALUES (%s, %s, %s, %s, fal
 ARCHIVE_ASSET = sql.SQL("UPDATE {schema}.asset SET visibility = 'archive' WHERE id = %s")
 SIZE_ASSET = sql.SQL("UPDATE {schema}.asset SET width = %s, height = %s WHERE id = %s")
 DELETE_ASSET = sql.SQL('UPDATE {schema}.asset SET "deletedAt" = now() WHERE id = %s')
+HIDE_FACE = sql.SQL('UPDATE {schema}.asset_face SET "isVisible" = false WHERE id = %s')
+DELETE_FACE = sql.SQL('UPDATE {schema}.asset_face SET "deletedAt" = now() WHERE id = %s')
 INSERT_EDIT = sql.SQL(
     'INSERT INTO {schema}.asset_edit ("assetId", action, parameters, sequence) VALUES (%s, %s, %s::jsonb, %s)'
 )
@@ -319,6 +321,33 @@ def test_a_face_without_an_embedding_or_a_visible_asset_is_not_in_the_store(scra
     source = PostgresSource(scratch.options, MINE)
     assert list(source.load_faces(lambda: None).face_ids) == [face_id(1)]
     assert list(source.load_assignments().face_person) == [face_id(1)]
+
+
+@needs_database
+def test_person_faces_hold_the_faces_the_store_leaves_out_but_not_a_deleted_one(scratch: Scratch) -> None:
+    """Faces 1 to 5 are a store face, an EXIF face, a hidden face, and faces on an archived and a trashed asset."""
+    trashed, theirs, empty = face_id(700), face_id(701), face_id(802)
+    scratch.add_person(MINE, SHARED_GROUP, "Mine")
+    scratch.add_person(MINE, empty, "Nobody")
+    scratch.add_face(1, MINE, SHARED_GROUP, ASSET_A)
+    scratch.add_face(2, MINE, SHARED_GROUP, ASSET_A, embedding=None)
+    scratch.add_face(3, MINE, SHARED_GROUP, ASSET_A)
+    scratch.run(HIDE_FACE, (face_id(3),))
+    scratch.add_face(4, MINE, SHARED_GROUP, ASSET_B)
+    scratch.run(ARCHIVE_ASSET, (ASSET_B,))
+    scratch.add_face(5, MINE, SHARED_GROUP, trashed)
+    scratch.run(DELETE_ASSET, (trashed,))
+    scratch.add_face(6, MINE, SHARED_GROUP, ASSET_A)
+    scratch.run(DELETE_FACE, (face_id(6),))
+    scratch.add_face(7, OTHER, SHARED_GROUP, theirs)
+    scratch.add_face(8, MINE, None, ASSET_A)
+    source = PostgresSource(scratch.options, MINE)
+    assert sorted(source.load_faces(lambda: None).face_ids) == [face_id(1), face_id(8)]
+    every = source.load_person_faces([SHARED_GROUP, empty])
+    assert every == {SHARED_GROUP: [face_id(n) for n in range(1, 6)], empty: []}
+    assert source.load_person_faces([]) == {}
+    with pytest.raises(ValueError, match="person id"):
+        source.load_person_faces(["not-a-uuid"])
 
 
 @needs_database

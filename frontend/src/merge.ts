@@ -52,17 +52,29 @@ export function untestedReason(version: string | null, check: Status["version_ch
   return `${versionSubject(version)} the range this release was tested on (${range}), so ${consequence}. ${remedy}`;
 }
 
-// The server decides the mode at the start of a run from the same two inputs, so this only announces it in advance.
+export const keyUnknown = (status: Status): boolean => !status.key.present || status.key.permissions === null;
+
+// The server decides the mode at the start of a run, so this only announces it in advance.
+// It blocks where the key is unknown with dry run off, since a re-read of the permissions at run start may then run live.
 export function mergeMode(status: Status): MergeModeInfo {
   const { permissions } = status.key;
-  const dryRun = status.settings.dry_run || !grants(permissions, "person.merge");
+  const settingsDryRun = status.settings.dry_run;
+  const unknown = !settingsDryRun && keyUnknown(status);
+  const dryRun = settingsDryRun || (!unknown && !grants(permissions, "person.merge"));
   let reason: string | null = null;
-  if (status.settings.dry_run) reason = "Dry run is on in Settings.";
+  if (settingsDryRun) reason = "Dry run is on in Settings.";
   else if (dryRun) reason = "The API key lacks person.merge.";
   const check = status.version_check;
   const remedy = "Turn on Dry run in Settings to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.";
-  const blocked = dryRun || check.merge_allowed ? null : untestedReason(status.immich.version, check, "merging is off", remedy);
-  // An unreadable permission list is left to the server, which answers 502 or 403 with its own words.
+  let blocked: string | null = null;
+  if (unknown) {
+    const cause = status.key.present
+      ? "The API key's permissions could not be read, so whether it holds person.merge is unknown"
+      : "No API key is set (set IMMICH_API_KEY or IMMICH_API_KEY_FILE)";
+    blocked = `${cause}, so merging is off until that is resolved. Turn on Dry run in Settings to simulate meanwhile.`;
+  } else if (!dryRun && !check.merge_allowed) {
+    blocked = untestedReason(status.immich.version, check, "merging is off", remedy);
+  }
   return { dryRun, reason, canAssignFaces: dryRun || permissions === null || grants(permissions, "face.update"), blocked };
 }
 
@@ -70,6 +82,7 @@ export function mergeMode(status: Status): MergeModeInfo {
 // Loose faces the key cannot assign are not part of what it promises.
 export function confirmLabel(mode: MergeModeInfo, chosen: readonly Candidate[]): string {
   if (mode.dryRun) return "Simulate merge";
+  if (mode.blocked !== null) return "Merge";
   const { people, faces } = split(chosen);
   const sendFaces = mode.canAssignFaces ? faces.length : 0;
   const what = [people.length > 0 ? plural(people.length, "person", "people") : null, sendFaces > 0 ? plural(sendFaces, "face", "faces") : null]
