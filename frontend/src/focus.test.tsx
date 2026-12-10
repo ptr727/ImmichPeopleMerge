@@ -1,12 +1,16 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Modal from "./Modal";
 import PeopleBrowser, { type BrowserSession } from "./PeopleBrowser";
 import { DEFAULT_PEOPLE_QUERY } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
+import { IdleObserver } from "./testStubs";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 function Host() {
   const [open, setOpen] = useState(false);
@@ -42,8 +46,8 @@ describe("overlay focus", () => {
 });
 
 describe("global shortcuts", () => {
-  beforeAll(() => {
-    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  beforeEach(() => {
+    vi.stubGlobal("ResizeObserver", IdleObserver);
   });
 
   const session: BrowserSession = {
