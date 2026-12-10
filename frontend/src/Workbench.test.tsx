@@ -301,6 +301,39 @@ describe("AnchorView", () => {
     expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
   });
 
+  it("keeps the confirmation's unmerged ids when a fresh result for its anchor arrived behind it", async () => {
+    const stopped: MergeRun = {
+      ...run("anchor-a", "done", ["c0"]),
+      outcome: "stopped",
+      totals: { people: 2, faces: 0 },
+      not_attempted: [{ id: "c1", kind: "person", reason: "stopped" }],
+    };
+    serve({
+      people: { "anchor-a": personOf("anchor-a", "Person A"), "anchor-b": personOf("anchor-b", "Person B") },
+      candidates: { "anchor-a": result("anchor-a", ["c0", "c1"]) },
+      mergeAnswer: { code: 202, body: run("anchor-a", "running", ["c0", "c1"]) },
+      polled: stopped,
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-a", "unknown"));
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("candidate-count").textContent).toBe("2 candidates"));
+    press("ArrowRight", true);
+    press("ArrowRight", true);
+    expect(screen.getByTestId("selected-count").textContent).toBe("2 selected");
+    showAnchor("anchor-b");
+    await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("loading Person B"));
+    press("m");
+
+    showAnchor("anchor-a");
+    await waitFor(() => expect(screen.queryByTestId("anchor-notice")).toBeNull());
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+    fireEvent.click(screen.getByRole("button", { name: "Merge 2 people" }));
+    const close = await screen.findByRole("button", { name: "Close" }, { timeout: 3000 });
+    fireEvent.click(close);
+    await waitFor(() => expect(screen.getByTestId("selected-count").textContent).toBe("1 selected"));
+    expect(screen.getByTestId("merge-banner").textContent).toContain("Merge stopped");
+  });
+
   it("names the run's own anchor in the banner when the run ends while another anchor is open", async () => {
     serve({
       people: { "anchor-x": personOf("anchor-x", "Person X"), "anchor-y": personOf("anchor-y", "Person Y") },
