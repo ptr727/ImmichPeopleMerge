@@ -76,8 +76,18 @@ def test_environment_defaults_and_repr_hides_secrets() -> None:
     assert "s3cret" not in repr(env)
 
 
-def test_bad_port_falls_back() -> None:
-    assert load_environment({"PEOPLEMERGE_PORT": "abc"}).port == 8080
+def test_port_defaults_and_parses() -> None:
+    assert load_environment({}).port == 8080
+    assert load_environment({"PEOPLEMERGE_PORT": "  "}).port == 8080
+    assert load_environment({"PEOPLEMERGE_PORT": " 9000 "}).port == 9000
+    assert load_environment({"PEOPLEMERGE_PORT": "1"}).port == 1
+    assert load_environment({"PEOPLEMERGE_PORT": "65535"}).port == 65535
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-1", "65536", "80.5"])
+def test_bad_port_rejected_by_name(value: str) -> None:
+    with pytest.raises(ValueError, match="PEOPLEMERGE_PORT"):
+        load_environment({"PEOPLEMERGE_PORT": value})
 
 
 def test_version_override(monkeypatch: pytest.MonkeyPatch) -> None:
