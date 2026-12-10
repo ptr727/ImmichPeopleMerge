@@ -109,7 +109,7 @@ describe("mergeMode", () => {
     const base = status(null);
     const mode = mergeMode({ ...base, key: { ...base.key, present: false } });
     expect(mode.dryRun).toBe(true);
-    expect(mode.reason).toBe("No API key is set, so merging is only simulated.");
+    expect(mode.reason).toBe("No API key is set.");
   });
 
   it("blocks a live merge on an untested version and names the version, the range, and the override", () => {
