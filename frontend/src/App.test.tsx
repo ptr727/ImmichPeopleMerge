@@ -97,6 +97,23 @@ describe("Status page", () => {
     expect(screen.getByText(/version could not be read/)).toBeTruthy();
   });
 
+  it("names the version gate as the reason readable settings cannot be changed", async () => {
+    window.location.hash = "#/status";
+    const gated: Status = {
+      ...status,
+      immich: { ...status.immich, version: "9.9.9" },
+      admin_key: { present: true, permissions: ["adminConfig.read", "adminConfig.update"], error: null },
+      modes: { ...status.modes, settings_readable: true, settings_writable: false },
+      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Settings read-only")).toBeTruthy());
+    const note = screen.getByText(/so Immich settings can be read but not changed/).textContent;
+    expect(note).toContain("Immich 9.9.9 is outside the tested range 3.4.2 to 4.0.0");
+    expect(note).toContain("PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true");
+  });
+
   it("shows an error banner when the request fails", async () => {
     window.location.hash = "#/status";
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) }));
