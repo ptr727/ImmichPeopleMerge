@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -88,7 +88,7 @@ class FaceRow:
     image_width: int
     image_height: int
     photo_date: datetime
-    edit: AssetEdit | None = None
+    edit: AssetEdit | None
 
 
 @dataclass(frozen=True)
@@ -166,17 +166,7 @@ class _Lookup:
         row = self.face_index.get(face_id)
         if row is None:
             raise UnknownIdError(face_id)
-        asset = self.assets[int(self.face_asset[row])]
-        box = self.boxes[row]
-        return FaceRow(
-            id=face_id,
-            asset_id=asset.id,
-            box=(int(box[0]), int(box[1]), int(box[2]), int(box[3])),
-            image_width=int(self.image_sizes[row][0]),
-            image_height=int(self.image_sizes[row][1]),
-            photo_date=asset.local_datetime,
-            edit=self.asset_edits.get(asset.id),
-        )
+        return _face_row(self, face_id, row)
 
 
 @dataclass(frozen=True)
@@ -585,18 +575,6 @@ class Workbench:
                 raise UnknownIdError(person_id)
             return self._person_row(store, row)
 
-    def _face_row(self, store: FaceStore, row: int) -> FaceRow:
-        asset = store.assets[int(store.face_asset[row])]
-        return FaceRow(
-            id=store.face_ids[row],
-            asset_id=asset.id,
-            box=_box(store, row),
-            image_width=int(store.image_sizes[row][0]),
-            image_height=int(store.image_sizes[row][1]),
-            photo_date=asset.local_datetime,
-            edit=store.asset_edits.get(asset.id),
-        )
-
     def person_faces(self, person_id: str, near: datetime | None = None, limit: int = 100) -> PersonFaces:
         """A person's faces by date ascending, or by distance in time from `near` when given."""
         with self._lock:
@@ -613,7 +591,9 @@ class Workbench:
                 keys = times
             order = np.lexsort((rows, keys))
             page = rows[order][:limit]
-            return PersonFaces(person_id, int(rows.size), tuple(self._face_row(store, int(row)) for row in page))
+            return PersonFaces(
+                person_id, int(rows.size), tuple(_face_row(store, store.face_ids[int(row)], int(row)) for row in page)
+            )
 
     def asset_faces(self, asset_id: str) -> AssetFaces:
         """Every face on an asset with its person, including loose faces."""
@@ -660,6 +640,36 @@ class Workbench:
 
 def _name_key(person: PersonRecord, row: int) -> tuple[str, str, int]:
     return ((person.name or "").casefold(), person.id, row)
+
+
+class _FaceRows(Protocol):
+    """The per-row face arrays the store and the lock-free lookup hold."""
+
+    @property
+    def face_asset(self) -> NDArray[np.int32]: ...
+    @property
+    def boxes(self) -> NDArray[np.int32]: ...
+    @property
+    def image_sizes(self) -> NDArray[np.int32]: ...
+    @property
+    def assets(self) -> list[AssetRecord]: ...
+    @property
+    def asset_edits(self) -> Mapping[str, AssetEdit]: ...
+
+
+def _face_row(rows: _FaceRows, face_id: str, row: int) -> FaceRow:
+    """The one place a `FaceRow` is built, so every reader of a face sees the same fields."""
+    asset = rows.assets[int(rows.face_asset[row])]
+    box = rows.boxes[row]
+    return FaceRow(
+        id=face_id,
+        asset_id=asset.id,
+        box=(int(box[0]), int(box[1]), int(box[2]), int(box[3])),
+        image_width=int(rows.image_sizes[row][0]),
+        image_height=int(rows.image_sizes[row][1]),
+        photo_date=asset.local_datetime,
+        edit=rows.asset_edits.get(asset.id),
+    )
 
 
 def _box(store: FaceStore, row: int) -> tuple[int, int, int, int]:
