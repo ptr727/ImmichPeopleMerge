@@ -216,15 +216,6 @@ def test_a_search_sees_a_merge_made_through_immich(tmp_path: Path, corpus: Corpu
     assert after["assignment_generation"] == 1
 
 
-def test_refresh_refuses_a_form_post(tmp_path: Path, corpus: Corpus) -> None:
-    client, _ = make_app(tmp_path, library_stub(corpus))
-    before = client.get("/api/store").json()
-    assert client.post("/api/refresh").status_code == 422
-    assert client.post("/api/refresh", data={"a": "b"}).status_code == 422
-    assert client.post("/api/refresh", json={"a": 1}).status_code == 422
-    assert client.get("/api/store").json() == before
-
-
 def test_refresh_rereads_assignments(tmp_path: Path, corpus: Corpus) -> None:
     stub = library_stub(corpus)
     client, _ = make_app(tmp_path, stub)
@@ -784,3 +775,24 @@ def test_store_cancel_refuses_a_body_a_cross_site_form_could_send(
     assert bench.wait(10)
     # The refused request never set the flag.
     assert client.get("/api/store").json()["state"] == "ready"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"content": "{}", "headers": {"content-type": "text/plain"}},
+        {"content": "{}", "headers": {"content-type": "application/x-www-form-urlencoded"}},
+        {"content": ""},
+        {"json": {"force": True}},
+    ],
+)
+def test_refresh_refuses_a_body_a_cross_site_form_could_send(
+    tmp_path: Path, corpus: Corpus, kwargs: dict[str, Any]
+) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    people = client.get("/api/people?limit=500").json()["people"]
+    ImmichClient(URL, KEY, transport=stub.transport()).merge_people([people[-1]["id"], people[-2]["id"]])
+    assert client.post("/api/refresh", **kwargs).status_code == 422
+    assert client.get("/api/store").json()["assignment_generation"] == 0
+    assert client.post("/api/refresh", json={}).json()["assignment_generation"] == 1
