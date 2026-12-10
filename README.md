@@ -45,6 +45,13 @@ See [Release History][history] for complete release notes and older versions.
 ## Table of Contents <!-- omit from toc -->
 
 - [Setup](#setup)
+  - [Requirements](#requirements)
+  - [1. Create the Read-Only Database Role](#1-create-the-read-only-database-role)
+  - [2. Create the API Key](#2-create-the-api-key)
+  - [3. Prepare the Files](#3-prepare-the-files)
+  - [4. Start It](#4-start-it)
+  - [5. Turn Off Dry Run](#5-turn-off-dry-run)
+  - [Configuration](#configuration)
 - [How This Project Is Built](#how-this-project-is-built)
 - [Questions or Issues](#questions-or-issues)
 - [Contributing](#contributing)
@@ -231,6 +238,10 @@ The third-party tools, libraries, and actions this project depends on.
 Licensed under the [MIT License][license]\
 ![GitHub License][license-shield]
 
+<!-- Sections -->
+
+[setup]: #setup
+
 <!-- Shields -->
 
 [codecov-shield]: https://img.shields.io/codecov/c/github/ptr727/ImmichPeopleMerge?logo=codecov&label=Coverage
@@ -260,7 +271,6 @@ Licensed under the [MIT License][license]\
 [design]: ./docs/DESIGN.md
 [history]: ./HISTORY.md
 [license]: ./LICENSE
-[setup]: #setup
 
 <!-- External -->
 
