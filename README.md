@@ -168,6 +168,7 @@ The tool keeps a journal of every run, listed under Recent merges on the Status 
 | `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` | `true` allows live merges on an Immich version outside the tested range | unset |
 
 `/config` holds `settings.json` and the `state.db` journal, and `/cache` holds the face crop cache.
+Stop the tool while you upgrade Immich across a major version, and check the Status page once it is back.
 
 `settings.json` holds the tool's own settings.
 The tool applies a hand edit without a restart, and keeps the last good settings while the file cannot be read.
@@ -179,7 +180,6 @@ The tool applies a hand edit without a restart, and keeps the last good settings
 | `merge_chunk_size` | People per merge call | `50` |
 | `theme` | `dark` or `light` | `dark` |
 | `allow_immich_config_writes` | Lets the tool change Immich settings, set by the Settings page checkbox | `false` |
-Stop the tool while you upgrade Immich across a major version, and check the Status page once it is back.
 
 ## How This Project Is Built
 
