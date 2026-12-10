@@ -53,7 +53,7 @@ It is the maintainer's first project built this way, and this section says so pl
 - **The maintainer writes the specification.** The problem, the requirements, the design decisions, and the [design document][design] come from the maintainer.
 - **The agent writes most of the code, tests, and documentation.** It works from that specification and the rules in [AGENTS.md][agents].
 - **The maintainer validates the result.** Each feature is tested by hand against a disposable copy of a real Immich library before it is trusted.
-- **Automated gates check every change.** Linters, a strict mypy type check, and tests run on every change, and an independent agent review runs before each pull request.
+- **Automated gates check every change.** Linters, strict mypy and TypeScript type checks, and tests run on every change, and an independent agent review runs before each pull request.
 
 A change is not merged because an agent wrote it or because the gates pass.
 It is merged once the maintainer has tested it and accepts it.

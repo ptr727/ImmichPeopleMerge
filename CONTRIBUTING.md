@@ -47,7 +47,7 @@ A good issue is one problem, stated so the maintainer can reproduce it.
 - **Target `develop`.** Every change reaches `main` through `develop`.
 - **Keep it focused.** One change per pull request, with no unrelated reformatting or renaming.
 - **Link the issue it resolves**, or explain the problem in the description where there is none.
-- **Run the gates locally first.** In the repository root, run `uv run ruff format --check`, `uv run ruff check`, `uv run mypy`, and `uv run pytest`. The type check CI runs is mypy, while pyright runs only in the editor through Pylance. In `frontend/`, run `npm ci`, then `npm run lint`, `npm run typecheck`, `npm test -- --run`, and `npm run build`. Then run `frontend/e2e/run.sh --no-large`, the Playwright gate the CI frontend job enforces, which needs Docker.
+- **Run the gates locally first.** In the repository root, run `uv run ruff format --check`, `uv run ruff check`, `uv run mypy`, and `uv run pytest`. The Python type check CI runs is mypy, while pyright runs only in the editor through Pylance. In `frontend/`, run `npm ci`, then `npm run lint`, `npm run typecheck`, `npm test -- --run`, and `npm run build`. Then run `frontend/e2e/run.sh --no-large`, the Playwright gate the CI frontend job enforces, which needs Docker.
 - **Add or update tests** for every behavior the change adds or fixes.
 - **Say how you verified it.** State what you ran and what you observed, beyond the gates passing.
 - **Answer every review comment**, with a fix or with the evidence for declining it.
