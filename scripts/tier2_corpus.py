@@ -6,21 +6,19 @@ verified against the manifest on download and again each time the cache is read.
 """
 
 import argparse
-import contextlib
 import hashlib
 import json
 import os
-import signal
 import sys
 import time
-import types
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
+
+from immich_people_merge import interrupt
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "tests" / "tier2" / "corpus.json"
@@ -95,52 +93,6 @@ def load_manifest(path: Path = MANIFEST) -> Corpus:
 def cache_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     return Path(base) / "immich-people-merge" / "tier2-corpus"
-
-
-received: list[int] = []
-
-
-def on_signal(signum: int, frame: types.FrameType | None) -> None:
-    """Take SIGINT and SIGTERM on one path: record the first, raise KeyboardInterrupt, and ignore any later one."""
-    if received or (frame is not None and frame.f_code is on_signal.__code__):
-        return
-    received.append(signum)
-    raise KeyboardInterrupt
-
-
-def install_signal_handlers(signals: Sequence[signal.Signals] = (signal.SIGINT, signal.SIGTERM)) -> None:
-    """Install on_signal, leaving a SIGINT that was inherited as ignored ignored."""
-    for sig in signals:
-        if sig == signal.SIGINT and signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
-            continue
-        signal.signal(sig, on_signal)
-
-
-def reraise_signal(name: str) -> int:
-    """Print one line naming the signal, then end the process by that signal; return the status where it cannot."""
-    signum = received[0] if received else int(signal.SIGINT)
-    print(f"{name}: interrupted by {signal.Signals(signum).name}", file=sys.stderr)
-    with contextlib.suppress(OSError):
-        sys.stdout.flush()
-        sys.stderr.flush()
-    if sys.platform == "win32":
-        return 130
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
-    return 128 + signum
-
-
-def run_interruptible(
-    entry: Callable[[], int],
-    name: str,
-    signals: Sequence[signal.Signals] = (signal.SIGINT, signal.SIGTERM),
-) -> int:
-    """Run entry with the signal handlers installed; an interrupt unwinds it, then ends the process by the signal."""
-    install_signal_handlers(signals)
-    try:
-        return entry()
-    except KeyboardInterrupt:
-        return reraise_signal(name)
 
 
 def cached_path(image: CorpusImage, directory: Path) -> Path:
@@ -224,4 +176,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(run_interruptible(main, "tier2_corpus"))
+    sys.exit(interrupt.run_interruptible(main, "tier2_corpus"))

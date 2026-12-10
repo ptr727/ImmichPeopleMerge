@@ -4,7 +4,6 @@ import socket
 import subprocess
 import sys
 import time
-import types
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -130,42 +129,6 @@ def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals) -> No
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
-
-
-def test_handler_records_the_first_signal_and_ignores_later_ones(monkeypatch: pytest.MonkeyPatch) -> None:
-    received: list[int] = []
-    monkeypatch.setattr(stub_server, "received", received)
-    with pytest.raises(KeyboardInterrupt):
-        stub_server.on_signal(signal.SIGTERM, None)
-    stub_server.on_signal(signal.SIGINT, None)
-    assert received == [signal.SIGTERM]
-
-
-def test_handler_ignores_a_signal_that_interrupts_itself(monkeypatch: pytest.MonkeyPatch) -> None:
-    received: list[int] = []
-    monkeypatch.setattr(stub_server, "received", received)
-    fired: list[bool] = []
-
-    def profile(frame: types.FrameType, event: str, _arg: object) -> None:
-        if event == "call" and frame.f_code is stub_server.on_signal.__code__ and not fired:
-            fired.append(True)
-            stub_server.on_signal(signal.SIGINT, frame)
-
-    sys.setprofile(profile)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            stub_server.on_signal(signal.SIGTERM, None)
-    finally:
-        sys.setprofile(None)
-    assert received == [signal.SIGTERM]
-
-
-def test_an_ignored_sigint_stays_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
-    installed: dict[int, object] = {}
-    monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_IGN)
-    monkeypatch.setattr(signal, "signal", lambda sig, handler: installed.setdefault(sig, handler))
-    stub_server.install_signal_handlers()
-    assert installed == {signal.SIGTERM: stub_server.on_signal}
 
 
 def test_build_stub_has_both_keys_and_a_library() -> None:

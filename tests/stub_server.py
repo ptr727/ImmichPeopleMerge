@@ -8,9 +8,6 @@ Stop it with SIGINT or SIGTERM. Both shut the servers down, then end the process
 """
 
 import argparse
-import contextlib
-import os
-import signal
 import sys
 import tempfile
 import threading
@@ -18,7 +15,6 @@ import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import FrameType
 
 import httpx
 import uvicorn
@@ -28,6 +24,7 @@ from immich_people_merge import synthetic
 from immich_people_merge.api import Dependencies, create_app
 from immich_people_merge.config import Environment, Settings, SettingsStore
 from immich_people_merge.immich_schema import DatabaseStatus
+from immich_people_merge.interrupt import run_interruptible
 from immich_people_merge.workbench import Workbench
 
 MAIN_KEY = "stub-main-key"
@@ -250,46 +247,5 @@ def main(argv: Sequence[str] | None = None) -> int:
             stub_http.server_close()
 
 
-received: list[int] = []
-
-
-def on_signal(signum: int, frame: FrameType | None) -> None:
-    """Take SIGINT and SIGTERM on one path: record the first, raise KeyboardInterrupt, and ignore any later one."""
-    if received or (frame is not None and frame.f_code is on_signal.__code__):
-        return
-    received.append(signum)
-    raise KeyboardInterrupt
-
-
-def install_signal_handlers() -> None:
-    """Install on_signal for both signals, leaving a SIGINT that was inherited as ignored ignored."""
-    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
-        signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
-
-
-def reraise_signal() -> int:
-    """Print one line naming the signal, then end the process by it; return the status where it cannot."""
-    signum = received[0] if received else int(signal.SIGINT)
-    print(f"stub_server: interrupted by {signal.Signals(signum).name}", file=sys.stderr)
-    with contextlib.suppress(OSError):
-        sys.stdout.flush()
-        sys.stderr.flush()
-    if sys.platform == "win32":
-        return 130
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
-    return 128 + signum
-
-
-def run() -> int:
-    """Run main with the signal handlers installed; an interrupt unwinds it, then ends the process by the signal."""
-    install_signal_handlers()
-    try:
-        return main()
-    except KeyboardInterrupt:
-        return reraise_signal()
-
-
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(run_interruptible(main, "stub_server"))

@@ -31,6 +31,8 @@ from typing import Any, cast
 import httpx
 import psycopg
 
+from immich_people_merge import interrupt
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tier2_corpus
 
@@ -609,4 +611,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(tier2_corpus.run_interruptible(main, "tier2", (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)))
+    sys.exit(interrupt.run_interruptible(main, "tier2", (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)))

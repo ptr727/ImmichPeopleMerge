@@ -8,16 +8,12 @@ import argparse
 import resource
 import sys
 import time
-from pathlib import Path
 
 import numpy as np
 
-from immich_people_merge import synthetic
+from immich_people_merge import interrupt, synthetic
 from immich_people_merge.candidates import DEFAULT_BUDGET, DEFAULT_MAX_EXEMPLARS, CandidateEngine
 from immich_people_merge.face_store import FaceStore, FixtureSource
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import tier2_corpus
 
 TARGETS = {0: 20.0, 1: 5.0}
 
@@ -61,4 +57,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(tier2_corpus.run_interruptible(main, "bench_candidates"))
+    sys.exit(interrupt.run_interruptible(main, "bench_candidates"))
