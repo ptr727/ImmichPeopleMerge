@@ -73,7 +73,7 @@
             "command": "uv",
             "args": [
                 "run",
-                "pyright"
+                "mypy"
             ],
             "problemMatcher": [],
             "presentation": {
