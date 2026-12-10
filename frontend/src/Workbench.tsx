@@ -392,7 +392,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   useEffect(() => cancelDwell, [cancelDwell]);
 
   const mergeInfo = status ? mergeMode(status) : null;
-  const canMerge = resultAnchor !== null && counts.visible.length > 0 && mergeInfo !== null;
+  const canMerge = counts.visible.length > 0 && mergeInfo !== null;
   // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.
   const openConfirm = useCallback(() => {
     if (!canMerge || resultAnchor === null || data === null) return;
@@ -440,10 +440,14 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       retry();
     });
   };
-  // A selection belongs to the result it was made on, so it is kept only when that result is the open anchor's.
+  // A selection belongs to the result it was made on, so the confirmation's selection is kept only when its anchor is the open one.
   const notReadyBeforeRun = () => {
-    const keep = resultAnchor === anchorId;
-    if (keep) setCarry({ anchorId, ids: scoped.selected, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+    const target = dialog?.kind === "confirm" ? dialog.target : null;
+    const keep = target !== null && target.anchorId === anchorId;
+    if (keep) {
+      const ids = new Set([...target.chosen, ...target.hiddenSelected].map((candidate) => candidate.id));
+      setCarry({ anchorId, ids, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+    }
     const note = "The merge did not start because the face store was not ready, so nothing was merged.";
     setBanner({ anchorId, run: null, note: keep ? `${note} The selection is kept.` : note });
     recheck();

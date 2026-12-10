@@ -258,6 +258,19 @@ describe("AnchorView", () => {
     expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
   });
 
+  it("does not say the selection is kept when the store refuses a confirmation the loading anchor's result arrived behind", async () => {
+    const later = deferred<CandidatesResponse>();
+    await mismatch({ later: { "anchor-b": later.promise }, mergeAnswer: { code: 503, body: { detail: { state: "loading", error: null } } } });
+    press("m");
+    await act(async () => later.resolve(result("anchor-b", ["c0", "c1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await waitFor(() => expect(screen.getByTestId("merge-note").textContent).toContain("nothing was merged"));
+    expect(screen.getByTestId("merge-note").textContent).not.toContain("The selection is kept");
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByTestId("selected-count").textContent).toBe("0 selected");
+  });
+
   it("names the run's own anchor in the banner when the run ends while another anchor is open", async () => {
     serve({
       people: { "anchor-x": personOf("anchor-x", "Person X"), "anchor-y": personOf("anchor-y", "Person Y") },
