@@ -68,6 +68,19 @@ describe("Status page", () => {
     expect(screen.queryByText(/outside the tested range/)).toBeNull();
   });
 
+  it("does not claim the key lacks person.merge when its permissions are unread", async () => {
+    window.location.hash = "#/status";
+    const unread: Status = {
+      ...status,
+      settings: { ...status.settings, dry_run: false },
+      key: { present: true, permissions: null, error: "unreachable" },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(unread) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Merge mode unknown")).toBeTruthy());
+    expect(screen.queryByText(/lacks person\.merge/)).toBeNull();
+  });
+
   it("keeps the dry-run badge and the version note when dry run is on and the version is untested", async () => {
     window.location.hash = "#/status";
     const gated: Status = {
