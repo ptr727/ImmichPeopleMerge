@@ -3,7 +3,7 @@ import Busy from "./Busy";
 import CandidateGrid, { DENSITIES, GAP, PAD, type Density, type Reveal } from "./CandidateGrid";
 import DistanceSlider from "./DistanceSlider";
 import { Chip, Segmented, chip } from "./controls";
-import { faceUrl, getJson, postJson } from "./api";
+import { faceUrl, getJson } from "./api";
 import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
@@ -14,7 +14,7 @@ import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { clearJsonCache, useCandidates, useJson, useLocationChange, useSize, useStore } from "./hooks";
+import { clearJsonCache, useCandidates, useJson, useLocationChange, useSize, useStore, type RefreshResult } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -75,18 +75,27 @@ interface Carry {
   // The result on screen when the run ended, which the carry must not bind to.
   base: CandidatesResponse | null;
   owner: CandidatesResponse | null;
+  view: View;
+}
+
+interface View {
+  slider: number;
+  kind: KindFilter;
+  unnamedOnly: boolean;
+  includeHidden: boolean;
+  minFaces: number;
+  sort: SortKey;
+}
+
+type Banner = { anchorId: string; run: MergeRun | null; note: string | null };
+
+interface RunEnd {
+  carry: Carry | null;
+  banner: Banner | null;
 }
 
 type Dialog = { kind: "confirm" } | { kind: "run"; run: MergeRun; readOnly: boolean };
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
-
-// A refresh failure is reported rather than hidden, and the search runs again either way.
-function postRefresh(): Promise<string | null> {
-  return postJson("/api/refresh", {}).then(
-    () => null,
-    (error: unknown) => (error instanceof Error ? error.message : String(error)),
-  );
-}
 
 const nameOf = (person: Person | null): string => (person ? person.name || "Unnamed" : "...");
 
@@ -138,10 +147,14 @@ interface AnchorViewProps {
   onChangePerson: () => void;
   // A live run moved people, so the browser's listing is out of date.
   onMerged: () => void;
+  refresh: () => Promise<RefreshResult>;
+  recheck: () => void;
+  kept: RunEnd | null;
+  onKeep: (kept: RunEnd | null) => void;
 }
 
-function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: AnchorViewProps) {
-  const fetched = useCandidates(anchorId);
+function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh, recheck, kept, onKeep }: AnchorViewProps) {
+  const fetched = useCandidates(anchorId, recheck);
   const { error, loading, retry } = fetched;
   const data = fetched.data;
   // The header follows the URL, and everything tied to the grid follows the result that the grid shows.
@@ -153,14 +166,17 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
 
   // The chips start at the preset the person card chose, and a new anchor or preset starts them again.
   const presetKey = `${anchorId}|${mode}`;
-  const [chips, setChips] = useState<{ key: string; kind: KindFilter; unnamedOnly: boolean }>({ key: presetKey, kind: "both", unnamedOnly: mode === "unknown" });
+  const [restored] = useState<View | null>(() => (kept?.carry?.anchorId === anchorId ? kept.carry.view : null));
+  const [chips, setChips] = useState<{ key: string; kind: KindFilter; unnamedOnly: boolean }>(() =>
+    restored === null ? { key: presetKey, kind: "both", unnamedOnly: mode === "unknown" } : { key: presetKey, kind: restored.kind, unnamedOnly: restored.unnamedOnly },
+  );
   const live = chips.key === presetKey ? chips : { key: presetKey, kind: "both" as KindFilter, unnamedOnly: mode === "unknown" };
   const { kind, unnamedOnly } = live;
   const setKind = (value: KindFilter) => setChips({ ...live, kind: value });
   const setUnnamedOnly = (update: (previous: boolean) => boolean) => setChips({ ...live, unnamedOnly: update(live.unnamedOnly) });
-  const [includeHidden, setIncludeHidden] = useState(true);
-  const [minFaces, setMinFaces] = useState(1);
-  const [sort, setSort] = useState<SortKey>("distance");
+  const [includeHidden, setIncludeHidden] = useState(restored?.includeHidden ?? true);
+  const [minFaces, setMinFaces] = useState(restored?.minFaces ?? 1);
+  const [sort, setSort] = useState<SortKey>(restored?.sort ?? "distance");
   const [density, setDensity] = useState<Density>("medium");
   const [override, setOverride] = useState<{ owner: CandidatesResponse; value: number } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -171,8 +187,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
   const [help, setHelp] = useState(false);
   const [reveal, setReveal] = useState<Reveal | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [banner, setBanner] = useState<{ anchorId: string; run: MergeRun; note: string | null } | null>(null);
-  const [carry, setCarry] = useState<Carry | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(() => (kept?.banner?.anchorId === anchorId ? kept.banner : null));
+  const [carry, setCarry] = useState<Carry | null>(() => (kept?.carry?.anchorId === anchorId ? kept.carry : null));
+  useEffect(() => onKeep({ carry: carry?.owner === null ? carry : null, banner }), [carry, banner, onKeep]);
 
   const [gridEl, setGridEl] = useState<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -192,7 +209,10 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
   }, [data, carry]);
   const scoped = sel.owner === data ? sel : seeded;
   if (carry !== null && carry.anchorId !== anchorId) setCarry(null);
-  else if (carry !== null && carry.owner === null && data !== null && data !== carry.base && data.anchor_id === carry.anchorId) setCarry({ ...carry, owner: data });
+  else if (carry !== null && carry.owner === null && data !== null && data !== carry.base && data.anchor_id === carry.anchorId) {
+    setCarry({ ...carry, owner: data });
+    setOverride({ owner: data, value: override !== null && override.owner === carry.base ? override.value : carry.view.slider });
+  }
   if (banner !== null && banner.anchorId !== anchorId) setBanner(null);
   const hover = hoverState !== null && hoverState.owner === data ? hoverState.candidate : null;
 
@@ -405,13 +425,20 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
   const afterRun = (run: MergeRun) => {
     const kept = pruneMerged(scoped.selected, run);
     update((base) => ({ ...base, selected: pruneMerged(base.selected, run), rangeBase: null }));
-    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null });
+    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
     setBanner({ anchorId, run, note: null });
     if (run.mode === "live") onMerged();
-    postRefresh().then((problem) => {
+    void refresh().then(({ status: store, error: problem }) => {
+      if (store !== null && store.state !== "ready") return;
+      clearJsonCache();
       if (problem !== null) setBanner((previous) => (previous === null ? previous : { ...previous, note: `Candidates were not refreshed: ${problem}` }));
       retry();
     });
+  };
+  const notReadyBeforeRun = () => {
+    setCarry({ anchorId, ids: scoped.selected, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
+    setBanner({ anchorId, run: null, note: "The merge did not start because the face store was not ready, so nothing was merged. The selection is kept." });
+    recheck();
   };
   const closeDialog = (finished: MergeRun | null) => {
     setDialog(null);
@@ -620,10 +647,22 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
       </div>
       {banner !== null && (
         <>
-          <MergeBanner run={banner.run} anchorName={anchorName} onReport={() => setDialog({ kind: "run", run: banner.run, readOnly: true })} onDismiss={() => setBanner(null)} />
+          {banner.run !== null && (
+            <MergeBanner
+              run={banner.run}
+              anchorName={anchorName}
+              onReport={() => banner.run !== null && setDialog({ kind: "run", run: banner.run, readOnly: true })}
+              onDismiss={() => setBanner(null)}
+            />
+          )}
           {banner.note !== null && (
-            <p role="alert" className="border-b border-line bg-bad-bg px-3 py-1.5 text-sm text-bad-fg">
-              {banner.note}
+            <p role="alert" className="flex items-center gap-3 border-b border-line bg-bad-bg px-3 py-1.5 text-sm text-bad-fg" data-testid="merge-note">
+              <span className="flex-1">{banner.note}</span>
+              {banner.run === null && (
+                <button type="button" onClick={() => setBanner(null)} className="rounded bg-raised px-2.5 py-1 font-medium text-fg hover:bg-line focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none">
+                  Dismiss
+                </button>
+              )}
             </p>
           )}
         </>
@@ -784,6 +823,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
           readOnly={dialog.kind === "run" && dialog.readOnly}
           lookup={lookup}
           onClose={closeDialog}
+          onNotReady={notReadyBeforeRun}
         />
       )}
     </div>
@@ -791,7 +831,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged }: Anchor
 }
 
 // With no anchor open a run that is still going reopens its progress view over the people browser.
-function AttachedRun({ onMerged }: { onMerged: () => void }) {
+function AttachedRun({ onMerged, refresh }: { onMerged: () => void; refresh: () => Promise<RefreshResult> }) {
   const [run, setRun] = useState<MergeRun | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -808,7 +848,7 @@ function AttachedRun({ onMerged }: { onMerged: () => void }) {
         setRun(null);
         if (finished === null) return;
         onMerged();
-        void postRefresh();
+        void refresh().then(() => clearJsonCache());
       }}
     />
   );
@@ -816,25 +856,33 @@ function AttachedRun({ onMerged }: { onMerged: () => void }) {
 
 interface ReadyProps {
   status: Status | null;
+  refresh: () => Promise<RefreshResult>;
+  recheck: () => void;
+  kept: RunEnd | null;
+  onKeep: (kept: RunEnd | null) => void;
 }
 
-function Ready({ status }: ReadyProps) {
+function Ready({ status, refresh, recheck, kept, onKeep }: ReadyProps) {
   const route = useRoute();
   const browser = usePeopleBrowser();
   const { anchor, mode, open, close } = route;
+  useEffect(() => {
+    if (anchor === null) onKeep(null);
+  }, [anchor, onKeep]);
   if (anchor === null) {
     return (
       <>
         <PeopleBrowser session={browser} onOpen={(person, preset) => open(person.id, preset)} />
-        <AttachedRun onMerged={browser.invalidate} />
+        <AttachedRun onMerged={browser.invalidate} refresh={refresh} />
       </>
     );
   }
-  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} />;
+  return <AnchorView status={status} anchorId={anchor} mode={mode} onChangePerson={close} onMerged={browser.invalidate} refresh={refresh} recheck={recheck} kept={kept} onKeep={onKeep} />;
 }
 
 export default function Workbench({ status }: { status: Status | null }) {
   const store = useStore();
+  const [kept, setKept] = useState<RunEnd | null>(null);
   const ready = store.data?.state === "ready";
   useEffect(() => {
     if (ready) clearJsonCache();
@@ -853,5 +901,5 @@ export default function Workbench({ status }: { status: Status | null }) {
       />
     );
   }
-  return <Ready status={status} />;
+  return <Ready status={status} refresh={store.refresh} recheck={store.recheck} kept={kept} onKeep={setKept} />;
 }

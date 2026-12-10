@@ -44,9 +44,10 @@ interface Props {
   lookup: ReadonlyMap<string, Candidate>;
   // The run that finished inside this dialog, else null.
   onClose: (finished: MergeRun | null) => void;
+  onNotReady?: () => void;
 }
 
-function Confirm({ info, onStarted, onCancel }: { info: ConfirmInfo; onStarted: (run: MergeRun) => void; onCancel: () => void }) {
+function Confirm({ info, onStarted, onCancel, onNotReady }: { info: ConfirmInfo; onStarted: (run: MergeRun) => void; onCancel: () => void; onNotReady?: () => void }) {
   const { chosen, mode } = info;
   const [sending, setSending] = useState(false);
   const [refusal, setRefusal] = useState<{ status: number | null; detail: string } | null>(null);
@@ -58,6 +59,7 @@ function Confirm({ info, onStarted, onCancel }: { info: ConfirmInfo; onStarted: 
     postJson<MergeRun>("/api/merge", buildRequest(info.anchorId, chosen, mode)).then(onStarted, (error: unknown) => {
       setSending(false);
       setRefusal(error instanceof ApiError ? { status: error.status, detail: error.detail } : { status: null, detail: messageOf(error) });
+      if (error instanceof ApiError && error.status === 503) onNotReady?.();
     });
   };
   const showRunning = () => {
@@ -282,7 +284,7 @@ function Report({ run, lookup, onClose }: { run: MergeRun; lookup: ReadonlyMap<s
   );
 }
 
-export default function MergeDialog({ confirm, initialRun, readOnly = false, lookup, onClose }: Props) {
+export default function MergeDialog({ confirm, initialRun, readOnly = false, lookup, onClose, onNotReady }: Props) {
   const [run, setRun] = useState<MergeRun | null>(initialRun);
   const closed = useRef(false);
   const onState = useCallback((next: MergeRun) => setRun(next), []);
@@ -293,7 +295,7 @@ export default function MergeDialog({ confirm, initialRun, readOnly = false, loo
   };
   if (run === null) {
     if (confirm === null) return null;
-    return <Confirm info={confirm} onStarted={setRun} onCancel={finish} />;
+    return <Confirm info={confirm} onStarted={setRun} onCancel={finish} onNotReady={onNotReady} />;
   }
   if (isRunning(run)) return <Progress run={run} onState={onState} />;
   return <Report run={run} lookup={lookup} onClose={finish} />;

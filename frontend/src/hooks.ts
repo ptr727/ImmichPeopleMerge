@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { ApiError, getJson, isAbort, messageOf, postJson } from "./api";
+import { ApiError, HttpError, getJson, isAbort, messageOf, postJson } from "./api";
 import { isCurrentResponse } from "./logic";
 import { PEOPLE_PAGE, missingPages, pagesForRange, peopleUrl, queryKey } from "./people";
 import type { CandidatesResponse, MergeRun, PeoplePage, PeopleQuery, Person, StoreStatus } from "./types";
 
 export const STORE_POLL_MS = 1500;
 export const MERGE_POLL_MS = 500;
+
+export interface RefreshResult {
+  status: StoreStatus | null;
+  error: string | null;
+}
 
 export interface StoreState {
   data: StoreStatus | null;
@@ -14,61 +19,87 @@ export interface StoreState {
   refreshing: boolean;
   // A cancel of the load was sent and the store has not reported cancelled yet.
   cancelling: boolean;
-  refresh: () => void;
+  refresh: () => Promise<RefreshResult>;
+  recheck: () => void;
   cancelRefresh: () => void;
   cancelLoad: () => void;
 }
 
 // Polling stops once the store is ready, because a ready store only changes through an explicit refresh.
 export function useStore(): StoreState {
-  const [state, setState] = useState<{ data: StoreStatus | null; error: string | null }>({ data: null, error: null });
+  const [state, setState] = useState<{ data: StoreStatus | null; error: string | null; refreshError: string | null }>({ data: null, error: null, refreshError: null });
   const [round, setRound] = useState(0);
   const settled = state.data?.state === "ready";
+
+  const readStore = useCallback(
+    (active: () => boolean = () => true): Promise<StoreStatus | null> =>
+      getJson<StoreStatus>("/api/store").then(
+        (data) => {
+          if (!active()) return null;
+          const past = data.state === "loading" || data.state === "ready";
+          setState((previous) => ({ data, error: null, refreshError: past ? null : previous.refreshError }));
+          return data;
+        },
+        (error: unknown) => {
+          if (!active()) return null;
+          setState((previous) => ({ ...previous, error: messageOf(error), refreshError: previous.data?.state === "ready" ? null : previous.refreshError }));
+          return null;
+        },
+      ),
+    [],
+  );
 
   useEffect(() => {
     if (settled) return;
     let active = true;
-    const load = () => {
-      getJson<StoreStatus>("/api/store").then(
-        (data) => {
-          if (active) setState({ data, error: null });
-        },
-        (error: unknown) => {
-          if (active) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
-        },
-      );
-    };
+    const load = () => void readStore(() => active);
     load();
     const timer = setInterval(load, STORE_POLL_MS);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [settled, round]);
+  }, [settled, round, readStore]);
 
   const [refreshing, setRefreshing] = useState(false);
   const [cancelSent, setCancelSent] = useState(false);
   const refreshAbort = useRef<AbortController | null>(null);
 
-  const refresh = useCallback(() => {
+  const reread = useCallback(
+    (): Promise<StoreStatus | null> =>
+      readStore().then((status) => {
+        if (status !== null) setRound((previous) => previous + 1);
+        return status;
+      }),
+    [readStore],
+  );
+
+  const recheck = useCallback(() => void reread(), [reread]);
+
+  const refresh = useCallback((): Promise<RefreshResult> => {
     const controller = new AbortController();
     refreshAbort.current = controller;
     setRefreshing(true);
+    setState((previous) => ({ ...previous, refreshError: null }));
     setCancelSent(false);
-    postJson<StoreStatus>("/api/refresh", {}, controller.signal)
+    return postJson<StoreStatus>("/api/refresh", {}, controller.signal)
       .then(
-        (data) => {
-          setState({ data, error: null });
+        (data): RefreshResult => {
+          setState({ data, error: null, refreshError: null });
           setRound((previous) => previous + 1);
+          return { status: data, error: null };
         },
-        (error: unknown) => {
-          if (!isAbort(error)) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        (error: unknown): RefreshResult | Promise<RefreshResult> => {
+          if (isAbort(error)) return { status: null, error: null };
+          const message = messageOf(error);
+          setState((previous) => ({ ...previous, refreshError: message }));
+          return reread().then((status) => ({ status, error: message }));
         },
       )
       .finally(() => {
         if (refreshAbort.current === controller) setRefreshing(false);
       });
-  }, []);
+  }, [reread]);
 
   // The server may already have the refresh.
   // Cancelling only stops waiting for its answer, and the poll reports the state.
@@ -81,16 +112,17 @@ export function useStore(): StoreState {
 
   const cancelLoad = useCallback(() => {
     setCancelSent(true);
+    setState((previous) => ({ ...previous, refreshError: null }));
     postJson("/api/store/cancel", {})
       .catch((error: unknown) => {
         // A 409 means the load already ended, which the poll shows.
         if (error instanceof ApiError && error.status === 409) return;
-        setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        setState((previous) => ({ ...previous, error: messageOf(error) }));
       });
   }, []);
 
   const cancelling = cancelSent && state.data?.state === "loading";
-  return { data: state.data, error: state.error, refreshing, cancelling, refresh, cancelRefresh, cancelLoad };
+  return { data: state.data, error: state.refreshError ?? state.error, refreshing, cancelling, refresh, recheck, cancelRefresh, cancelLoad };
 }
 
 export interface CandidatesState {
@@ -102,7 +134,7 @@ export interface CandidatesState {
 
 // One request per anchor, never refetched by the controls.
 // The previous result stays until its replacement arrives.
-export function useCandidates(anchor: string | null): CandidatesState {
+export function useCandidates(anchor: string | null, onNotReady?: () => void): CandidatesState {
   const [state, setState] = useState<{ data: CandidatesResponse | null; error: string | null; settled: string | null }>({
     data: null,
     error: null,
@@ -122,10 +154,11 @@ export function useCandidates(anchor: string | null): CandidatesState {
       (error: unknown) => {
         if (isAbort(error) || current.current !== anchor) return;
         setState((previous) => ({ data: previous.data, error: messageOf(error), settled: anchor }));
+        if (error instanceof HttpError && error.status === 503) onNotReady?.();
       },
     );
     return () => controller.abort();
-  }, [anchor, attempt]);
+  }, [anchor, attempt, onNotReady]);
 
   const retry = useCallback(() => {
     setState((previous) => ({ ...previous, error: null, settled: null }));
