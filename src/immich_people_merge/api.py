@@ -60,6 +60,10 @@ class ImmichApi(SettingsClient, Protocol):
         """Return the server version."""
         ...
 
+    def server_version_or_none(self) -> str | None:
+        """Return the server version, or None when it cannot be read."""
+        ...
+
     def my_user(self) -> dict[str, Any]:
         """Return the user that owns the API key."""
         ...
@@ -214,15 +218,13 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
 
 
 def _server_version_or_none(deps: Dependencies) -> str | None:
-    """The Immich version read now, or None when it cannot be read; every write gate reads it this way."""
+    """The Immich version read now with the main key, or None when it cannot be read."""
     env = deps.env
     if env.immich_url is None:
         return None
     client = deps.client_factory(env.immich_url, env.api_key)
     try:
-        return client.server_version()
-    except ImmichError:
-        return None
+        return client.server_version_or_none()
     finally:
         client.close()
 

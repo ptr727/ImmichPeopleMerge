@@ -180,6 +180,13 @@ class ImmichClient:
         body = self._get("/api/server/version")
         return f"{body.get('major')}.{body.get('minor')}.{body.get('patch')}"
 
+    def server_version_or_none(self) -> str | None:
+        """Return the server version, or None when it cannot be read; every write gate reads it this way."""
+        try:
+            return self.server_version()
+        except ImmichError:
+            return None
+
     def my_user(self) -> dict[str, Any]:
         """Return the user that owns the API key."""
         return self._get("/api/users/me")

@@ -367,7 +367,8 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    `/api/status` reports the tested range, whether the current version is inside it, and whether the override is set, as `version_check`.
    Its `merge_allowed` field covers every write despite its name, and `modes.settings_writable` is false whenever `merge_allowed` is.
    The merge confirmation dialog shows the reason and disables the live merge button.
-   The explorer shows the same reason as each setting's write block, and the Status page shows it under the settings mode.
+   The explorer shows the same reason as each setting's write block.
+   The Status page shows it once, in the API key card under the merge mode.
 7. **Tier 2 runs against every supported version** (section 8), starting with 3.4.2 and `v4.0.0-rc.1`.
 
 ### Database Reads (read-only)
