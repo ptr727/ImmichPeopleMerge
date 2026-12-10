@@ -107,7 +107,7 @@ export function useRoute(): Route {
   const [route, setRoute] = useState(readRoute);
   useEffect(() => {
     const onChange = () => setRoute(readRoute());
-    // pushState fires no event, so go() updates the route itself. Back and Forward between pushed entries fire only popstate.
+    // pushState fires no event, so go() updates the route itself. Back and Forward between pushed entries may fire only popstate.
     window.addEventListener("hashchange", onChange);
     window.addEventListener("popstate", onChange);
     return () => {
