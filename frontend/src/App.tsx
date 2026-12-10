@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useLocationChange } from "./hooks";
 import SettingsPage from "./SettingsPage";
 import StatusPage from "./StatusPage";
 import Workbench from "./Workbench";
@@ -21,18 +22,11 @@ const links: { page: Page; label: string; hash: string }[] = [
 
 export default function App() {
   const [page, setPage] = useState<Page>(() => pageFromHash(window.location.hash));
+  const onLocationChange = useCallback(() => setPage(pageFromHash(window.location.hash)), []);
   const status = useStatus();
   const theme = status.data?.settings.theme ?? "dark";
 
-  useEffect(() => {
-    const onChange = () => setPage(pageFromHash(window.location.hash));
-    window.addEventListener("hashchange", onChange);
-    window.addEventListener("popstate", onChange);
-    return () => {
-      window.removeEventListener("hashchange", onChange);
-      window.removeEventListener("popstate", onChange);
-    };
-  }, []);
+  useLocationChange(onLocationChange);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");

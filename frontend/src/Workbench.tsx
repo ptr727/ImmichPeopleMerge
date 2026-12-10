@@ -14,7 +14,7 @@ import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { clearJsonCache, useCandidates, useJson, useSize, useStore } from "./hooks";
+import { clearJsonCache, useCandidates, useJson, useLocationChange, useSize, useStore } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -105,16 +105,8 @@ interface Route {
 // The anchor and its preset live in the URL hash, so a reload keeps them. Opening and closing add history entries.
 export function useRoute(): Route {
   const [route, setRoute] = useState(readRoute);
-  useEffect(() => {
-    const onChange = () => setRoute(readRoute());
-    // pushState fires no event, so go() updates the route itself. Back and Forward between pushed entries may fire only popstate.
-    window.addEventListener("hashchange", onChange);
-    window.addEventListener("popstate", onChange);
-    return () => {
-      window.removeEventListener("hashchange", onChange);
-      window.removeEventListener("popstate", onChange);
-    };
-  }, []);
+  const onChange = useCallback(() => setRoute(readRoute()), []);
+  useLocationChange(onChange);
   const go = useCallback((hash: string) => {
     window.history.pushState(null, "", hash);
     setRoute(readRoute());
