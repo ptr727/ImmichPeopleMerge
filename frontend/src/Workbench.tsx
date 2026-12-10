@@ -415,6 +415,11 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   }, []);
 
   const lookup = useMemo(() => (data ? new Map(data.candidates.map((candidate) => [candidate.id, candidate])) : NO_LOOKUP), [data]);
+  // A run started from the confirmation reports on the candidates it held, which a result that arrived behind it may not list.
+  const confirmLookup = useMemo(
+    () => (dialog?.kind === "confirm" ? new Map([...dialog.target.chosen, ...dialog.target.hiddenSelected].map((candidate) => [candidate.id, candidate])) : NO_LOOKUP),
+    [dialog],
+  );
   const confirmTarget = dialog?.kind === "confirm" ? dialog.target : null;
   const confirmAnchor = usePerson(confirmTarget?.anchorId ?? null);
   const confirmInfo: ConfirmInfo | null =
@@ -846,7 +851,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           confirm={dialog.kind === "confirm" ? confirmInfo : null}
           initialRun={dialog.kind === "run" ? dialog.run : null}
           readOnly={dialog.kind === "run" && dialog.readOnly}
-          lookup={lookup}
+          lookup={dialog.kind === "confirm" ? confirmLookup : lookup}
           onClose={closeDialog}
           onNotReady={notReadyBeforeRun}
         />

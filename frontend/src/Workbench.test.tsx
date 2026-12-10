@@ -14,6 +14,7 @@ afterEach(() => {
   cleanup();
   window.history.replaceState(null, "", "#");
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   clearJsonCache();
 });
 
@@ -250,6 +251,25 @@ describe("AnchorView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
     await waitFor(() => expect(merges).toHaveLength(1));
     expect(merges[0]).toEqual({ anchor_id: "anchor-a", person_ids: ["c0"], face_ids: [] });
+  });
+
+  it("reports a run from the confirmation's candidates when another anchor's result arrived behind it", async () => {
+    const later = deferred<CandidatesResponse>();
+    await mismatch({
+      later: { "anchor-b": later.promise },
+      mergeAnswer: { code: 202, body: run("anchor-a", "running", ["c0"]) },
+      polled: run("anchor-a", "done", ["c0"]),
+    });
+    press("m");
+    await act(async () => later.resolve(result("anchor-b", ["d0", "d1"])));
+    await waitFor(() => expect(shownAnchor("anchor-b")).not.toBeNull());
+    // jsdom has no layout, so the report's virtual list renders rows only when its scroller reports a size.
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(220);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(400);
+    fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" }));
+    await screen.findByRole("button", { name: "Close" }, { timeout: 3000 });
+    const row = screen.getAllByTestId("report-item").find((item) => item.getAttribute("data-item-id") === "c0");
+    expect(row?.textContent).toMatch(/^Unnamed/);
   });
 
   it("keeps the selection through a store reload when the store refuses a merge into the open anchor", async () => {
