@@ -1,7 +1,7 @@
 """Time the candidate engine on the large synthetic corpus.
 
 Run it as `uv run python scripts/bench_candidates.py`. It is a measurement script, not a test, so pytest does not
-collect it. It runs on Linux and macOS; on Windows the `resource` module is absent, so the "rss MB" column shows
+collect it. It runs on Linux and macOS. On Windows the `resource` module is absent, so the "rss MB" column shows
 "n/a". The targets are under 5 s for the 2,000-face anchor and under 20 s for the 36,000-face anchor.
 """
 
@@ -24,7 +24,7 @@ TARGETS = {0: 20.0, 1: 5.0}
 
 
 def peak_rss_mb() -> float | None:
-    """Return peak RSS in MiB, or None without `resource`; ru_maxrss counts bytes on macOS and KiB elsewhere."""
+    """Return peak RSS in MiB, or None without `resource`. ru_maxrss counts bytes on macOS and KiB elsewhere."""
     if resource is None:
         return None
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
