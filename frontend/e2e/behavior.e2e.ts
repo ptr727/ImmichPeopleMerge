@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT } from "./env";
-import { candidateCount, cards, openWorkbench, people, pickAnchor } from "./helpers";
+import { candidateCount, cards, openWorkbench, people, pickAnchor, type PersonSummary } from "./helpers";
 
 const THUMB = 16;
 
@@ -224,19 +224,19 @@ test("scrolling under a resting pointer never swaps the inspector", async ({ pag
   expect(await inspector.getAttribute("data-candidate")).toBe(shown);
 });
 
-async function anchors(count: number, minimum = 8, maxFaces = 5000): Promise<string[]> {
-  const found: string[] = [];
+async function anchors(count: number, minimum = 8, maxFaces = 5000): Promise<PersonSummary[]> {
+  const found: PersonSummary[] = [];
   for (const person of await people(BASE, 50)) {
     if (person.face_count > maxFaces) continue;
     if ((await candidateCount(BASE, person.id)) < minimum) continue;
-    found.push(person.id);
+    found.push(person);
     if (found.length === count) return found;
   }
   throw new Error(`fewer than ${count} anchors with enough candidates`);
 }
 
 test("switching A to B to A drops the selection made on A", async ({ page }) => {
-  const [first, second] = await anchors(2);
+  const [first, second] = (await anchors(2)).map((person) => person.id);
   await openWorkbench(page, BASE, first);
   await page.locator('[data-index="0"]').focus();
   await page.keyboard.press("a");
@@ -252,7 +252,7 @@ test("switching A to B to A drops the selection made on A", async ({ page }) => 
 });
 
 test("the inspector and notice follow the shown result while another anchor loads", async ({ page }) => {
-  const [first, second] = await people(BASE, 20);
+  const [first, second] = await anchors(2);
   await openWorkbench(page, BASE, first.id);
   await page.route("**/api/candidates?anchor=**", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 2500));
