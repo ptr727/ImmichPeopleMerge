@@ -30,13 +30,9 @@ function ImmichCard({ status }: { status: Status }) {
   );
 }
 
-function mergeText(status: Status, mode: MergeModeInfo): { label: string; text: string } {
+function mergeText(mode: MergeModeInfo): { label: string; text: string } {
   if (mode.blocked !== null) {
     return { label: "Merge refused", text: mode.blocked };
-  }
-  // A null list is an unread key or an unreachable Immich, so the key's rights are unknown rather than missing.
-  if (!status.settings.dry_run && status.key.permissions === null) {
-    return { label: "Merge mode unknown", text: "The API key's permissions could not be read, so the run decides whether it merges." };
   }
   if (mode.dryRun) {
     return { label: "Dry-run", text: `Merges are only simulated. ${mode.reason}` };
@@ -48,7 +44,7 @@ function KeyCard({ status }: { status: Status }) {
   const { key, modes } = status;
   const settings = settingsMode(modes);
   const mode = mergeMode(status);
-  const merge = mergeText(status, mode);
+  const merge = mergeText(mode);
   return (
     <Card title="API key">
       <Row label="Present">
