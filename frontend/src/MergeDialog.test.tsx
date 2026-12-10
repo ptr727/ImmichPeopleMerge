@@ -171,6 +171,32 @@ describe("MergeDialog", () => {
       expect(rows()[0].textContent).toContain("Ada Example");
     });
 
+    it("lists the in-flight and unsent people of an interrupted run", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      const interrupted: MergeRun = {
+        ...finished,
+        outcome: "interrupted",
+        merged: [{ id: "aaaaaaaa-1", kind: "person" }],
+        in_flight: [{ id: "bbbbbbbb-2", kind: "person" }],
+        unsent: [{ id: "cccccccc-3", kind: "person" }],
+      };
+      render(<MergeDialog confirm={null} initialRun={interrupted} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      const inFlight = screen.getByTestId("report-in-flight");
+      expect(inFlight.textContent).toContain("May already be merged in Immich");
+      expect(inFlight.getAttribute("data-count")).toBe("1");
+      expect(inFlight.textContent).toContain("Unnamed person");
+      const unsent = screen.getByTestId("report-unsent");
+      expect(unsent.textContent).toContain("Not sent to Immich");
+      expect(unsent.textContent).toContain("Grace Example");
+    });
+
+    it("omits the in-flight and unsent lists when a run has none", () => {
+      vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+      render(<MergeDialog confirm={null} initialRun={{ ...finished, in_flight: [], unsent: [] }} readOnly lookup={new Map()} onClose={vi.fn()} />);
+      expect(screen.queryByTestId("report-in-flight")).toBeNull();
+      expect(screen.queryByTestId("report-unsent")).toBeNull();
+    });
+
     it("keeps the id tail and a placeholder for a run that recorded no people", () => {
       vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
       render(<MergeDialog confirm={null} initialRun={{ ...finished, people: undefined }} readOnly lookup={new Map()} onClose={vi.fn()} />);
