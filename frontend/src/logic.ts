@@ -1,7 +1,8 @@
-import type { Candidate } from "./types";
+import type { Candidate, FaceSettingsDocument } from "./types";
 
 export const BAND_WIDTH = 0.05;
-export const IMMICH_DEFAULT_DISTANCE = 0.3;
+export const IMMICH_DEFAULT_DISTANCE = 0.5;
+export const MAX_DISTANCE_KEY = "machineLearning.facialRecognition.maxDistance";
 export const DEFAULT_SLIDER = 0.4;
 
 export type KindFilter = "both" | "person" | "face";
@@ -247,13 +248,24 @@ export interface Bounds {
   initial: number;
 }
 
-export function sliderBounds(candidates: readonly Candidate[], cap: number): Bounds {
+export interface Marker {
+  distance: number;
+  label: string;
+}
+
+export function immichMarker(settings: FaceSettingsDocument | null): Marker {
+  const setting = settings?.settings.find((entry) => entry.key === MAX_DISTANCE_KEY);
+  const value = setting?.readable ? setting.value : null;
+  if (typeof value === "number" && Number.isFinite(value)) return { distance: value, label: `Immich setting ${value.toFixed(2)}` };
+  return { distance: IMMICH_DEFAULT_DISTANCE, label: `Immich default ${IMMICH_DEFAULT_DISTANCE.toFixed(2)}` };
+}
+
+export function sliderBounds(candidates: readonly Candidate[], cap: number, marker: number | null): Bounds {
   let smallest = Number.POSITIVE_INFINITY;
   for (const candidate of candidates) smallest = Math.min(smallest, candidate.best_distance);
   const floored = Number.isFinite(smallest) ? Math.floor(smallest / BAND_WIDTH + 1e-9) * BAND_WIDTH : 0;
   let min = floored < cap ? floored : Math.max(0, cap - BAND_WIDTH);
-  // The track reaches down to Immich's default whenever the cap is above it, so its marker always shows.
-  if (cap > IMMICH_DEFAULT_DISTANCE) min = Math.min(min, IMMICH_DEFAULT_DISTANCE);
+  if (marker !== null && cap > marker) min = Math.min(min, Math.floor(marker * 100 + 1e-9) / 100);
   return { min: round2(min), max: round2(cap), initial: round2(Math.min(cap, DEFAULT_SLIDER)) };
 }
 

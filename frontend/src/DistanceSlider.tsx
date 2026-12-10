@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { IMMICH_DEFAULT_DISTANCE, type Bounds } from "./logic";
+import type { Bounds, Marker } from "./logic";
 
 const THUMB = 16;
 const HEIGHT = 44;
@@ -8,14 +8,15 @@ interface Props {
   bounds: Bounds;
   value: number;
   bins: number[];
+  marker: Marker | null;
   onChange: (value: number) => void;
 }
 
 // The histogram shares the track's x scale, inset by half a thumb so a bin sits over the value it stands for.
-export default function DistanceSlider({ bounds, value, bins, onChange }: Props) {
+export default function DistanceSlider({ bounds, value, bins, marker, onChange }: Props) {
   const peak = useMemo(() => bins.reduce((most, count) => Math.max(most, count), 1), [bins]);
   const span = bounds.max - bounds.min;
-  const marker = IMMICH_DEFAULT_DISTANCE >= bounds.min && IMMICH_DEFAULT_DISTANCE <= bounds.max;
+  const shown = marker !== null && marker.distance >= bounds.min && marker.distance <= bounds.max;
   const at = (distance: number) => `${((distance - bounds.min) / span) * 100}%`;
 
   return (
@@ -52,14 +53,14 @@ export default function DistanceSlider({ bounds, value, bins, onChange }: Props)
               );
             })}
           </svg>
-          {marker && (
+          {shown && (
             <span
               className="pointer-events-none absolute top-0 bottom-0 border-l-2 border-dashed border-fg"
-              style={{ left: at(IMMICH_DEFAULT_DISTANCE) }}
+              style={{ left: at(marker.distance) }}
               data-testid="immich-marker"
             >
               <span className="absolute top-0 left-1 text-[10px] leading-3 font-medium whitespace-nowrap text-muted">
-                Immich default 0.30
+                {marker.label}
               </span>
             </span>
           )}

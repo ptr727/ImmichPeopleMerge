@@ -11,6 +11,7 @@ import {
   nearestVisible,
   fitRect,
   histogram,
+  immichMarker,
   isCurrentResponse,
   labelWidth,
   placeLabels,
@@ -29,7 +30,7 @@ import {
   zoomTransform,
   type Filters,
 } from "./logic";
-import type { Candidate } from "./types";
+import type { Candidate, FaceSetting, FaceSettingsDocument } from "./types";
 
 function candidate(id: string, distance: number, extra: Partial<Candidate> = {}): Candidate {
   return {
@@ -171,13 +172,13 @@ describe("selection", () => {
 describe("slider and histogram", () => {
   it("floors the smallest distance to a band and defaults to 0.40 or the cap", () => {
     const list = [candidate("a", 0.237), candidate("b", 0.5)];
-    expect(sliderBounds(list, 0.6)).toEqual({ min: 0.2, max: 0.6, initial: 0.4 });
-    expect(sliderBounds(list, 0.35).initial).toBe(0.35);
+    expect(sliderBounds(list, 0.6, null)).toEqual({ min: 0.2, max: 0.6, initial: 0.4 });
+    expect(sliderBounds(list, 0.35, null).initial).toBe(0.35);
   });
 
   it("keeps a nonempty track when the smallest distance reaches the cap", () => {
-    expect(sliderBounds([candidate("a", 0.3)], 0.3)).toEqual({ min: 0.25, max: 0.3, initial: 0.3 });
-    expect(sliderBounds([], 0.6).min).toBe(0);
+    expect(sliderBounds([candidate("a", 0.3)], 0.3, null)).toEqual({ min: 0.25, max: 0.3, initial: 0.3 });
+    expect(sliderBounds([], 0.6, null).min).toBe(0);
   });
 
   it("counts best distances in 0.01 bins", () => {
@@ -279,18 +280,72 @@ describe("stretchedSize", () => {
   });
 });
 
-describe("sliderBounds default marker", () => {
-  it("extends the track down to 0.30 when the smallest distance is above it", () => {
-    expect(sliderBounds([candidate("a", 0.42)], 0.6).min).toBe(0.3);
+describe("sliderBounds marker", () => {
+  it("extends the track down to the marker when the smallest distance is above it", () => {
+    expect(sliderBounds([candidate("a", 0.42)], 0.6, 0.3).min).toBe(0.3);
   });
 
-  it("keeps the band floor when the smallest distance is below 0.30", () => {
-    expect(sliderBounds([candidate("a", 0.12)], 0.6).min).toBe(0.1);
+  it("keeps the band floor when the smallest distance is below the marker", () => {
+    expect(sliderBounds([candidate("a", 0.12)], 0.6, 0.3).min).toBe(0.1);
   });
 
-  it("keeps today's bounds when the cap is at or below 0.30", () => {
-    expect(sliderBounds([candidate("a", 0.22)], 0.3).min).toBe(0.2);
-    expect(sliderBounds([candidate("a", 0.26)], 0.28).min).toBe(0.25);
+  it("keeps the band floor when the cap is at or below the marker", () => {
+    expect(sliderBounds([candidate("a", 0.22)], 0.3, 0.3).min).toBe(0.2);
+    expect(sliderBounds([candidate("a", 0.26)], 0.28, 0.3).min).toBe(0.25);
+  });
+
+  it("floors a marker between steps so the rounded track still reaches it", () => {
+    expect(sliderBounds([candidate("a", 0.52)], 0.6, 0.425).min).toBe(0.42);
+  });
+
+  it("leaves the track alone while the marker is unknown", () => {
+    expect(sliderBounds([candidate("a", 0.52)], 0.6, null).min).toBe(0.5);
+  });
+});
+
+describe("immichMarker", () => {
+  const setting = (key: string, value: unknown, readable = true): FaceSetting => ({
+    key,
+    scope: "admin",
+    kind: "float",
+    minimum: 0.1,
+    maximum: 2,
+    title: "",
+    meaning: "",
+    effect: "",
+    follow_up: "",
+    destructive_follow_up: false,
+    readable,
+    value,
+    default: 0.5,
+    source: "database",
+    writable: false,
+    write_block: null,
+  });
+  const document = (settings: FaceSetting[]): FaceSettingsDocument => ({
+    settings,
+    sources_known: false,
+    config_file: null,
+    queues: null,
+    recognition_running: false,
+    links: null,
+    errors: [],
+  });
+  const key = "machineLearning.facialRecognition.maxDistance";
+
+  it("labels the library's configured maxDistance as the Immich setting", () => {
+    expect(immichMarker(document([setting("machineLearning.facialRecognition.minFaces", 3), setting(key, 0.35)]))).toEqual({
+      distance: 0.35,
+      label: "Immich setting 0.35",
+    });
+  });
+
+  it("falls back to Immich's 0.5 default when the setting cannot be read", () => {
+    const fallback = { distance: 0.5, label: "Immich default 0.50" };
+    expect(immichMarker(null)).toEqual(fallback);
+    expect(immichMarker(document([]))).toEqual(fallback);
+    expect(immichMarker(document([setting(key, null, false)]))).toEqual(fallback);
+    expect(immichMarker(document([setting(key, "0.35")]))).toEqual(fallback);
   });
 });
 
