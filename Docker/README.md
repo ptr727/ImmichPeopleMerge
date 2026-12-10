@@ -10,8 +10,8 @@ Container image for ImmichPeopleMerge, a self-hosted web app that finds and merg
 
 ## Platforms
 
-Release images are multi-arch, for amd64 and arm64.
-The `develop` image and smoke-test builds are amd64 only.
+The `latest` and `X.Y.Z` images are built for amd64 and arm64.
+The `develop` and `X.Y.Z-g<sha>` images are amd64 only.
 
 ## Usage
 

@@ -190,8 +190,9 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
   The numpy, psycopg-binary, and Pillow manylinux wheels exist for both architectures, so arm64 compiles nothing under emulation.
   glibc's allocator suits a single process holding a 700 MB numpy matrix.
   Alpine was rejected because it is musl-based and its wheel coverage is riskier.
-- **Release images for amd64 and arm64.**
-  Develop and smoke-test images are amd64 only, to save build time. The multi-arch set is built on `main`.
+- **Images built from `main` are for amd64 and arm64.**
+  Every develop image, including the `X.Y.Z-g<sha>` prerelease tags, and every smoke-test image is amd64 only.
+  The shared build workflow chooses the platforms.
   The build stages are a Node frontend stage and a Python builder stage on the build platform, then a slim final stage.
 - **Settings and state live in `/config`.**
   `settings.json` holds the tool's settings and is applied live.
@@ -255,7 +256,7 @@ One container, one process.
 - **Backend:** Python 3.14, FastAPI with uvicorn, psycopg 3, numpy, httpx, Pillow, and pydantic.
   The vector math is exact and trivial in numpy.
 - **Frontend:** Vite, React, TypeScript, and Tailwind.
-  TanStack Virtual draws the grid, and each fetch has its own `AbortController` for cancellation.
+  TanStack Virtual draws the grid, and a superseded request is cancelled with an `AbortController`.
   The frontend is built to static files that the backend serves.
 - **State:** a SQLite database and a settings file in `/config`, plus a bounded image cache in `/cache`.
 
@@ -367,7 +368,7 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    A 4.0.0 release candidate reports `4.0.0`, the same as the final release.
    So the two cannot be told apart at runtime (`v4.0.0-rc.0` and `v4.0.0-rc.1` both report it).
    So the range does not try to.
-   On a version outside that range, browsing still works if the schema check passes, but every write to Immich is refused.
+   On a version outside that range, every write to Immich is refused.
    A live merge request is refused with 403 before anything is journaled.
    A settings preview or apply is refused with 409 before anything is journaled or sent.
    Each refusal names the version, the tested range, and `PEOPLEMERGE_ALLOW_UNTESTED_VERSION`.
@@ -597,7 +598,7 @@ A search re-reads assignments first, which is the re-read whenever an anchor is 
 The `/img` routes are registered before the frontend's catch-all route.
 The store loads on a background thread at startup.
 Face and asset lookups read an immutable snapshot and never wait for a search.
-Production wiring uses `PostgresSource` once a database URL and an API key are set, and the workbench stays `unconfigured` until then.
+Production wiring uses `PostgresSource` once a database URL, an Immich URL, and an API key are set, and the workbench stays `unconfigured` until then.
 
 ### Security
 
