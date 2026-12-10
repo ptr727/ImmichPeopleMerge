@@ -29,9 +29,25 @@ function ImmichCard({ status }: { status: Status }) {
   );
 }
 
+function mergeMode(status: Status): { label: string; text: string } {
+  const { key, modes, settings, version_check: versionCheck } = status;
+  if (modes.merge_enabled) {
+    return { label: "Merge enabled", text: "Merges are sent to Immich." };
+  }
+  // Dry run off and the key can merge, so only the version verdict stops live merging, and the server refuses rather than simulates.
+  if (!settings.dry_run && !versionCheck.merge_allowed && (key.permissions ?? []).includes("person.merge")) {
+    return {
+      label: "Merge refused",
+      text: "Merges are refused, not simulated: the Immich version is outside the tested range.",
+    };
+  }
+  return { label: "Dry-run", text: "Merges are only simulated: dry-run is on or the key lacks person.merge." };
+}
+
 function KeyCard({ status }: { status: Status }) {
   const { key, modes } = status;
   const settings = settingsMode(modes);
+  const merge = mergeMode(status);
   return (
     <Card title="API key">
       <Row label="Present">
@@ -40,13 +56,9 @@ function KeyCard({ status }: { status: Status }) {
       {key.permissions !== null && <Chips items={key.permissions} />}
       {key.error !== null && <Note>{key.error}</Note>}
       <Row label="Merge mode">
-        <Badge ok={modes.merge_enabled}>{modes.merge_enabled ? "Merge enabled" : "Dry-run"}</Badge>
+        <Badge ok={modes.merge_enabled}>{merge.label}</Badge>
       </Row>
-      <Note>
-        {modes.merge_enabled
-          ? "Merges are sent to Immich."
-          : "Merges are only simulated: dry-run is on or the key lacks person.merge."}
-      </Note>
+      <Note>{merge.text}</Note>
       {!status.version_check.merge_allowed && (
         <Note>
           Immich {status.immich.version ?? "(version unreadable)"} is outside the tested range {status.version_check.tested_lowest} to{" "}

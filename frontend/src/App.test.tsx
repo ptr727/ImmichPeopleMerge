@@ -52,6 +52,22 @@ describe("Status page", () => {
     expect(screen.getAllByText("Dry-run").length).toBeGreaterThan(0);
   });
 
+  it("tells a version-gated refusal apart from dry run", async () => {
+    window.location.hash = "#/status";
+    const gated: Status = {
+      ...status,
+      settings: { ...status.settings, dry_run: false },
+      immich: { ...status.immich, version: "9.9.9" },
+      version_check: { ...status.version_check, in_range: false, merge_allowed: false },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(gated) }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Merge refused")).toBeTruthy());
+    expect(screen.queryByText(/only simulated/)).toBeNull();
+    expect(screen.getByText(/refused, not simulated/)).toBeTruthy();
+    expect(screen.getByText(/outside the tested range 3\.4\.2 to 4\.0\.0/)).toBeTruthy();
+  });
+
   it("shows an error banner when the request fails", async () => {
     window.location.hash = "#/status";
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) }));
