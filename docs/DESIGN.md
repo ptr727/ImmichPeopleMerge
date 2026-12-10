@@ -92,7 +92,7 @@ Large counts of small clusters are its normal case, not an edge case.
   A face detected before the edit keeps its box in the unedited preview.
   A detection that runs after the edit reads the edited preview (`asset_file."isEdited"`) and stores its box there, unturned.
   Immich itself treats every box as pre-edit and turns it through the edit, so it shows such a box off the face.
-  A 90 degree edit turns the photo clockwise (`server/src/utils/transform.ts`), and an asset holds at most one rotate edit.
+  A 90 degree edit turns the photo clockwise (`server/src/utils/transform.ts` at tag v3.4.2), and an asset holds at most one rotate edit.
   These findings come from a measurement maintained outside this repository and from reading the server code.
 - **The `person` table has no id column.**
   It is keyed by `"personGroupId"` and `"ownerId"`.
@@ -526,11 +526,15 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   The box is in the preview's own pixels, which already carry the EXIF orientation, so no EXIF transpose is applied.
 - **The crop follows the asset's rotate edit on 3.4.2**, so a face shows upright as the edited photo does (section 2).
   A box with no edit, or one from before the edit, is cut from the unedited preview (`edited=false`) and turned clockwise by the edit's angle.
+  The clockwise direction is read from `server/src/utils/transform.ts` at tag v3.4.2, and the Tier 2 check in #6 confirms it on a real asset.
   A box detected after the edit is cut from the edited preview (`edited=true`) as it is.
   A 90 or 270 degree edit swaps the preview's width and height, which tells the two spaces apart on a photo that is not square.
   A box whose stored size has the orientation of the asset's size after the edit is in the edited space.
   No stored field tells the two spaces apart for a 180 degree edit.
   Such a box is taken as pre-edit, which is what Immich itself assumes.
+  A box detected after an edit stays in that edit's space.
+  Where the edit is later changed, such as from 90 to 270 degrees, or removed, that box is cut wrong with no warning.
+  No stored field tells this case apart either.
   A square photo, or an asset with no recorded size, is taken as pre-edit too.
   The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
   The verify views show the unedited preview, so a box detected after an edit lands off the face there.
@@ -539,6 +543,9 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 - The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
   It sits in a size-bounded disk cache under `/cache/faces`, keyed by face id, size, and the preview and angle the crop used.
   So an edit made later in Immich, read at the next assignments read, gets a new cache entry rather than the old crop.
+  The frontend's face URL carries a crop version, `v` in `frontend/src/api.ts`, which the server ignores.
+  The 0.1 releases served the face URL as immutable for a year.
+  So only a raised `v` makes a browser that holds such a crop fetch the changed one.
   Responses carry `Cache-Control: no-cache` and an `ETag` naming the preview and angle.
   A request whose `If-None-Match` matches that tag answers 304 with no Immich call.
   The cache is 2 GiB by default and writes atomically.

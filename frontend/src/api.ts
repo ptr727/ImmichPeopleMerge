@@ -1,4 +1,8 @@
-export const faceUrl = (faceId: string, size: 160 | 320): string => `/img/face/${encodeURIComponent(faceId)}?s=${size}`;
+// Raised when the crop rules change, since a browser holding a crop served as immutable never asks for it again.
+export const FACE_CROP_VERSION = 2;
+
+export const faceUrl = (faceId: string, size: 160 | 320): string =>
+  `/img/face/${encodeURIComponent(faceId)}?s=${size}&v=${FACE_CROP_VERSION}`;
 
 export const assetUrl = (assetId: string): string => `/img/asset/${encodeURIComponent(assetId)}?size=preview`;
 
