@@ -30,7 +30,7 @@ async function showStatus(value: Status) {
 describe("Status page merge mode", () => {
   it("gives the permissions reason, not the version message, when the permissions cannot be read", async () => {
     await showStatus(status);
-    expect(screen.getByText(/permissions could not be read, so whether it holds person\.merge is unknown/)).toBeTruthy();
+    expect(screen.getByText(/permissions could not be read.*whether it holds person\.merge is unknown/)).toBeTruthy();
     expect(screen.queryByText(/refused on this Immich version/)).toBeNull();
     expect(screen.queryByText(/only simulated/)).toBeNull();
   });
@@ -43,7 +43,7 @@ describe("Status page merge mode", () => {
 
   it("gives the key reason first and keeps the version note when both apply", async () => {
     await showStatus({ ...status, version_check: { ...status.version_check, in_range: false, merge_allowed: false } } as Status);
-    expect(screen.getByText(/permissions could not be read, so whether it holds person\.merge is unknown/)).toBeTruthy();
+    expect(screen.getByText(/permissions could not be read.*whether it holds person\.merge is unknown/)).toBeTruthy();
     expect(screen.queryByText("Live merges are refused on this Immich version.")).toBeNull();
     expect(screen.getByText(/is outside the range this release was tested on/)).toBeTruthy();
   });
