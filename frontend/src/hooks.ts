@@ -7,6 +7,11 @@ import type { CandidatesResponse, MergeRun, PeoplePage, PeopleQuery, Person, Sto
 export const STORE_POLL_MS = 1500;
 export const MERGE_POLL_MS = 500;
 
+export interface RefreshResult {
+  status: StoreStatus | null;
+  error: string | null;
+}
+
 export interface StoreState {
   data: StoreStatus | null;
   error: string | null;
@@ -14,7 +19,7 @@ export interface StoreState {
   refreshing: boolean;
   // A cancel of the load was sent and the store has not reported cancelled yet.
   cancelling: boolean;
-  refresh: () => void;
+  refresh: () => Promise<RefreshResult>;
   cancelRefresh: () => void;
   cancelLoad: () => void;
 }
@@ -50,19 +55,23 @@ export function useStore(): StoreState {
   const [cancelSent, setCancelSent] = useState(false);
   const refreshAbort = useRef<AbortController | null>(null);
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((): Promise<RefreshResult> => {
     const controller = new AbortController();
     refreshAbort.current = controller;
     setRefreshing(true);
     setCancelSent(false);
-    postJson<StoreStatus>("/api/refresh", {}, controller.signal)
+    return postJson<StoreStatus>("/api/refresh", {}, controller.signal)
       .then(
-        (data) => {
+        (data): RefreshResult => {
           setState({ data, error: null });
           setRound((previous) => previous + 1);
+          return { status: data, error: null };
         },
-        (error: unknown) => {
-          if (!isAbort(error)) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        (error: unknown): RefreshResult => {
+          if (isAbort(error)) return { status: null, error: null };
+          const message = messageOf(error);
+          setState((previous) => ({ data: previous.data, error: message }));
+          return { status: null, error: message };
         },
       )
       .finally(() => {

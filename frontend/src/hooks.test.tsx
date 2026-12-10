@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MERGE_POLL_MS, useCandidates, useMergePolling, usePeople, useStore } from "./hooks";
+import { MERGE_POLL_MS, useCandidates, useMergePolling, usePeople, useStore, type RefreshResult } from "./hooks";
 import { DEFAULT_PEOPLE_QUERY, PEOPLE_PAGE } from "./people";
 import type { CandidatesResponse, PeopleQuery, Person } from "./types";
 
@@ -199,13 +199,67 @@ describe("useStore cancel and refresh", () => {
     );
     const { result } = renderHook(() => useStore());
     await waitFor(() => expect(result.current.data?.state).toBe("cancelled"));
-    act(() => result.current.refresh());
+    let outcome: Promise<RefreshResult> | undefined;
+    act(() => {
+      outcome = result.current.refresh();
+    });
     expect(result.current.refreshing).toBe(true);
     expect(refreshInit).toMatchObject({ method: "POST", body: "{}", headers: { "Content-Type": "application/json" } });
     act(() => result.current.cancelRefresh());
     expect(signal?.aborted).toBe(true);
     expect(result.current.refreshing).toBe(false);
     expect(result.current.error).toBeNull();
+    await expect(outcome).resolves.toEqual({ status: null, error: null });
+  });
+
+  it("polls again after a refresh that answers loading, until the store is ready", async () => {
+    let polled = "ready";
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/refresh") {
+        polled = "loading";
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(storeBody("loading"))) });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(storeBody(polled)) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => useStore());
+    await waitFor(() => expect(result.current.data?.state).toBe("ready"));
+    const polls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/store").length;
+    const before = polls();
+
+    let outcome: RefreshResult | undefined;
+    await act(async () => {
+      outcome = await result.current.refresh();
+    });
+    expect(outcome?.status?.state).toBe("loading");
+    expect(outcome?.error).toBeNull();
+    expect(result.current.data?.state).toBe("loading");
+    await waitFor(() => expect(polls()).toBeGreaterThan(before));
+    polled = "ready";
+    await waitFor(() => expect(result.current.data?.state).toBe("ready"), { timeout: 4000 });
+  });
+
+  it("returns the error of a failed refresh and keeps the store it had", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url === "/api/refresh"
+            ? { ok: false, status: 502, text: () => Promise.resolve("{}") }
+            : { ok: true, status: 200, json: () => Promise.resolve(storeBody("ready")) },
+        ),
+      ),
+    );
+    const { result } = renderHook(() => useStore());
+    await waitFor(() => expect(result.current.data?.state).toBe("ready"));
+    let outcome: RefreshResult | undefined;
+    await act(async () => {
+      outcome = await result.current.refresh();
+    });
+    expect(outcome?.status).toBeNull();
+    expect(outcome?.error).toContain("502");
+    expect(result.current.data?.state).toBe("ready");
+    expect(result.current.error).toBe(outcome?.error);
   });
 });
 
