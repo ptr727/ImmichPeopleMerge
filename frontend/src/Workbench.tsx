@@ -103,12 +103,17 @@ interface Route {
 }
 
 // The anchor and its preset live in the URL hash, so a reload keeps them. Opening and closing add history entries.
-function useRoute(): Route {
+export function useRoute(): Route {
   const [route, setRoute] = useState(readRoute);
   useEffect(() => {
     const onChange = () => setRoute(readRoute());
+    // pushState fires no event, so go() updates the route itself. Back and Forward between pushed entries fire only popstate.
     window.addEventListener("hashchange", onChange);
-    return () => window.removeEventListener("hashchange", onChange);
+    window.addEventListener("popstate", onChange);
+    return () => {
+      window.removeEventListener("hashchange", onChange);
+      window.removeEventListener("popstate", onChange);
+    };
   }, []);
   const go = useCallback((hash: string) => {
     window.history.pushState(null, "", hash);

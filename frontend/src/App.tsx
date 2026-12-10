@@ -27,7 +27,11 @@ export default function App() {
   useEffect(() => {
     const onChange = () => setPage(pageFromHash(window.location.hash));
     window.addEventListener("hashchange", onChange);
-    return () => window.removeEventListener("hashchange", onChange);
+    window.addEventListener("popstate", onChange);
+    return () => {
+      window.removeEventListener("hashchange", onChange);
+      window.removeEventListener("popstate", onChange);
+    };
   }, []);
 
   useEffect(() => {
