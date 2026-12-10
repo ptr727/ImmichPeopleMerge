@@ -75,9 +75,16 @@ interface Carry {
   // The result on screen when the run ended, which the carry must not bind to.
   base: CandidatesResponse | null;
   owner: CandidatesResponse | null;
+  view: View;
+}
+
+interface View {
   slider: number;
   kind: KindFilter;
   unnamedOnly: boolean;
+  includeHidden: boolean;
+  minFaces: number;
+  sort: SortKey;
 }
 
 type Banner = { anchorId: string; run: MergeRun; note: string | null };
@@ -159,14 +166,17 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
 
   // The chips start at the preset the person card chose, and a new anchor or preset starts them again.
   const presetKey = `${anchorId}|${mode}`;
-  const [chips, setChips] = useState<{ key: string; kind: KindFilter; unnamedOnly: boolean }>({ key: presetKey, kind: "both", unnamedOnly: mode === "unknown" });
+  const [restored] = useState<View | null>(() => (kept?.carry?.anchorId === anchorId ? kept.carry.view : null));
+  const [chips, setChips] = useState<{ key: string; kind: KindFilter; unnamedOnly: boolean }>(() =>
+    restored === null ? { key: presetKey, kind: "both", unnamedOnly: mode === "unknown" } : { key: presetKey, kind: restored.kind, unnamedOnly: restored.unnamedOnly },
+  );
   const live = chips.key === presetKey ? chips : { key: presetKey, kind: "both" as KindFilter, unnamedOnly: mode === "unknown" };
   const { kind, unnamedOnly } = live;
   const setKind = (value: KindFilter) => setChips({ ...live, kind: value });
   const setUnnamedOnly = (update: (previous: boolean) => boolean) => setChips({ ...live, unnamedOnly: update(live.unnamedOnly) });
-  const [includeHidden, setIncludeHidden] = useState(true);
-  const [minFaces, setMinFaces] = useState(1);
-  const [sort, setSort] = useState<SortKey>("distance");
+  const [includeHidden, setIncludeHidden] = useState(restored?.includeHidden ?? true);
+  const [minFaces, setMinFaces] = useState(restored?.minFaces ?? 1);
+  const [sort, setSort] = useState<SortKey>(restored?.sort ?? "distance");
   const [density, setDensity] = useState<Density>("medium");
   const [override, setOverride] = useState<{ owner: CandidatesResponse; value: number } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -201,8 +211,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   if (carry !== null && carry.anchorId !== anchorId) setCarry(null);
   else if (carry !== null && carry.owner === null && data !== null && data !== carry.base && data.anchor_id === carry.anchorId) {
     setCarry({ ...carry, owner: data });
-    setOverride({ owner: data, value: carry.slider });
-    setChips({ key: presetKey, kind: carry.kind, unnamedOnly: carry.unnamedOnly });
+    setOverride({ owner: data, value: override !== null && override.owner === carry.base ? override.value : carry.view.slider });
   }
   if (banner !== null && banner.anchorId !== anchorId) setBanner(null);
   const hover = hoverState !== null && hoverState.owner === data ? hoverState.candidate : null;
@@ -416,7 +425,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const afterRun = (run: MergeRun) => {
     const kept = pruneMerged(scoped.selected, run);
     update((base) => ({ ...base, selected: pruneMerged(base.selected, run), rangeBase: null }));
-    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, slider: sliderValue, kind, unnamedOnly });
+    setCarry({ anchorId: run.anchor_id, ids: kept, base: data, owner: null, view: { slider: sliderValue, kind, unnamedOnly, includeHidden, minFaces, sort } });
     setBanner({ anchorId, run, note: null });
     if (run.mode === "live") onMerged();
     void refresh().then(({ status: store, error: problem }) => {
@@ -797,6 +806,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
           readOnly={dialog.kind === "run" && dialog.readOnly}
           lookup={lookup}
           onClose={closeDialog}
+          onNotReady={recheck}
         />
       )}
     </div>

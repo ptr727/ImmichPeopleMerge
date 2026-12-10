@@ -50,7 +50,7 @@ async function stoppedRun(page: Page, reload: boolean): Promise<void> {
   let far: CandidateSummary[] = [];
   let named: CandidateSummary | null = null;
   for (const person of await laterPeople(MERGE)) {
-    const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person");
+    const found = (await candidatesOf(MERGE, person.id)).filter((candidate) => candidate.kind === "person" && !candidate.is_hidden);
     if (reload) {
       named = found.find((candidate) => candidate.name && candidate.best_distance > 0.4) ?? null;
       const before = named === null ? [] : found.filter((candidate) => !candidate.name && candidate.best_distance < (named?.best_distance ?? 0));
@@ -71,10 +71,13 @@ async function stoppedRun(page: Page, reload: boolean): Promise<void> {
   expect(anchor).not.toBe("");
   await openAll(page, MERGE, anchor);
   const unnamedOnly = page.getByRole("button", { name: "Unnamed only" });
+  const hidden = page.getByRole("button", { name: "Hidden", exact: true });
+  await expect(unnamedOnly).toHaveAttribute("aria-pressed", "true");
   if (named !== null) {
-    await expect(unnamedOnly).toHaveAttribute("aria-pressed", "true");
     await unnamedOnly.click();
     await expect(unnamedOnly).toHaveAttribute("aria-pressed", "false");
+    await hidden.click();
+    await expect(hidden).toHaveAttribute("aria-pressed", "false");
   }
   const slider = await page.getByTestId("slider-value").textContent();
   for (const candidate of far) await revealAndSelect(page, candidate.id);
@@ -91,11 +94,25 @@ async function stoppedRun(page: Page, reload: boolean): Promise<void> {
   if (named !== null) expect(left).toContain(named.id);
 
   let reloading = reload;
+  let release = () => undefined as void;
   if (reload) {
     await page.route("**/api/refresh", (route) => route.fulfill({ status: 503, json: { detail: { state: "loading", error: null } } }));
     await page.route("**/api/store", (route) => (reloading ? route.fulfill({ json: LOADING_STORE }) : route.continue()));
+  } else {
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route("**/api/candidates*", async (route) => {
+      await held;
+      await route.continue();
+    });
   }
   await page.getByRole("button", { name: "Close" }).click();
+  if (!reload) {
+    await unnamedOnly.click();
+    await expect(unnamedOnly).toHaveAttribute("aria-pressed", "false");
+    release();
+  }
   if (reload) {
     await expect(page.getByTestId("store-panel")).toBeVisible();
     reloading = false;
@@ -106,8 +123,9 @@ async function stoppedRun(page: Page, reload: boolean): Promise<void> {
 
   await expect(page.getByTestId("selected-count")).toHaveText(`${left.length} selected`);
   await expect(page.getByTestId("slider-value")).toHaveText(slider ?? "");
+  await expect(unnamedOnly).toHaveAttribute("aria-pressed", "false");
   if (named !== null) {
-    await expect(unnamedOnly).toHaveAttribute("aria-pressed", "false");
+    await expect(hidden).toHaveAttribute("aria-pressed", "false");
     await expect(page.locator(`[data-candidate-id="${named.id}"]`)).toHaveAttribute("aria-selected", "true");
   }
   await page.keyboard.press("m");
@@ -199,6 +217,26 @@ test.describe("merge flow on the dry-run stub", () => {
     await expect(cards(page).first()).toBeVisible();
     await expect(page.getByTestId("candidates-error")).toHaveCount(0);
     expect(searches).toBeGreaterThan(0);
+  });
+
+  test("a merge refused with 503 while a re-read reloads the store shows the store panel, and the workbench comes back once the store is ready", async ({ page }) => {
+    const anchor = await firstPersonId(SMALL);
+    await openAll(page, SMALL, anchor);
+    const { people: chosen } = await choose(SMALL, anchor, 1, 0);
+    await selectCards(page, chosen.map((candidate) => candidate.id));
+    await page.keyboard.press("m");
+
+    let reloading = true;
+    await page.route("**/api/merge", (route) =>
+      route.request().method() === "POST" ? route.fulfill({ status: 503, json: { detail: { state: "loading", error: null } } }) : route.continue(),
+    );
+    await page.route("**/api/store", (route) => (reloading ? route.fulfill({ json: LOADING_STORE }) : route.continue()));
+    await dialog(page).getByRole("button", { name: "Simulate merge" }).click();
+    await expect(page.getByTestId("store-panel")).toBeVisible();
+    reloading = false;
+    await expect(page.getByTestId("store-panel")).toBeHidden({ timeout: 10_000 });
+    await expect(cards(page).first()).toBeVisible();
+    await expect(page.getByTestId("candidates-error")).toHaveCount(0);
   });
 
   test("Esc clears the selection first, and with nothing selected returns to the people browser", async ({ page }) => {
