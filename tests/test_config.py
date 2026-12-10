@@ -79,6 +79,8 @@ def test_environment_defaults_and_repr_hides_secrets() -> None:
 def test_port_defaults_and_parses() -> None:
     assert load_environment({}).port == 8080
     assert load_environment({"PEOPLEMERGE_PORT": " 9000 "}).port == 9000
+    assert load_environment({"PEOPLEMERGE_PORT": "1"}).port == 1
+    assert load_environment({"PEOPLEMERGE_PORT": "65535"}).port == 65535
 
 
 @pytest.mark.parametrize("value", ["abc", "", "0", "-1", "65536", "80.5"])
