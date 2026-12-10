@@ -21,7 +21,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import types
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -533,14 +532,6 @@ def one_run(
     return RunResult(spec.name, min_faces, time.monotonic() - started, code, note)
 
 
-class Interrupted(BaseException):
-    """A termination signal, as an exception so the teardown in a `finally` runs."""
-
-
-def _raise_interrupted(signum: int, _frame: types.FrameType | None) -> None:
-    raise Interrupted(signal.Signals(signum).name)
-
-
 @contextlib.contextmanager
 def signal_guard() -> Iterator[None]:
     """Ignore signals while teardown runs, so a second Ctrl-C cannot leave the project behind."""
@@ -600,8 +591,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     settings = args.min_faces or [1, 3]
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, _raise_interrupted)
     corpus = tier2_corpus.load_manifest(args.manifest)
     paths = tier2_corpus.fetch_all(corpus, args.cache_dir)
     log(f"corpus: {len(paths)} images verified")
@@ -610,9 +599,6 @@ def main(argv: list[str] | None = None) -> int:
         for name in chosen:
             for min_faces in settings:
                 results.append(one_run(versions[name], min_faces, args, corpus, paths))
-    except Interrupted as stop:
-        log(f"interrupted by {stop}")
-        return 130
     finally:
         for result in results:
             status = "pass" if result.exit_code == 0 and not result.note else "FAIL"
@@ -623,4 +609,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(tier2_corpus.run_interruptible(main, "tier2", (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)))

@@ -25,6 +25,9 @@ Options:
                    The run is stopped and cleaned up when it is exceeded, and the exit status is 124.
   --no-build       reuse frontend/dist instead of building it first
   --help           show this text
+
+Exit status: 0 when the tests pass, 64 when an argument is refused (nothing was started), 124 when the
+bound is exceeded. SIGINT or SIGTERM cleans up, then ends the script by that signal.
 USAGE
 }
 
@@ -37,10 +40,14 @@ limit=1500
 build=1
 extra=()
 
+refuse() {
+    echo "run.sh: $1" >&2
+    exit 64
+}
+
 value_of() {
     if (($# < 2)) || [[ "$2" == --* ]]; then
-        echo "run.sh: $1 needs a value" >&2
-        exit 2
+        refuse "$1 needs a value"
     fi
 }
 
@@ -92,9 +99,8 @@ while (($#)); do
         break
         ;;
     *)
-        echo "run.sh: unknown argument: $1" >&2
         usage >&2
-        exit 2
+        refuse "unknown argument: $1"
         ;;
     esac
 done
@@ -112,7 +118,10 @@ containers=()
 
 cleanup() {
     local status=$?
-    trap - EXIT INT TERM
+    trap - EXIT
+    if ((status == 64)); then
+        status=1
+    fi
     local container
     for container in "${containers[@]}"; do
         if docker container inspect "$container" >/dev/null 2>&1; then
@@ -127,7 +136,17 @@ cleanup() {
     docker network ls --filter "name=$name" --format '{{.Name}}'
     exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+
+on_signal() {
+    local name="$1" number="$2"
+    echo "run.sh: interrupted by SIG$name" >&2
+    trap - "$name"
+    kill -s "$name" "$$"
+    exit $((128 + number))
+}
+trap 'on_signal INT 2' INT
+trap 'on_signal TERM 15' TERM
 
 # Starts a stub container named after its label, as start_stub LABEL CORPUS MEMORY [stub_server.py options].
 start_stub() {
@@ -148,14 +167,16 @@ start_stub() {
 }
 
 wait_listening() {
-    local container="$1" waited=0
+    local container="$1" waited=0 running logs
     while ((waited < 240)); do
-        if ! docker ps --filter "name=^$container\$" --format '{{.Names}}' | grep -q .; then
+        running="$(docker ps --filter "name=^$container\$" --format '{{.Names}}')"
+        if [[ -z "$running" ]]; then
             echo "run.sh: $container exited early:" >&2
             docker logs "$container" >&2 || true
             return 1
         fi
-        if docker logs "$container" 2>&1 | grep -q '^app: '; then
+        logs="$(docker logs "$container" 2>&1)"
+        if [[ $'\n'"$logs" == *$'\napp: '* ]]; then
             return 0
         fi
         sleep 1

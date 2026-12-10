@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import time
+import types
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -90,8 +91,9 @@ def wait_ready(app_port: int, process: subprocess.Popen[str]) -> dict[str, objec
     raise AssertionError("the app never became ready")
 
 
-@pytest.mark.parametrize(("sent", "code"), [(signal.SIGTERM, 0), (signal.SIGINT, 130)])
-def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, code: int) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM to a process there")
+@pytest.mark.parametrize("sent", [signal.SIGTERM, signal.SIGINT])
+def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals) -> None:
     stub_port, app_port = free_port(), free_port()
     process = start(stub_port, app_port)
     try:
@@ -116,7 +118,11 @@ def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, code:
         assert version["major"] == 3
         assert fetch(f"http://127.0.0.1:{stub_port}/api/server/version")[0] == 401
         process.send_signal(sent)
-        assert process.wait(timeout=20) == code
+        assert process.wait(timeout=20) == -sent
+        assert process.stderr is not None
+        errors = process.stderr.read()
+        assert f"interrupted by {sent.name}" in errors
+        assert "Traceback" not in errors
     finally:
         if process.poll() is None:
             process.kill()
@@ -124,6 +130,42 @@ def test_smoke_run_serves_both_and_stops_on_a_signal(sent: signal.Signals, code:
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
+
+
+def test_handler_records_the_first_signal_and_ignores_later_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    received: list[int] = []
+    monkeypatch.setattr(stub_server, "received", received)
+    with pytest.raises(KeyboardInterrupt):
+        stub_server.on_signal(signal.SIGTERM, None)
+    stub_server.on_signal(signal.SIGINT, None)
+    assert received == [signal.SIGTERM]
+
+
+def test_handler_ignores_a_signal_that_interrupts_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    received: list[int] = []
+    monkeypatch.setattr(stub_server, "received", received)
+    fired: list[bool] = []
+
+    def profile(frame: types.FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code is stub_server.on_signal.__code__ and not fired:
+            fired.append(True)
+            stub_server.on_signal(signal.SIGINT, frame)
+
+    sys.setprofile(profile)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            stub_server.on_signal(signal.SIGTERM, None)
+    finally:
+        sys.setprofile(None)
+    assert received == [signal.SIGTERM]
+
+
+def test_an_ignored_sigint_stays_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed: dict[int, object] = {}
+    monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_IGN)
+    monkeypatch.setattr(signal, "signal", lambda sig, handler: installed.setdefault(sig, handler))
+    stub_server.install_signal_handlers()
+    assert installed == {signal.SIGTERM: stub_server.on_signal}
 
 
 def test_build_stub_has_both_keys_and_a_library() -> None:
@@ -249,7 +291,7 @@ def test_a_live_run_with_seeded_failures_reports_a_partial_merge_over_http() -> 
         assert document["outcome"] == "partial"
         assert [item["id"] for item in document["failed"]] == [people[1]]  # type: ignore[attr-defined]
         process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=20) == 0
+        assert process.wait(timeout=20) == -signal.SIGTERM
     finally:
         if process.poll() is None:
             process.kill()

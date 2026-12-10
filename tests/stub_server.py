@@ -4,10 +4,12 @@
 
 The stub holds a synthetic library, and the app reads its faces from that library.
 A merge made through the stub therefore shows in the next search.
-Stop it with SIGINT or SIGTERM.
+Stop it with SIGINT or SIGTERM. Both shut the servers down, then end the process by that signal.
 """
 
 import argparse
+import contextlib
+import os
 import signal
 import sys
 import tempfile
@@ -168,7 +170,7 @@ def build_stub(corpus_name: str, seed: int) -> StubImmich:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run both servers until a signal arrives; exit 130 after SIGINT and 0 after SIGTERM."""
+    """Run both servers until a signal arrives; `run` makes the signal raise KeyboardInterrupt, which unwinds this."""
     args = build_parser().parse_args(argv)
     stub = build_stub(args.corpus, args.seed)
     assert stub.library is not None
@@ -183,16 +185,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"stub_server: --merge-fail-positions: {error}", file=sys.stderr)
             return 1
         print(f"merge failures seeded for anchor {anchor}: {', '.join(seeded)}", flush=True)
-    stop = threading.Event()
-    received: list[int] = []
-
-    def on_signal(number: int, _frame: FrameType | None) -> None:
-        received.append(number)
-        stop.set()
-
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
-
     try:
         stub_http = ThreadingHTTPServer((args.host, args.stub_port), make_handler(stub))
     except OSError as error:
@@ -230,31 +222,74 @@ def main(argv: Sequence[str] | None = None) -> int:
             threading.Thread(target=stub_http.serve_forever, name="stub-http", daemon=True),
             threading.Thread(target=server.run, name="app", daemon=True),
         ]
-        workbench.start()
-        for thread in threads:
-            thread.start()
-        deadline = time.monotonic() + START_TIMEOUT
-        while not server.started and threads[1].is_alive() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        if not server.started:
-            print(
-                f"stub_server: the app did not start on {args.host}:{args.app_port}, is the port in use?",
-                file=sys.stderr,
-            )
+        started: list[threading.Thread] = []
+        try:
+            workbench.start()
+            for thread in threads:
+                thread.start()
+                started.append(thread)
+            deadline = time.monotonic() + START_TIMEOUT
+            while not server.started and threads[1].is_alive() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not server.started:
+                print(
+                    f"stub_server: the app did not start on {args.host}:{args.app_port}, is the port in use?",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"stub Immich: http://{args.host}:{stub_http.server_address[1]}", flush=True)
+            print(f"app: http://{args.host}:{args.app_port}", flush=True)
+            while True:
+                time.sleep(1)
+        finally:
             server.should_exit = True
-            stub_http.shutdown()
+            if threads[0] in started:
+                stub_http.shutdown()
+            for thread in started:
+                thread.join(timeout=10)
             stub_http.server_close()
-            return 1
-        print(f"stub Immich: http://{args.host}:{stub_http.server_address[1]}", flush=True)
-        print(f"app: http://{args.host}:{args.app_port}", flush=True)
-        stop.wait()
-        server.should_exit = True
-        stub_http.shutdown()
-        for thread in threads:
-            thread.join(timeout=10)
-        stub_http.server_close()
-    return 130 if signal.SIGINT in received else 0
+
+
+received: list[int] = []
+
+
+def on_signal(signum: int, frame: FrameType | None) -> None:
+    """Take SIGINT and SIGTERM on one path: record the first, raise KeyboardInterrupt, and ignore any later one."""
+    if received or (frame is not None and frame.f_code is on_signal.__code__):
+        return
+    received.append(signum)
+    raise KeyboardInterrupt
+
+
+def install_signal_handlers() -> None:
+    """Install on_signal for both signals, leaving a SIGINT that was inherited as ignored ignored."""
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+
+def reraise_signal() -> int:
+    """Print one line naming the signal, then end the process by it; return the status where it cannot."""
+    signum = received[0] if received else int(signal.SIGINT)
+    print(f"stub_server: interrupted by {signal.Signals(signum).name}", file=sys.stderr)
+    with contextlib.suppress(OSError):
+        sys.stdout.flush()
+        sys.stderr.flush()
+    if sys.platform == "win32":
+        return 130
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    return 128 + signum
+
+
+def run() -> int:
+    """Run main with the signal handlers installed; an interrupt unwinds it, then ends the process by the signal."""
+    install_signal_handlers()
+    try:
+        return main()
+    except KeyboardInterrupt:
+        return reraise_signal()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())
