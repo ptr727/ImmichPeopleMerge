@@ -181,7 +181,7 @@ class ImmichClient:
         return f"{body.get('major')}.{body.get('minor')}.{body.get('patch')}"
 
     def server_version_or_none(self) -> str | None:
-        """Return the server version, or None when it cannot be read; every write gate reads it this way."""
+        """Return the server version, or None when it cannot be read. Every write gate reads it this way."""
         try:
             return self.server_version()
         except ImmichError:

@@ -73,7 +73,7 @@ def judge(version: str | None, override: bool) -> VersionVerdict:
 
 
 def write_refusal(read_version: Callable[[], str | None], override: bool) -> str | None:
-    """Why the server version refuses every write, or None; the version is read only while the override is off."""
+    """Why the server version refuses every write, or None. The version is read only while the override is off."""
     if override:
         return None
     verdict = judge(read_version(), override=False)
