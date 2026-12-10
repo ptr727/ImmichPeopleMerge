@@ -993,7 +993,8 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    The anchor's own result must be present and successful before anything else is trusted.
    Otherwise the run stops and the chunk's ids are recorded as failed and unverified.
    Every other id must report success.
-   A re-read of assignments must then show every face the journal recorded for the chunk's people on the anchor and those people gone.
+   A re-read of assignments must then show every store face the journal recorded for the chunk's people on the anchor and those people gone.
+   The faces outside the store are recorded for undo but are not verified.
    A mismatch stops the run after the per-id detail is recorded.
    A dry run skips the re-read verification, since nothing moved, and keeps the anchor check, which only reads.
    When Immich cannot be reached during a chunk, the re-read decides which of its ids merged, so the record never guesses.
