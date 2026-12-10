@@ -55,7 +55,7 @@ export function untestedReason(version: string | null, check: Status["version_ch
 export const keyUnknown = (status: Status): boolean => !status.key.present || status.key.permissions === null;
 
 // The server decides the mode at the start of a run, so this only announces it in advance.
-// It blocks where the key is unknown with dry run off, since the server re-reads the permissions at run start and may then run live.
+// It blocks where the key is unknown with dry run off, since a re-read of the permissions at run start may then run live.
 export function mergeMode(status: Status): MergeModeInfo {
   const { permissions } = status.key;
   const settingsDryRun = status.settings.dry_run;

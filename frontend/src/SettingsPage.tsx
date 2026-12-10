@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 import type { ApplyResult, ChangeRecord, FaceSetting, FaceSettingsDocument, Preview, Settings, Status } from "./types";
-import { ApiError, detailText, postJson } from "./api";
+import { ApiError, postJson, putJson } from "./api";
 import { Card, Note, Row } from "./ui";
 import { useChanges, useFaceSettings } from "./useFaceSettings";
 import { usePolled } from "./usePolled";
@@ -17,20 +17,6 @@ export function formatValue(value: unknown): string {
   if (typeof value === "boolean") return value ? "On" : "Off";
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
-}
-
-// api.ts offers no PUT, so this one carries the same ApiError and detailText that postJson does.
-async function putJson<T>(url: string, body: unknown): Promise<T> {
-  const response = await fetch(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const text = await response.text();
-  let parsed: unknown = null;
-  try {
-    parsed = text === "" ? null : JSON.parse(text);
-  } catch {
-    // The body was not JSON, so detailText falls back to the HTTP status.
-  }
-  if (!response.ok) throw new ApiError(response.status, detailText(parsed, response.status));
-  return parsed as T;
 }
 
 function Alert({ children }: { children: ReactNode }) {
