@@ -45,6 +45,7 @@ describe("Status page merge mode", () => {
     await showStatus({ ...status, version_check: { ...status.version_check, in_range: false, merge_allowed: false } } as Status);
     expect(screen.getByText(/permissions could not be read.*whether it holds person\.merge is unknown/)).toBeTruthy();
     expect(screen.queryByText("Live merges are refused on this Immich version.")).toBeNull();
-    expect(screen.getByText(/is outside the range this release was tested on/)).toBeTruthy();
+    const note = screen.getByText(/is outside the range this release was tested on/);
+    expect(note.textContent).toContain("Turn on Dry run in Settings to simulate merges");
   });
 });

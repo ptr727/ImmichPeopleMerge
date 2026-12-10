@@ -90,7 +90,15 @@ function Confirm({ info, onStarted, onCancel, onNotReady }: { info: ConfirmInfo;
         </div>
       </div>
       <p data-testid="merge-summary">
-        <span className="font-semibold">{requestSummary(chosen)}</span> {mode.blocked !== null ? "are selected to merge into this person." : mode.dryRun ? "will be simulated as merged into this person." : "will be merged into this person."}
+        {mode.blocked !== null ? (
+          <>
+            Selected to merge into this person: <span className="font-semibold">{requestSummary(chosen)}</span>.
+          </>
+        ) : (
+          <>
+            <span className="font-semibold">{requestSummary(chosen)}</span> will be {mode.dryRun ? "simulated as merged" : "merged"} into this person.
+          </>
+        )}
       </p>
       {mode.blocked !== null ? (
         <p role="alert" data-testid="merge-blocked" className="flex items-start gap-2 rounded border border-bad-fg bg-bad-bg px-3 py-2 text-bad-fg">

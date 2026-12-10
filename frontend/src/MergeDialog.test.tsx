@@ -120,7 +120,7 @@ describe("MergeDialog", () => {
     const blocked: ConfirmInfo = { ...info, mode: { ...info.mode, blocked: reason } };
     render(<MergeDialog confirm={blocked} initialRun={null} lookup={new Map()} onClose={vi.fn()} />);
     const text = screen.getByTestId("merge-summary").textContent ?? "";
-    expect(text).toContain("are selected to merge into this person.");
+    expect(text).toContain("Selected to merge into this person:");
     expect(text).not.toContain("will be");
     expect(screen.queryByRole("button", { name: /^Merge \d/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Simulate/ })).toBeNull();
