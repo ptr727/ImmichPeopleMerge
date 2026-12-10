@@ -44,7 +44,6 @@ updates:
           - "*"
         exclude-patterns:
           - "ruff"
-          - "pyright"
           - "mypy"
 
   - package-ecosystem: "uv"
@@ -58,7 +57,6 @@ updates:
           - "*"
         exclude-patterns:
           - "ruff"
-          - "pyright"
           - "mypy"
 
   - package-ecosystem: "npm"

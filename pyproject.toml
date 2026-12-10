@@ -18,7 +18,6 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ruff",
-    "pyright",
     "mypy",
     "pytest",
     "pytest-cov",
