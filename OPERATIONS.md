@@ -56,8 +56,8 @@ So run it before pushing a change to what it covers.
 `--version` and `--min-faces` narrow a run, and `uv run python scripts/tier2.py --help` lists the other options.
 
 CI also runs markdownlint, cspell over `README.md` and `HISTORY.md`, actionlint, editorconfig-checker, shellcheck, shfmt, and the fleet prose gate, from the hub's reusable validate workflow.
-From a checkout of the hub, `python3 scripts/docker_lint.py --root "<this checkout>"` runs the Docker-hosted linters among them.
-The hooks in `.pre-commit-config.yaml` run ruff, mypy, the prose gate, and the line-ending gate on each commit, once `pre-commit install` has enabled them.
+`uv run --no-project python hub_fetch_run.py scripts/docker_lint.py` runs the Docker-hosted linters among them from this checkout.
+The hooks in `.pre-commit-config.yaml` run ruff, mypy, the prose gate, and the line-ending gate on each commit, once `uv tool install pre-commit` and then `pre-commit install` have enabled them.
 
 ## Runbooks
 
@@ -150,7 +150,7 @@ Each script and `frontend/e2e/run.sh` lists its options with `--help`.
 
 ### Trusted and Untrusted Inputs
 
-Untrusted input is checked once, where it enters.
+Each untrusted input below names the check it gets where it enters, or says it gets none.
 
 - **Every HTTP request to the app is untrusted.** The app has no login, so whoever reaches its port controls each request's path, query, headers, and body.
   FastAPI and pydantic check each parameter and body against its declared type and bounds.
@@ -169,6 +169,8 @@ Untrusted input is checked once, where it enters.
 - **Image content Immich serves is untrusted**, since a photo can come from anyone.
   Pillow decodes previews to cut face crops, and `/img/asset` passes on only the image content types `DISPLAYABLE_TYPES` names.
 - **Upstream images and packages** that the build and the test harnesses pull are untrusted downloads.
+  A package installed from `uv.lock` or `frontend/package-lock.json` is checked against the lockfile's hash.
+  An image is pulled by its tag or digest, with no check of its own.
 - **The Tier 2 corpus images are untrusted downloads.** `scripts/tier2_corpus.py` checks each against the SHA-256 in `tests/tier2/corpus.json`, on download and on every cache read.
 
 The rest is trusted, so it is guarded only against a realistic mistake that would fail silently or destructively.
