@@ -9,12 +9,12 @@ import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
 import MergeBanner from "./MergeBanner";
 import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
-import { mergeMode, pruneMerged, shortId } from "./merge";
+import { mergeMode, pruneMerged } from "./merge";
 import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { clearJsonCache, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
+import { clearJsonCache, personLabel, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -419,7 +419,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
       ? null
       : {
           ...confirmTarget,
-          anchorName: confirmAnchor ? personName(confirmAnchor) : shortId(confirmTarget.anchorId),
+          anchorName: personLabel(confirmAnchor, confirmTarget.anchorId),
           anchorFaces: confirmAnchor?.face_count ?? null,
           anchorFace: confirmAnchor?.thumbnail_face_id ?? null,
           mode: mergeInfo,

@@ -230,9 +230,12 @@ export function personName(person: Person): string {
 }
 
 // A person's name, and the id's tail until the person is read or when it cannot be.
-export function usePersonName(id: string): string {
-  const person = usePerson(id);
+export function personLabel(person: Person | null, id: string): string {
   return person ? personName(person) : shortId(id);
+}
+
+export function usePersonName(id: string): string {
+  return personLabel(usePerson(id), id);
 }
 
 export function useDebounced<T>(value: T, delayMs: number): T {
