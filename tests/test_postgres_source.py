@@ -217,7 +217,8 @@ SCHEMA_SQL = sql.SQL(
     """
 CREATE SCHEMA {schema};
 CREATE TABLE {schema}.asset (id uuid PRIMARY KEY, "ownerId" uuid, "localDateTime" timestamptz,
-    "deletedAt" timestamptz, visibility text, width integer, height integer);
+    "deletedAt" timestamptz, visibility text, width integer, height integer, type text, "livePhotoVideoId" uuid,
+    "originalFileName" text, "duplicateId" uuid);
 CREATE TABLE {schema}.asset_edit (id serial PRIMARY KEY, "assetId" uuid, action text, parameters jsonb,
     sequence integer);
 CREATE TABLE {schema}.asset_face (id uuid PRIMARY KEY, "assetId" uuid, "personGroupId" uuid, "ownerId" uuid,

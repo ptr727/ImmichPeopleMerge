@@ -159,8 +159,14 @@ Each untrusted input below names the check it gets where it enters, or says it g
   A person, face, or asset id in a request is looked up in the face store before it is used.
   An unknown one answers 404, or is skipped as gone in a merge, and is never sent to Immich.
   A request's person or face id passes `check_uuid()` before it reaches an Immich route path or a query against Immich's database.
+  An asset id in an `/api/orientation` request passes `check_uuid()` before it is queued or read.
+  The queue admits only the key owner's editable images on the timeline, which an owner-scoped database read confirms.
+  The ids a smart search returns pass the same two checks before they are queued.
+  An imported CSV is parsed in strict mode and holds at most 100,000 rows.
+  Each of its rows has its id, turn, and confidence checked before any read.
   A merge run id is read only as a decimal number.
-  `/img/asset` proxies only assets the face store holds, and the frontend route serves only files inside the static directory.
+  `/img/asset` proxies only assets the face store holds, or images in the orientation queue that the owner-scoped database read still admits.
+  The frontend route serves only files inside the static directory.
   A settings change is validated by the `Settings` model before it is written.
   An Immich setting change is checked against that setting's type and bounds.
 - **Text Immich users enter is untrusted display data**, such as person names, file names, and descriptions.
@@ -171,6 +177,7 @@ Each untrusted input below names the check it gets where it enters, or says it g
   Its links and image URLs are built from ids and the configured Immich URL, never from a name.
 - **Image content Immich serves is untrusted**, since a photo can come from anyone.
   Pillow decodes previews to cut face crops, and a preview it cannot decode answers 502.
+  Pillow also decodes the duplicate scan's thumbnails, and a pair whose thumbnail it cannot decode is queued unscored.
   `/img/asset` passes on an image only when its content type is one `DISPLAYABLE_TYPES` lists.
 - **Upstream images and packages** that the build and the test harnesses pull are untrusted downloads.
   A package installed from `uv.lock` or `frontend/package-lock.json` is checked against the lockfile's hash.
