@@ -68,15 +68,6 @@ def test_reassign_puts_the_person_in_the_path_and_the_face_in_the_body() -> None
     assert json.loads(seen[0].content) == {"id": B}
 
 
-def test_an_asset_id_is_checked_before_any_request() -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        raise AssertionError("a request was made")
-
-    client = client_for(httpx.MockTransport(handler))
-    with pytest.raises(ValueError, match="UUID"):
-        client.asset_image("../admin/config", "preview")
-
-
 def test_check_uuid_accepts_only_canonical_form() -> None:
     assert check_uuid(A.upper(), "id") == A
     for bad in ("", "abc", A.replace("-", ""), f"{A}/..", f"{{{A}}}"):

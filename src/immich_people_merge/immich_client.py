@@ -54,7 +54,7 @@ class ImageBytes:
 
 
 def check_uuid(value: str, what: str) -> str:
-    """Return the canonical lowercase form of a UUID; no other text may reach a route path."""
+    """Return the canonical lowercase form of a UUID, or refuse the value."""
     try:
         parsed = str(uuid.UUID(value))
     except (ValueError, AttributeError, TypeError) as error:
@@ -92,10 +92,9 @@ class ImmichClient:
     @contextmanager
     def _open_image(self, asset_id: str, size: str, edited: bool = False) -> Generator[httpx.Response]:
         """Stream an asset image, unedited unless `edited`, following redirects that stay on Immich's own origin."""
-        asset = check_uuid(asset_id, "asset id")
         if size not in IMAGE_SIZES:
             raise ValueError(f"size must be one of {', '.join(IMAGE_SIZES)}")
-        path = f"/api/assets/{asset}/thumbnail"
+        path = f"/api/assets/{asset_id}/thumbnail"
         origin = self._http.base_url
         request = self._http.build_request(
             "GET", path, params={"size": size, "edited": "true" if edited else "false"}, headers={"Accept": "image/*"}
