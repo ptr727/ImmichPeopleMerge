@@ -1,12 +1,9 @@
 import { expect, test, type Page } from "@playwright/test";
 import { SMALL } from "./env";
-import { openOrientation, orientationAsset, suspectCard, suspectCards, suspectsOf } from "./helpers";
+import { openOrientation, orientationAsset, orientationFilter, suspectCard, suspectCards, suspectsOf } from "./helpers";
 
 // The specs read the stub's synthetic Orientation photos, which tests/stub_server.py seeds and numbers.
 // Each spec puts back what it changes, except the source actions, which run last and only add suspects.
-
-const filter = (page: Page, group: "Source" | "Status" | "Faces", option: RegExp) =>
-  page.getByRole("radiogroup", { name: group }).getByRole("radio", { name: option }).click();
 
 const shownIds = (page: Page) => suspectCards(page).evaluateAll((cards) => cards.map((card) => card.getAttribute("data-asset-id")));
 
@@ -51,31 +48,31 @@ test.describe("Orientation tab", () => {
     const grid = page.getByTestId("suspect-grid");
     await grid.evaluate((element) => element.scrollTo(0, element.scrollHeight));
     await expect.poll(() => grid.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-    await filter(page, "Source", /^Search/);
+    await orientationFilter(page, "Source", /^Search/);
     await expect.poll(() => grid.evaluate((element) => element.scrollTop)).toBe(0);
     const search = await suspectsOf(SMALL, { source: "search", status: "pending" });
     await expect(page.getByTestId("suspect-count")).toHaveText(`${search.total} ${search.total === 1 ? "suspect" : "suspects"}`);
     expect(await shownIds(page)).toEqual(search.suspects.map((suspect) => suspect.asset_id));
 
-    await filter(page, "Source", /^All/);
-    await filter(page, "Faces", /^None$/);
+    await orientationFilter(page, "Source", /^All/);
+    await orientationFilter(page, "Faces", /^None$/);
     const none = await suspectsOf(SMALL, { status: "pending", faces: "none" });
     await expect.poll(() => shownIds(page)).toEqual(none.suspects.map((suspect) => suspect.asset_id));
     expect(none.suspects.every((suspect) => suspect.face_count === 0)).toBe(true);
-    await filter(page, "Faces", /^At most one$/);
+    await orientationFilter(page, "Faces", /^At most one$/);
     const atMostOne = await suspectsOf(SMALL, { status: "pending", faces: "at-most-one" });
     await expect.poll(() => shownIds(page)).toEqual(atMostOne.suspects.map((suspect) => suspect.asset_id));
-    await filter(page, "Faces", /^Any$/);
+    await orientationFilter(page, "Faces", /^Any$/);
 
-    await filter(page, "Status", /^Dismissed/);
+    await orientationFilter(page, "Status", /^Dismissed/);
     await expect(suspectCard(page, 7)).toBeVisible();
     await expect(suspectCard(page, 7).getByRole("button", { name: "Restore" })).toBeEnabled();
 
     // Photo 8 has a fix, so it shows fixed, and its pair partner, photo 9, shows partner fixed.
     // Neither takes a turn.
-    await filter(page, "Status", /^Fixed/);
+    await orientationFilter(page, "Status", /^Fixed/);
     await expect(suspectCard(page, 8).getByTestId("suspect-status")).toHaveText("Fixed");
-    await filter(page, "Status", /^Partner fixed/);
+    await orientationFilter(page, "Status", /^Partner fixed/);
     const partner = suspectCard(page, 9);
     await expect(partner.getByTestId("suspect-status")).toHaveText("Partner fixed");
     await expect(partner.getByRole("button", { name: "Turn 90° clockwise (key 2)" })).toBeDisabled();
@@ -151,12 +148,12 @@ test.describe("Orientation tab", () => {
     await expect(page.getByTestId("suspect-count")).toHaveText(`${before - 1} suspects`);
     await expect(page.getByTestId("accepted-count")).toHaveText("0 turns accepted");
 
-    await filter(page, "Status", /^Dismissed/);
+    await orientationFilter(page, "Status", /^Dismissed/);
     await suspectCard(page, 5).focus();
     await page.keyboard.press("D");
     await expect(page.getByTestId("orientation-note")).toHaveText("Restored to pending.");
     await expect(suspectCard(page, 5)).toHaveCount(0);
-    await filter(page, "Status", /^Pending/);
+    await orientationFilter(page, "Status", /^Pending/);
     await expect(page.getByTestId("suspect-count")).toHaveText(`${before} suspects`);
     await expect(suspectCard(page, 5)).toHaveAttribute("data-status", "pending");
   });
@@ -166,7 +163,7 @@ test.describe("Orientation tab", () => {
 
     await page.getByRole("button", { name: "Scan duplicates" }).click();
     await expect(page.getByTestId("source-note")).toHaveText(/^Duplicate scan: 1 pair, /);
-    await filter(page, "Source", /^Duplicates/);
+    await orientationFilter(page, "Source", /^Duplicates/);
     // The scan links both copies of the pair and proposes a turn for each.
     await expect(suspectCard(page, 10).getByTestId("proposed-mark")).toHaveCount(1);
     await expect(suspectCard(page, 11).getByTestId("proposed-mark")).toHaveCount(1);
@@ -181,7 +178,7 @@ test.describe("Orientation tab", () => {
     await expect(search).toHaveCount(0);
     // The stub ranks four results, one of them a video the tab cannot turn.
     await expect(page.getByTestId("source-note")).toHaveText(/^Smart search: 4 results, .*, 1 is not an image the tab can turn\.$/);
-    await filter(page, "Source", /^Search/);
+    await orientationFilter(page, "Source", /^Search/);
     await expect(suspectCard(page, 12)).toBeVisible();
     await expect(suspectCard(page, 13)).toBeVisible();
     await expect(suspectCard(page, 15)).toHaveCount(0);
@@ -197,7 +194,7 @@ test.describe("Orientation tab", () => {
     await expect(rejected).toContainText("not-an-id");
     await expect(rejected).toContainText(orientationAsset(15));
     await importer.getByRole("button", { name: "Close" }).click();
-    await filter(page, "Source", /^Imported/);
+    await orientationFilter(page, "Source", /^Imported/);
     await expect(suspectCard(page, 14).getByRole("button", { name: "Turn 90° clockwise (key 2)" }).getByTestId("proposed-mark")).toBeVisible();
     await expect(suspectCard(page, 14)).toContainText("0.64");
   });

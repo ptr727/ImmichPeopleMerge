@@ -157,6 +157,10 @@ export const suspectCards = (page: Page) => page.locator('[data-testid="suspect-
 
 export const suspectCard = (page: Page, n: number) => page.locator(`[data-asset-id="${orientationAsset(n)}"]`);
 
+// Picks an option of one of the Orientation tab's filters.
+export const orientationFilter = (page: Page, group: "Source" | "Status" | "Faces", option: RegExp) =>
+  page.getByRole("radiogroup", { name: group }).getByRole("radio", { name: option }).click();
+
 export interface SuspectSummary {
   asset_id: string;
   source: string;

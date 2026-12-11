@@ -59,7 +59,7 @@ export interface ReviewEntry {
   accepted: boolean;
 }
 
-// The picked turns by asset, in the order they were picked or accepted, the newest acceptance last.
+// The picked turns by asset, with the newest acceptance last.
 export type Review = ReadonlyMap<string, ReviewEntry>;
 
 export const EMPTY_REVIEW: Review = new Map();

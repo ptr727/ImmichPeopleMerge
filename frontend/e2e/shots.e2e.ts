@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT, SMALL } from "./env";
-import { candidatesOf, cards, openBrowser, openOrientation, orientationAsset, personCards, pickAnchor, revealAndSelect, setSlider, suspectCard, useTheme } from "./helpers";
+import { candidatesOf, cards, openBrowser, openOrientation, orientationAsset, orientationFilter, personCards, pickAnchor, revealAndSelect, setSlider, suspectCard, useTheme } from "./helpers";
 
 const sizes = [
   { name: "1280x720", width: 1280, height: 720 },
@@ -330,11 +330,11 @@ for (const size of sizes) {
       await settle(page, problems);
       await take("27-orientation-grid");
 
-      await page.getByRole("radiogroup", { name: "Status" }).getByRole("radio", { name: /^All/ }).click();
+      await orientationFilter(page, "Status", /^All/);
       await suspectCard(page, 8).waitFor();
       await settle(page, problems);
       await take("28-orientation-all-statuses");
-      await page.getByRole("radiogroup", { name: "Status" }).getByRole("radio", { name: /^Pending/ }).click();
+      await orientationFilter(page, "Status", /^Pending/);
 
       await page.getByRole("button", { name: "Smart search" }).click();
       await page.getByRole("dialog", { name: "Smart search" }).waitFor();
