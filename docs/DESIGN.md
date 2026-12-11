@@ -289,7 +289,7 @@ One container, one process.
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today). The matrix is indexed by face id, with per-face asset id, person id, and box alongside. A `FaceSource` protocol has a `FixtureSource` for tests and the Postgres source below, so most tests need no database. The store adopts a float32 C-contiguous matrix as it is, with spare rows after the used ones. New faces are appended into the spare rows, and vanished faces are swap-removed. The last used row moves into the gap across every per-row array. |
 | `postgres_source` | exists | `PostgresSource(url, owner)`, where the owner is a UUID or a resolver that runs inside the load, the production `FaceSource`. It holds the binary `COPY` reader and the preallocated matrix the faces land in, and it runs the queries in `immich_schema` over a read-only session. |
 | `candidates` | exists | The candidate engine (below) |
-| `merge` | exists | `MergeExecutor` protocol, which `ImmichClient` satisfies for a live run and `DryRunExecutor` for a dry one. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
+| `merge` | exists | The run machinery every run kind shares (section 14, Apply). `Run` is a run on a background thread with Stop and its state document. `RunKind` says how a kind's journal rows read and how the startup sweep closes them. `RunManager` holds one run of any kind at a time, the run reads, and the startup sweep. Work that is not a run, such as the face detection request, can hold its slot too. The merge flow is built on it. Its `MergeExecutor` protocol is satisfied by `ImmichClient` for a live run and by `DryRunExecutor` for a dry one. `MergeManager` validates and classifies a merge, and `MergeRun` is the journal-first merge run, with chunking and verification |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
 | `orientation` | exists | The Orientation tab's suspect queue, its four sources, its listing with the status reads, and its owner-scoped database reads (section 14) |
@@ -632,11 +632,11 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
 | `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`. Each is as in the candidate engine's output with ISO 8601 dates, including `in_cap_distances` and `known_companions`. |
 | `GET /api/assets/{id}/faces` | `{asset_id, photo_date, edited, edit_angle, faces}`. `edit_angle` is the asset's clockwise rotate edit, 0 for none. `edited` says the verify views show the edited preview, which they do for any rotate edit. Each face has its box, image size, person id, name, hidden flag, and `box_edited`, true for a box in the edited preview's space (Images) |
-| `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request meets a key whose permissions Immich does not report, or an untested Immich version (Compatibility Rules item 6). 403 too when one with faces meets a key lacking `face.update`. 409 while a run is active, and 503 until the store is ready. 502 when a live request finds the key or `IMMICH_URL` unset, or reading the key's permissions fails. |
-| `GET /api/merge/current` | The running run's state document, else 404 |
-| `GET /api/merge/{run_id}` | A run's state document, from memory for a run started since the process began and else from the journal. 404 for an unknown id. |
-| `POST /api/merge/{run_id}/stop` | Body `{}`. Asks the run to stop after its current chunk or face group and answers the state document, which a finished run answers unchanged. 404 for an unknown id. |
-| `GET /api/merges?limit=` | Journal rows newest first as state documents, `limit` 1 to 500 with a default of 50, with no payload |
+| `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request meets a key whose permissions Immich does not report, or an untested Immich version (Compatibility Rules item 6). 403 too when one with faces meets a key lacking `face.update`. 409 while a run of any kind is active, and 503 until the store is ready. 502 when a live request finds the key or `IMMICH_URL` unset, or reading the key's permissions fails. |
+| `GET /api/merge/current` | The active run's state document, whatever its kind, else 404 |
+| `GET /api/merge/{run_id}` | A run's state document, of any kind, from memory for a run started since the process began and else from the journal. 404 for an unknown id. |
+| `POST /api/merge/{run_id}/stop` | Body `{}`. Asks the run to stop after its current chunk or face group, or a run of another kind after its current item. It answers the state document, which a finished run answers unchanged. 404 for an unknown id. |
+| `GET /api/merges?limit=&kind=` | Journal rows of one kind newest first as state documents, `limit` 1 to 500 with a default of 50, with no payload. `kind` defaults to `merge`, and a kind the tool does not run answers 422 |
 | `GET /img/face/{faceId}?s=` | The face crop. `s` is 160 or 320 and any other value answers 422. |
 | `GET /img/asset/{assetId}?size=&edited=` | The asset proxy. `size` is `preview` or `fullsize`, and `edited` is a bool that defaults to false. |
 | `/api/orientation/...` | The Orientation tab's routes (section 14, State and Routes) |
@@ -1041,12 +1041,12 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    A crash may then name a face that was never sent as in flight, but never names a sent face as unsent.
    So a crash leaves a true record of what may have reached Immich.
    At the end the run sets `outcome` and `finished_at`.
-   At startup every row still without an outcome is set to `interrupted`.
-   That sweep keeps the row's `in_flight` list, the people and faces that may already be merged in Immich.
+   At startup every row still without an outcome, of any kind, is set to `interrupted`.
+   For a merge row that sweep keeps the row's `in_flight` list, the people and faces that may already be merged in Immich.
    It also adds an `unsent` list, the payload's people and faces that were never sent and are not settled.
    Both lists appear in the run's state document, so an admin can tell what to check in Immich and what to re-run.
 5. **People go first, in chunks of at most `merge_chunk_size` ids (default 50) one at a time** as `POST /people/merge` with `[anchor, ...chunk]`.
-   Chunks never run concurrently, and only one run exists at a time.
+   Chunks never run concurrently, and only one run of any kind is active at a time.
    Immich makes the first id that passes its access check the target (section 12).
    A vanished anchor therefore turns a chunk into a merge of the candidates into each other.
    The anchor's existence is therefore confirmed in the assignment re-read immediately before each chunk, and the run stops when it is gone.

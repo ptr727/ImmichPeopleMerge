@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -146,16 +146,28 @@ def set_config_change_outcome(config_dir: Path, change_id: int, outcome: str) ->
         conn.execute("UPDATE immich_config_changes SET outcome = ? WHERE id = ?", (outcome, change_id))
 
 
+MERGE_KIND = "merge"
+"""The kind of a merge run, which migration 3 gives every row written before it."""
+
+
 def start_merge(
-    config_dir: Path, anchor_id: str, payload: dict[str, Any], mode: str, results: dict[str, Any]
+    config_dir: Path,
+    anchor_id: str | None,
+    payload: dict[str, Any],
+    mode: str,
+    results: dict[str, Any],
+    kind: str = MERGE_KIND,
 ) -> tuple[int, str]:
-    """Insert a merge journal row with no outcome and return its id and creation time."""
+    """Insert a journal row of a run of the kind with no outcome and return its id and creation time.
+
+    A run of a kind with no anchor gives None.
+    """
     created = now()
     with closing(open_state(config_dir)) as conn, conn:
         cursor = conn.execute(
-            "INSERT INTO merge_journal (created_at, anchor_person_id, payload_json, outcome, mode, results_json) "
-            "VALUES (?, ?, ?, NULL, ?, ?)",
-            (created, anchor_id, json.dumps(payload), mode, json.dumps(results)),
+            "INSERT INTO merge_journal (created_at, anchor_person_id, payload_json, outcome, mode, results_json, kind) "
+            "VALUES (?, ?, ?, NULL, ?, ?, ?)",
+            (created, anchor_id, json.dumps(payload), mode, json.dumps(results), kind),
         )
         return int(cursor.lastrowid or 0), created
 
@@ -189,23 +201,44 @@ def _unsent_ids(payload: dict[str, Any], results: dict[str, Any]) -> list[dict[s
     ]
 
 
-def interrupt_open_merges(config_dir: Path) -> int:
-    """Mark every journal row that never got an outcome as interrupted; return how many there were.
+SweepHook = Callable[[sqlite3.Connection, int, dict[str, Any], dict[str, Any]], dict[str, Any]]
+"""How the startup sweep closes an open row of one kind.
 
-    Each such row keeps its `in_flight` chunk, which may have reached Immich.
+It is given the sweep's connection, the row's id, its payload, and its results, and answers the results to store.
+It runs in the sweep's transaction, so it may close rows of its own kind's tables there too.
+"""
+
+
+def sweep_merge(
+    _conn: sqlite3.Connection, _journal_id: int, payload: dict[str, Any], results: dict[str, Any]
+) -> dict[str, Any]:
+    """A merge row keeps its `in_flight` chunk, which may have reached Immich.
+
     It gains an `unsent` list of the payload's people and faces that were neither sent nor settled.
+    """
+    return {**results, "unsent": _unsent_ids(payload, results)}
+
+
+def interrupt_open_merges(config_dir: Path, sweeps: Mapping[str, SweepHook] | None = None) -> int:
+    """Mark every journal row of any kind that never got an outcome as interrupted; return how many there were.
+
+    `sweeps` maps a kind to the hook that amends its rows' results, and None maps merge alone to `sweep_merge`.
+    A row of a kind with no hook keeps its results as they are.
     A missing state.db has nothing to sweep and is left uncreated.
     """
     if not (config_dir / "state.db").exists():
         return 0
+    hooks: Mapping[str, SweepHook] = {MERGE_KIND: sweep_merge} if sweeps is None else sweeps
     with closing(open_state(config_dir)) as conn, conn:
         open_rows = conn.execute(
-            "SELECT id, payload_json, results_json FROM merge_journal WHERE outcome IS NULL"
+            "SELECT id, kind, payload_json, results_json FROM merge_journal WHERE outcome IS NULL"
         ).fetchall()
         finished = now()
-        for journal_id, payload_json, results_json in open_rows:
+        for journal_id, kind, payload_json, results_json in open_rows:
             results: dict[str, Any] = json.loads(results_json)
-            results["unsent"] = _unsent_ids(json.loads(payload_json), results)
+            hook = hooks.get(kind)
+            if hook is not None:
+                results = hook(conn, journal_id, json.loads(payload_json), results)
             conn.execute(
                 "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ?, results_json = ? WHERE id = ?",
                 (finished, json.dumps(results), journal_id),
@@ -213,7 +246,7 @@ def interrupt_open_merges(config_dir: Path) -> int:
         return len(open_rows)
 
 
-_MERGE_COLUMNS = "id, created_at, finished_at, anchor_person_id, mode, outcome, results_json"
+_MERGE_COLUMNS = "id, created_at, finished_at, anchor_person_id, mode, outcome, results_json, kind"
 
 
 def _merge_row(row: tuple[Any, ...]) -> dict[str, Any]:
@@ -225,21 +258,22 @@ def _merge_row(row: tuple[Any, ...]) -> dict[str, Any]:
         "mode": row[4],
         "outcome": row[5],
         "results": json.loads(row[6]),
+        "kind": row[7],
     }
 
 
-def list_merges(config_dir: Path, limit: int = 50) -> list[dict[str, Any]]:
-    """Return the newest journal rows without their payload, newest first."""
+def list_merges(config_dir: Path, limit: int = 50, kind: str = MERGE_KIND) -> list[dict[str, Any]]:
+    """Return the newest journal rows of one kind without their payload, newest first."""
     with closing(open_state(config_dir)) as conn:
         rows = conn.execute(
-            f"SELECT {_MERGE_COLUMNS} FROM merge_journal ORDER BY id DESC LIMIT ?",
-            (limit,),
+            f"SELECT {_MERGE_COLUMNS} FROM merge_journal WHERE kind = ? ORDER BY id DESC LIMIT ?",
+            (kind, limit),
         ).fetchall()
     return [_merge_row(row) for row in rows]
 
 
 def get_merge(config_dir: Path, journal_id: int) -> dict[str, Any] | None:
-    """Return one journal row without its payload, or None."""
+    """Return one journal row of any kind without its payload, or None."""
     with closing(open_state(config_dir)) as conn:
         row = conn.execute(f"SELECT {_MERGE_COLUMNS} FROM merge_journal WHERE id = ?", (journal_id,)).fetchone()
     return None if row is None else _merge_row(row)

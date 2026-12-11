@@ -183,6 +183,52 @@ def test_a_merge_started_after_migration_three_is_a_merge(tmp_path: Path) -> Non
         assert conn.execute("SELECT kind FROM merge_journal WHERE id = ?", (journal_id,)).fetchone() == ("merge",)
 
 
+def test_a_run_of_another_kind_is_journaled_and_listed_by_its_kind(tmp_path: Path) -> None:
+    merge_id, _ = start_merge(tmp_path, "anchor", {}, "live", {})
+    other_id, _ = start_merge(tmp_path, None, {"items": 1}, "dry_run", {"done": 0}, kind="other")
+    other = get_merge(tmp_path, other_id)
+    assert other is not None
+    assert (other["kind"], other["anchor_id"], other["mode"]) == ("other", None, "dry_run")
+    assert [row["journal_id"] for row in list_merges(tmp_path)] == [merge_id]
+    assert [row["journal_id"] for row in list_merges(tmp_path, kind="other")] == [other_id]
+    assert list_merges(tmp_path, kind="none") == []
+
+
+def test_the_interrupt_sweep_closes_every_kind_by_its_own_hook(tmp_path: Path) -> None:
+    payload = {"people": [{"id": "p1"}], "faces": []}
+    merge_id, _ = start_merge(tmp_path, "a", payload, "live", {})
+    hooked_id, _ = start_merge(tmp_path, None, {"items": ["x"]}, "live", {"done": 1}, kind="hooked")
+    plain_id, _ = start_merge(tmp_path, None, {}, "live", {"done": 2}, kind="plain")
+    seen: list[tuple[int, dict[str, object], dict[str, object]]] = []
+
+    def hook(
+        conn: sqlite3.Connection, journal_id: int, payload: dict[str, object], results: dict[str, object]
+    ) -> dict[str, object]:
+        seen.append((journal_id, payload, results))
+        conn.execute("INSERT INTO settings_audit (created_at, before_json, after_json) VALUES ('t', '{}', '{}')")
+        return {**results, "swept": True}
+
+    assert interrupt_open_merges(tmp_path, {"merge": state.sweep_merge, "hooked": hook}) == 3
+    assert seen == [(hooked_id, {"items": ["x"]}, {"done": 1})]
+    rows = {row["journal_id"]: row for kind in ("merge", "hooked", "plain") for row in list_merges(tmp_path, kind=kind)}
+    assert {journal_id: row["outcome"] for journal_id, row in rows.items()} == dict.fromkeys(
+        (merge_id, hooked_id, plain_id), "interrupted"
+    )
+    assert rows[merge_id]["results"]["unsent"] == [{"id": "p1", "kind": "person"}]
+    assert rows[hooked_id]["results"] == {"done": 1, "swept": True}
+    assert rows[plain_id]["results"] == {"done": 2}
+    with closing(open_state(tmp_path)) as conn:
+        assert conn.execute("SELECT count(*) FROM settings_audit").fetchone() == (1,)
+
+
+def test_the_default_interrupt_sweep_closes_another_kind_without_a_hook(tmp_path: Path) -> None:
+    journal_id, _ = start_merge(tmp_path, None, {"people": [{"id": "p1"}]}, "live", {"done": 3}, kind="other")
+    assert interrupt_open_merges(tmp_path) == 1
+    row = get_merge(tmp_path, journal_id)
+    assert row is not None
+    assert (row["outcome"], row["results"]) == ("interrupted", {"done": 3})
+
+
 def test_the_suspect_queue_stores_only_a_pending_or_dismissed_status_and_a_quarter_turn(tmp_path: Path) -> None:
     insert = (
         "INSERT INTO orientation_suspects (asset_id, source, proposed_turn, status, created_at, updated_at) "

@@ -1,15 +1,20 @@
-"""The merge flow: executors, the journal-first run, chunked merges, verification, and stop.
+"""The run machinery every run kind shares, and the merge flow built on it.
 
-A run is one anchor, some people to merge into it, and some loose faces to assign to it.
-It executes on one background thread, and only one run exists at a time.
-Every write is preceded by a journal row and followed by a re-read of Immich's assignments from the database.
+A run of any kind is one `merge_journal` row and executes on one background thread.
+Only one run of any kind is active at a time.
+`Run`, `RunKind`, and `RunManager` hold what the kinds share: the thread, Stop, the state document, the run reads, and
+the startup sweep.
+A merge run is one anchor, some people to merge into it, and some loose faces to assign to it.
+Its every write is preceded by a journal row and followed by a re-read of Immich's assignments from the database.
 """
 
 import threading
-from collections.abc import Callable, Sequence
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 
 from immich_people_merge import state
 from immich_people_merge.immich_client import BulkIdResult, ImmichError, check_uuid, has_permission
@@ -26,8 +31,8 @@ ANCHOR_GONE = "anchor_gone"
 EARLIER_FAILURE = "earlier_failure"
 
 
-class MergeRefused(Exception):  # noqa: N818 - the name is the API's vocabulary for a refused request
-    """A merge request that cannot start; status is the HTTP status the API answers with."""
+class RunRefused(Exception):  # noqa: N818 - the name is the API's vocabulary for a refused request
+    """A run request of any kind that cannot start; status is the HTTP status the API answers with."""
 
     def __init__(self, status: int, detail: str) -> None:
         super().__init__(detail)
@@ -64,14 +69,164 @@ class DryRunExecutor:
         return None
 
 
-class _Halt(Exception):  # noqa: N818 - control flow inside a run, never leaves this module
-    """Ends a run early with an outcome and the reason the remaining ids were not attempted."""
+class Halt(Exception):  # noqa: N818 - control flow inside a run, which `Run` catches
+    """Ends a run early with an outcome and the reason the remaining items were not attempted."""
 
     def __init__(self, outcome: str, reason: str, error: str | None = None) -> None:
         super().__init__(error or reason)
         self.outcome = outcome
         self.reason = reason
         self.error = error
+
+
+def _state_document(
+    journal_id: int,
+    kind: str,
+    mode: str | None,
+    outcome: str | None,
+    fields: dict[str, Any],
+    times: tuple[str | None, str | None],
+) -> dict[str, Any]:
+    """A state document: the fields every kind shares around the kind's own, with its start and finish times."""
+    return {
+        "run_id": str(journal_id),
+        "journal_id": journal_id,
+        "kind": kind,
+        "state": "running" if outcome is None else "done",
+        "mode": mode,
+        "outcome": outcome,
+        **fields,
+        "started_at": times[0],
+        "finished_at": times[1],
+    }
+
+
+class Run(ABC):
+    """One run of some kind executing on a background thread, with the machinery every kind shares.
+
+    A kind subclasses it, names itself in `kind`, and supplies its per-item steps in `_execute`.
+    It also supplies the outcome of a run that reached its end in `_ended`, and the results its journal row stores in
+    `results`.
+    `_fields` gives the fields its state document adds to the shared ones.
+    `_halted` and `_crashed` say what a halt or an unexpected failure leaves of the items not yet settled.
+    The steps call `check_stop` between items and raise `Halt` to end the run early.
+    The run then sets its row's outcome.
+    A process that ends mid-run never sets it, so the startup sweep closes that row instead.
+    """
+
+    kind: ClassVar[str]
+
+    def __init__(self, *, journal_id: int, started_at: str, mode: Mode, config_dir: Path) -> None:
+        self.journal_id = journal_id
+        self._started_at = started_at
+        self._finished_at: str | None = None
+        self._mode: Mode = mode
+        self._config_dir = config_dir
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._finished = threading.Event()
+        self._outcome: str | None = None
+        self._error: str | None = None
+
+    @property
+    def running(self) -> bool:
+        return not self._finished.is_set()
+
+    def start(self) -> None:
+        """Begin executing on a background thread."""
+        self._thread = threading.Thread(target=self._run, name=f"{self.kind}-{self.journal_id}", daemon=True)
+        self._thread.start()
+
+    def request_stop(self) -> None:
+        """Ask the run to end at its next `check_stop`."""
+        self._stop.set()
+
+    def check_stop(self) -> None:
+        """End the run with outcome `stopped` where a stop was requested."""
+        if self._stop.is_set():
+            raise Halt("stopped", STOPPED)
+
+    def snapshot(self) -> dict[str, Any]:
+        """The state document: the fields every kind shares around the kind's own."""
+        with self._lock:
+            outcome, finished = self._outcome, self._finished_at
+        fields = self._fields()
+        return _state_document(self.journal_id, self.kind, self._mode, outcome, fields, (self._started_at, finished))
+
+    @abstractmethod
+    def results(self) -> dict[str, Any]:
+        """The part of the state document that the journal also stores."""
+
+    @abstractmethod
+    def _fields(self) -> dict[str, Any]:
+        """The kind's own fields of the state document."""
+
+    @abstractmethod
+    def _execute(self) -> None:
+        """Take every item's steps, raising `Halt` to end early."""
+
+    @abstractmethod
+    def _ended(self) -> str:
+        """The outcome of a run whose steps all ran."""
+
+    @abstractmethod
+    def _halted(self, reason: str) -> None:
+        """Settle what a `Halt` left unsettled, giving `reason` for each item not attempted."""
+
+    @abstractmethod
+    def _crashed(self, error: Exception) -> None:
+        """Settle what an unexpected failure left unsettled."""
+
+    @abstractmethod
+    def _close(self) -> None:
+        """Release what the run held, before its outcome is journaled."""
+
+    def _run(self) -> None:
+        """Take the steps, release what the run held, journal the outcome, and only then free the slot.
+
+        Every failure is added to the error after any recorded before it, so the run's first cause is kept.
+        Where it raised before the outcome was decided, the run ends as `failed`, journaled and freeing the slot.
+        The outcome and the freed slot are set together under the lock, so a reader that sees one sees the other.
+        """
+        try:
+            outcome = self._steps()
+        except Exception as error:
+            outcome = "failed"
+            self._add_error(f"{type(error).__name__}: {error}")
+        try:
+            self._close()
+        except Exception as error:
+            self._add_error(f"Releasing the run failed: {type(error).__name__}: {error}")
+        try:
+            finished = state.finish_merge(self._config_dir, self.journal_id, outcome, self.results())
+        except Exception as error:  # the journal is the record, so a failure to write it is reported in the document
+            finished = state.now()
+            self._add_error(f"The journal could not be written: {error}")
+        with self._lock:
+            self._outcome, self._finished_at = outcome, finished
+            self._finished.set()
+
+    def _steps(self) -> str:
+        """Take the kind's steps and settle what a halt or a failure left, and answer the outcome."""
+        try:
+            self._execute()
+            return self._ended()
+        except Halt as halt:
+            if halt.error is not None:
+                self._add_error(halt.error)
+            self._halted(halt.reason)
+            return halt.outcome
+        except Exception as error:  # any other failure ends the run with the cause recorded
+            self._add_error(f"{type(error).__name__}: {error}")
+            self._crashed(error)
+            return "failed"
+
+    def _add_error(self, text: str) -> None:
+        """Add a failure, capped at 500 characters, after any recorded before it."""
+        with self._lock:
+            text = text[:500]
+            self._error = text if self._error is None else f"{self._error}; then {text}"
 
 
 def _chunk_count(people: int, chunk_size: int) -> int:
@@ -113,8 +268,10 @@ def _initial_results(people: int, faces: int, chunk_size: int, not_attempted: li
     return {**document, "in_flight": []}
 
 
-class MergeRun:
+class MergeRun(Run):
     """One merge request executing on a background thread."""
+
+    kind: ClassVar[str] = state.MERGE_KIND
 
     def __init__(
         self,
@@ -131,46 +288,23 @@ class MergeRun:
         workbench: Workbench,
         config_dir: Path,
     ) -> None:
-        self.journal_id = journal_id
-        self._started_at = started_at
-        self._finished_at: str | None = None
-        self._mode: Mode = mode
+        super().__init__(journal_id=journal_id, started_at=started_at, mode=mode, config_dir=config_dir)
         self._anchor_id = anchor_id
         self._people = list(people)
         self._faces = list(faces)
         self._chunk_size = chunk_size
         self._executor = executor
         self._workbench = workbench
-        self._config_dir = config_dir
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._finished = threading.Event()
-        self._outcome: str | None = None
         self._done = {"people_merged": 0, "faces_assigned": 0}
         self._chunk = {"index": 0, "count": _chunk_count(len(self._people), chunk_size)}
         self._merged: list[dict[str, str]] = []
         self._failed: list[dict[str, str]] = []
         self._not_attempted: list[dict[str, str]] = list(not_attempted)
-        self._error: str | None = None
         # The ids of the write being sent, saved so a crash leaves a record of what may have reached Immich.
         self._in_flight: list[dict[str, str]] = []
         # The in-flight ids whose write has not been sent, which a failure leaves untouched in Immich.
         self._unsent: set[str] = set()
         self._settled: set[str] = {item["id"] for item in not_attempted}
-
-    @property
-    def running(self) -> bool:
-        return not self._finished.is_set()
-
-    def start(self) -> None:
-        """Begin executing on a background thread."""
-        self._thread = threading.Thread(target=self._run, name=f"merge-{self.journal_id}", daemon=True)
-        self._thread.start()
-
-    def request_stop(self) -> None:
-        """Ask the run to end after the chunk or face group in progress."""
-        self._stop.set()
 
     def results(self) -> dict[str, Any]:
         """The part of the state document that the journal also stores."""
@@ -185,10 +319,8 @@ class MergeRun:
                 self._error,
             )
 
-    def snapshot(self) -> dict[str, Any]:
-        """The state document."""
+    def _fields(self) -> dict[str, Any]:
         with self._lock:
-            outcome, finished = self._outcome, self._finished_at
             in_flight = [item for item in self._in_flight if item["id"] not in self._unsent]
             held = {item["id"] for item in in_flight} | self._settled
             unsent = [
@@ -198,18 +330,11 @@ class MergeRun:
                 if item.id not in held
             ]
         return {
-            "run_id": str(self.journal_id),
-            "journal_id": self.journal_id,
-            "state": "running" if outcome is None else "done",
-            "mode": self._mode,
-            "outcome": outcome,
             "anchor_id": self._anchor_id,
             **self.results(),
             "in_flight": in_flight,
             "unsent": unsent,
             "people": _people_summary(self._people),
-            "started_at": self._started_at,
-            "finished_at": finished,
         }
 
     def _save(self, flight: list[dict[str, str]] | None = None) -> None:
@@ -234,41 +359,34 @@ class MergeRun:
     def _failed_with(self, item_id: str, kind: str, error: str) -> None:
         self._record(self._failed, item_id, kind, "error", error)
 
-    def _run(self) -> None:
-        outcome = "failed"
-        try:
-            self._execute()
+    def _ended(self) -> str:
+        with self._lock:
+            partial = bool(self._failed or self._not_attempted)
+        return "partial" if partial else ("simulated" if self._mode == "dry_run" else "completed")
+
+    def _halted(self, reason: str) -> None:
+        self._skip_rest(reason)
+        self._land()
+
+    def _crashed(self, error: Exception) -> None:
+        with self._lock:
+            flight, self._in_flight = self._in_flight, []
+        for item in flight:
             with self._lock:
-                partial = bool(self._failed or self._not_attempted)
-            outcome = "partial" if partial else ("simulated" if self._mode == "dry_run" else "completed")
-        except _Halt as halt:
-            outcome = halt.outcome
-            with self._lock:
-                self._error = halt.error
-            self._skip_rest(halt.reason)
-        except Exception as error:  # any other failure ends the run with the cause recorded
-            with self._lock:
-                self._error = f"{type(error).__name__}: {error}"[:500]
-                flight, self._in_flight = self._in_flight, []
-            for item in flight:
-                with self._lock:
-                    skip = item["id"] in self._settled or item["id"] in self._unsent
-                if not skip:
-                    self._failed_with(item["id"], item["kind"], f"unverified: {error}")
-            self._skip_rest(EARLIER_FAILURE)
+                skip = item["id"] in self._settled or item["id"] in self._unsent
+            if not skip:
+                self._failed_with(item["id"], item["kind"], f"unverified: {error}")
+        self._skip_rest(EARLIER_FAILURE)
+        self._land()
+
+    def _close(self) -> None:
+        self._executor.close()
+
+    def _land(self) -> None:
+        """Clear the in-flight ids once each is settled, so the final results list none."""
         with self._lock:
             self._in_flight = []
             self._unsent = set()
-        try:
-            finished = state.finish_merge(self._config_dir, self.journal_id, outcome, self.results())
-        except Exception as error:  # the journal is the record, so a failure to write it is reported in the document
-            finished = state.now()
-            with self._lock:
-                self._error = f"The journal could not be written: {error}"[:500]
-        with self._lock:
-            self._outcome, self._finished_at = outcome, finished
-        self._executor.close()
-        self._finished.set()
 
     def _skip_rest(self, reason: str) -> None:
         for person in self._people:
@@ -278,15 +396,11 @@ class MergeRun:
             if face.id not in self._settled:
                 self._record(self._not_attempted, face.id, "face", "reason", reason)
 
-    def _check_stop(self) -> None:
-        if self._stop.is_set():
-            raise _Halt("stopped", STOPPED)
-
     def _require_anchor(self, faces: list[str] | None = None) -> dict[str, MergeFace]:
         """Immich makes the first id that passes its access check the target, so a missing anchor is never sent."""
         view = self._workbench.merge_view([self._anchor_id], faces or [])
         if self._anchor_id not in view.people:
-            raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
+            raise Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
         return view.faces
 
     def _begin_write(self, items: list[dict[str, str]]) -> None:
@@ -313,14 +427,14 @@ class MergeRun:
         size = self._chunk_size
         chunks = [self._people[start : start + size] for start in range(0, len(self._people), size)]
         for index, chunk in enumerate(chunks, start=1):
-            self._check_stop()
+            self.check_stop()
             self._require_anchor()
             with self._lock:
                 self._chunk["index"] = index
             self._merge_chunk(chunk)
         groups = [self._faces[start : start + FACE_GROUP] for start in range(0, len(self._faces), FACE_GROUP)]
         for group in groups:
-            self._check_stop()
+            self.check_stop()
             current = self._require_anchor([face.id for face in group])
             self._assign_group(group, current)
 
@@ -347,7 +461,7 @@ class MergeRun:
             if problem is not None:
                 for item in ids:
                     self._failed_with(item, "person", f"unverified: {problem}")
-                raise _Halt("failed", EARLIER_FAILURE, f"Stopped, {problem}")
+                raise Halt("failed", EARLIER_FAILURE, f"Stopped, {problem}")
         hard = send_error is not None
         view = (
             None
@@ -359,7 +473,7 @@ class MergeRun:
         if view is not None and self._anchor_id not in view.people:
             for item in ids:
                 self._failed_with(item, "person", "unverified: the anchor no longer exists")
-            raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
+            raise Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
         for person in chunk:
             answer = by_id.get(person.id)
             if answers is not None and answer is None:
@@ -380,7 +494,7 @@ class MergeRun:
         with self._lock:
             failures = any(item["kind"] == "person" for item in self._failed)
         if failures:
-            raise _Halt("failed" if hard else "partial", EARLIER_FAILURE, send_error)
+            raise Halt("failed" if hard else "partial", EARLIER_FAILURE, send_error)
 
     def _assign_group(self, group: list[MergeFace], current: dict[str, MergeFace]) -> None:
         loose: list[MergeFace] = []
@@ -417,7 +531,7 @@ class MergeRun:
             if self._anchor_id not in view.people:
                 for face in sent:
                     self._failed_with(face.id, "face", "unverified: the anchor no longer exists")
-                raise _Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
+                raise Halt("failed", ANCHOR_GONE, "The anchor person no longer exists in Immich")
             for face in sent:
                 now = view.faces.get(face.id)
                 if now is None:
@@ -433,7 +547,7 @@ class MergeRun:
             self._in_flight = []
         self._save()
         if hard:
-            raise _Halt("failed", EARLIER_FAILURE, send_error)
+            raise Halt("failed", EARLIER_FAILURE, send_error)
         rest = loose[len(sent) :]
         if rest:
             # A transport error that the re-read shows applied does not halt, so the unsent faces follow.
@@ -471,110 +585,82 @@ class MergeEnvironment:
     allow_untested_version: bool
 
 
-class MergeManager:
-    """Starts runs, keeps the ones started since the process began, and answers for older ones from the journal."""
+@dataclass(frozen=True)
+class RunKind:
+    """What the manager knows of one kind of run beyond the `Run` it starts: how its journal rows read and close.
 
-    def __init__(self, workbench: Workbench, environment: MergeEnvironment) -> None:
-        self._workbench = workbench
-        self._env = environment
+    `document` answers a journal row's own fields of the kind's state document, given the config directory and the
+    row as `state.get_merge` reads it.
+    Its last argument is False for a history listing, which reads no payload.
+    `sweep` amends an open row's results as the startup sweep sets the row `interrupted`, or is None to keep them.
+    """
+
+    name: str
+    document: Callable[[Path, dict[str, Any], bool], dict[str, Any]]
+    sweep: state.SweepHook | None = None
+
+
+class RunManager:
+    """Runs of every kind it is given, one at a time.
+
+    It starts runs, keeps the ones started since the process began, and answers for older ones from the journal.
+    It sweeps every kind's open rows at its construction, so every kind is given then.
+    Work that is not a journaled run can hold the same slot through `hold`.
+    """
+
+    def __init__(self, config_dir: Path, kinds: Sequence[RunKind]) -> None:
+        self._config_dir = config_dir
+        self._kinds = {kind.name: kind for kind in kinds}
         self._lock = threading.Lock()
-        self._runs: dict[int, MergeRun] = {}
-        self._current: MergeRun | None = None
-        state.interrupt_open_merges(environment.config_dir)
+        self._runs: dict[int, Run] = {}
+        self._current: Run | None = None
+        self._held: str | None = None
+        state.interrupt_open_merges(config_dir, {kind.name: kind.sweep for kind in kinds if kind.sweep is not None})
 
-    def start(self, anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]) -> dict[str, Any]:
-        """Validate, classify, journal, and start a run; answer its state document or raise MergeRefused."""
-        anchor, people, faces = _validate(anchor_id, person_ids, face_ids)
+    def knows(self, kind: str) -> bool:
+        """Whether runs of the kind are run here."""
+        return kind in self._kinds
+
+    def launch(self, begin: Callable[[], Run]) -> dict[str, Any]:
+        """Start the run that `begin` checks, journals, and builds, and answer its state document.
+
+        `begin` runs under the manager's lock, once no run of any kind is active, so two requests never both start.
+        It raises `RunRefused` to refuse the run, before it journals anything, and builds a run of a kind given here.
+        """
         with self._lock:
-            if self._current is not None and self._current.running:
-                raise MergeRefused(409, "A merge is already running")
-            dry_run, chunk_size = self._env.settings()
-            mode: Mode = "dry_run" if dry_run else "live"
-            if mode == "live":
-                permissions = self._env.permissions()
-                if permissions is None:
-                    raise MergeRefused(
-                        403,
-                        "The API key's permissions could not be read, so whether it holds person.merge is unknown",
-                    )
-                if not has_permission(permissions, "person.merge"):
-                    mode = "dry_run"
-                elif faces and not has_permission(permissions, "face.update"):
-                    raise MergeRefused(403, "The API key lacks face.update, which assigning faces needs")
-            if mode == "live":
-                # The version is read at this run's start, never cached, so a restart of the stack costs nothing.
-                refusal = write_refusal(self._env.server_version, self._env.allow_untested_version)
-                if refusal is not None:
-                    raise MergeRefused(403, refusal)
-            view = self._workbench.merge_view([anchor, *people], faces, every_face_of=people)
-            if anchor not in view.people:
-                raise MergeRefused(404, f"{anchor} is not in the face store")
-            eligible_people = [view.people[item] for item in people if item in view.people]
-            eligible_faces = [
-                view.faces[item] for item in faces if item in view.faces and view.faces[item].person_id is None
-            ]
-            skipped: list[dict[str, str]] = [
-                {"id": item, "kind": "person", "reason": GONE} for item in people if item not in view.people
-            ]
-            for item in faces:
-                known = view.faces.get(item)
-                if known is None:
-                    skipped.append({"id": item, "kind": "face", "reason": GONE})
-                elif known.person_id is not None:
-                    skipped.append({"id": item, "kind": "face", "reason": ASSIGNED_SINCE})
-            anchor_person = view.people[anchor]
-            started = state.now()
-            payload: dict[str, Any] = {
-                "time": started,
-                "anchor_id": anchor,
-                "anchor_name": anchor_person.name,
-                "assignment_generation": view.assignment_generation,
-                "mode": mode,
-                "people": [
-                    {
-                        "id": person.id,
-                        "name": person.name,
-                        "is_hidden": person.is_hidden,
-                        "feature_face_id": person.feature_face_id,
-                        "face_ids": list(person.face_ids),
-                    }
-                    for person in eligible_people
-                ],
-                "faces": [{"id": face.id, "asset_id": face.asset_id} for face in eligible_faces],
-                "not_attempted": skipped,
-            }
-            executor: MergeExecutor = self._env.live_executor() if mode == "live" else DryRunExecutor()
-            try:
-                journal_id, created = state.start_merge(
-                    self._env.config_dir,
-                    anchor,
-                    payload,
-                    mode,
-                    _initial_results(len(eligible_people), len(eligible_faces), chunk_size, skipped),
-                )
-            except BaseException:
-                executor.close()
-                raise
-            run = MergeRun(
-                journal_id=journal_id,
-                started_at=created,
-                mode=mode,
-                anchor_id=anchor,
-                people=eligible_people,
-                faces=eligible_faces,
-                not_attempted=skipped,
-                chunk_size=chunk_size,
-                executor=executor,
-                workbench=self._workbench,
-                config_dir=self._env.config_dir,
-            )
-            self._runs[journal_id] = run
+            self._refuse_while_busy()
+            run = begin()
+            self._runs[run.journal_id] = run
             self._current = run
             run.start()
             return run.snapshot()
 
+    @contextmanager
+    def hold(self, work: str) -> Generator[None]:
+        """Hold the slot for work that is not a journaled run, such as a request sent in chunks, until it ends.
+
+        It refuses with 409 while a run of any kind is active or the slot is held.
+        A start meanwhile is refused the same way, naming `work`.
+        """
+        with self._lock:
+            self._refuse_while_busy()
+            self._held = work
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._held = None
+
+    def _refuse_while_busy(self) -> None:
+        """Refuse with 409 while a run is active or the slot is held; the caller holds the lock."""
+        active = self._current
+        if active is not None and active.running:
+            raise RunRefused(409, f"A {active.kind} run is active")
+        if self._held is not None:
+            raise RunRefused(409, f"A {self._held} is active")
+
     def current(self) -> dict[str, Any] | None:
-        """The running run's state document, or None."""
+        """The active run's state document, whatever its kind, or None."""
         with self._lock:
             run = self._current
         return run.snapshot() if run is not None and run.running else None
@@ -588,11 +674,11 @@ class MergeManager:
             run = self._runs.get(journal_id)
         if run is not None:
             return run.snapshot()
-        row = state.get_merge(self._env.config_dir, journal_id)
-        return None if row is None else _journal_document(row, state.get_merge_people(self._env.config_dir, journal_id))
+        row = state.get_merge(self._config_dir, journal_id)
+        return None if row is None else self._journal_document(row, detail=True)
 
     def stop(self, run_id: str) -> dict[str, Any] | None:
-        """Ask a running run to stop after its current chunk; answer its document, or None for an unknown id."""
+        """Ask a running run to stop after its current item; answer its document, or None for an unknown id."""
         document = self.get(run_id)
         if document is None:
             return None
@@ -603,25 +689,23 @@ class MergeManager:
             return run.snapshot()
         return document
 
-    def history(self, limit: int) -> list[dict[str, Any]]:
-        """Journal rows newest first, each as a state document."""
-        return [_journal_document(row, None) for row in state.list_merges(self._env.config_dir, limit)]
+    def history(self, limit: int, kind: str) -> list[dict[str, Any]]:
+        """The journal rows of one kind newest first, each as a state document without its payload."""
+        rows = state.list_merges(self._config_dir, limit, kind)
+        return [self._journal_document(row, detail=False) for row in rows]
+
+    def _journal_document(self, row: dict[str, Any], *, detail: bool) -> dict[str, Any]:
+        """A journal row as a state document; a row of a kind not run here has only the shared fields."""
+        kind = self._kinds.get(row["kind"])
+        fields = {} if kind is None else kind.document(self._config_dir, row, detail)
+        times = (row["created_at"], row["finished_at"])
+        return _state_document(row["journal_id"], row["kind"], row["mode"], row["outcome"], fields, times)
 
 
-def _people_summary(people: Sequence[MergePerson]) -> list[dict[str, Any]]:
-    """The name and feature face of each person in a run, which a report reads once the person has merged away."""
-    return [state.person_summary(person.id, person.name, person.feature_face_id) for person in people]
-
-
-def _journal_document(row: dict[str, Any], people: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """A journal row as a state document; `people` is None for a history listing, which leaves it out."""
+def _merge_document(config_dir: Path, row: dict[str, Any], detail: bool) -> dict[str, Any]:
+    """A merge row's own fields; a history listing leaves out `people`, which only the payload holds."""
     results: dict[str, Any] = row["results"]
     return {
-        "run_id": str(row["journal_id"]),
-        "journal_id": row["journal_id"],
-        "state": "done" if row["outcome"] else "running",
-        "mode": row["mode"],
-        "outcome": row["outcome"],
         "anchor_id": row["anchor_id"],
         "totals": results.get("totals", {"people": 0, "faces": 0}),
         "done": results.get("done", {"people_merged": 0, "faces_assigned": 0}),
@@ -632,10 +716,124 @@ def _journal_document(row: dict[str, Any], people: list[dict[str, Any]] | None) 
         "error": results.get("error"),
         "in_flight": results.get("in_flight", []),
         "unsent": results.get("unsent", []),
-        "started_at": row["created_at"],
-        "finished_at": row["finished_at"],
-        **({} if people is None else {"people": people}),
+        **({"people": state.get_merge_people(config_dir, row["journal_id"])} if detail else {}),
     }
+
+
+MERGE = RunKind(MergeRun.kind, _merge_document, state.sweep_merge)
+
+
+class MergeManager:
+    """Validates, classifies, and journals a merge, and starts it as a run of the `RunManager` it is given.
+
+    One built without a `RunManager` makes its own, which runs merges alone.
+    The run reads are the `RunManager`'s, which serve every kind it runs.
+    """
+
+    def __init__(self, workbench: Workbench, environment: MergeEnvironment, runs: RunManager | None = None) -> None:
+        self._workbench = workbench
+        self._env = environment
+        self.runs = RunManager(environment.config_dir, [MERGE]) if runs is None else runs
+
+    def start(self, anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]) -> dict[str, Any]:
+        """Validate, classify, journal, and start a run; answer its state document or raise RunRefused."""
+        anchor, people, faces = _validate(anchor_id, person_ids, face_ids)
+        return self.runs.launch(lambda: self._begin(anchor, people, faces))
+
+    def get(self, run_id: str) -> dict[str, Any] | None:
+        """A run's state document, whatever its kind, for a caller holding this manager alone; see `RunManager.get`."""
+        return self.runs.get(run_id)
+
+    def _begin(self, anchor: str, people: list[str], faces: list[str]) -> MergeRun:
+        """Decide the mode, classify, and journal a merge, under the run manager's lock; answer the unstarted run.
+
+        A live run reads the version at its start, never cached, so a restart of the stack costs nothing.
+        """
+        dry_run, chunk_size = self._env.settings()
+        mode: Mode = "dry_run" if dry_run else "live"
+        if mode == "live":
+            permissions = self._env.permissions()
+            if permissions is None:
+                raise RunRefused(
+                    403,
+                    "The API key's permissions could not be read, so whether it holds person.merge is unknown",
+                )
+            if not has_permission(permissions, "person.merge"):
+                mode = "dry_run"
+            elif faces and not has_permission(permissions, "face.update"):
+                raise RunRefused(403, "The API key lacks face.update, which assigning faces needs")
+        if mode == "live":
+            refusal = write_refusal(self._env.server_version, self._env.allow_untested_version)
+            if refusal is not None:
+                raise RunRefused(403, refusal)
+        view = self._workbench.merge_view([anchor, *people], faces, every_face_of=people)
+        if anchor not in view.people:
+            raise RunRefused(404, f"{anchor} is not in the face store")
+        eligible_people = [view.people[item] for item in people if item in view.people]
+        eligible_faces = [
+            view.faces[item] for item in faces if item in view.faces and view.faces[item].person_id is None
+        ]
+        skipped: list[dict[str, str]] = [
+            {"id": item, "kind": "person", "reason": GONE} for item in people if item not in view.people
+        ]
+        for item in faces:
+            known = view.faces.get(item)
+            if known is None:
+                skipped.append({"id": item, "kind": "face", "reason": GONE})
+            elif known.person_id is not None:
+                skipped.append({"id": item, "kind": "face", "reason": ASSIGNED_SINCE})
+        anchor_person = view.people[anchor]
+        started = state.now()
+        payload: dict[str, Any] = {
+            "time": started,
+            "anchor_id": anchor,
+            "anchor_name": anchor_person.name,
+            "assignment_generation": view.assignment_generation,
+            "mode": mode,
+            "people": [
+                {
+                    "id": person.id,
+                    "name": person.name,
+                    "is_hidden": person.is_hidden,
+                    "feature_face_id": person.feature_face_id,
+                    "face_ids": list(person.face_ids),
+                }
+                for person in eligible_people
+            ],
+            "faces": [{"id": face.id, "asset_id": face.asset_id} for face in eligible_faces],
+            "not_attempted": skipped,
+        }
+        executor: MergeExecutor = self._env.live_executor() if mode == "live" else DryRunExecutor()
+        try:
+            journal_id, created = state.start_merge(
+                self._env.config_dir,
+                anchor,
+                payload,
+                mode,
+                _initial_results(len(eligible_people), len(eligible_faces), chunk_size, skipped),
+                MergeRun.kind,
+            )
+        except BaseException:
+            executor.close()
+            raise
+        return MergeRun(
+            journal_id=journal_id,
+            started_at=created,
+            mode=mode,
+            anchor_id=anchor,
+            people=eligible_people,
+            faces=eligible_faces,
+            not_attempted=skipped,
+            chunk_size=chunk_size,
+            executor=executor,
+            workbench=self._workbench,
+            config_dir=self._env.config_dir,
+        )
+
+
+def _people_summary(people: Sequence[MergePerson]) -> list[dict[str, Any]]:
+    """The name and feature face of each person in a run, which a report reads once the person has merged away."""
+    return [state.person_summary(person.id, person.name, person.feature_face_id) for person in people]
 
 
 def _validate(anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]) -> tuple[str, list[str], list[str]]:
@@ -645,11 +843,11 @@ def _validate(anchor_id: str, person_ids: Sequence[str], face_ids: Sequence[str]
         people = [check_uuid(item, "person id") for item in person_ids]
         faces = [check_uuid(item, "face id") for item in face_ids]
     except ValueError as error:
-        raise MergeRefused(422, str(error)) from error
+        raise RunRefused(422, str(error)) from error
     if not people and not faces:
-        raise MergeRefused(422, "Nothing to merge: give at least one person or face id")
+        raise RunRefused(422, "Nothing to merge: give at least one person or face id")
     if len(set(people)) != len(people) or len(set(faces)) != len(faces):
-        raise MergeRefused(422, "An id appears more than once")
+        raise RunRefused(422, "An id appears more than once")
     if anchor in people:
-        raise MergeRefused(422, "The anchor cannot be one of the people to merge")
+        raise RunRefused(422, "The anchor cannot be one of the people to merge")
     return anchor, people, faces
