@@ -341,7 +341,7 @@ An unreadable file keeps the last good settings.
 `state.db` is SQLite with a `schema_version` table and numbered migrations.
 Each migration runs in one transaction with its version row.
 Migration 1 creates three tables, and migration 2 adds `mode`, `finished_at`, and `results_json` to `merge_journal`.
-Migration 3 adds the Orientation tab's four tables (section 14, State and Routes).
+Migration 3 adds the Orientation tab's five tables (section 14, State and Routes).
 
 | Table | Columns |
 | --- | --- |
@@ -400,7 +400,8 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    A dry run is still allowed, since it sends nothing to Immich.
    The Orientation tab's apply, undo, and face detection request are writes too (section 14).
    Each refuses a live request with 403 and reads the version at its start.
-   The variable set to `true` lifts the refusal, and then the version is not read at all.
+   The variable set to `true` lifts the refusal, and then the version is not read for the gate.
+   The Orientation tab still reads it for its own records (section 14).
    The version is read from Immich at the start of each merge run, and for each explorer load, settings preview, and settings apply.
    It is never read once at startup and kept.
    So a stack restart that brings Immich up after this tool cannot leave the tool stuck.
@@ -1411,7 +1412,7 @@ The README explains the settings below, what each does to the data, and the reas
 - **Upgrades:** stop the tool during an Immich major upgrade, and expect merges and settings changes to stay off on an untested version.
 - **The Orientation tab:** what each suspect source finds, and that a fix is a rotate edit Immich can undo.
   Document the apply and undo gates, the face phase, and its warning below 4.0.0.
-  Document that a detection run through Immich's own action before an Immich upgrade is read at the newer version.
+  Document that a face detected before an Immich upgrade, but first seen by the tool after it, is read at the newer version.
   Document the key permissions it adds, and that the tool starts a face detection job only for assets it fixed.
 - **Screenshots** from the synthetic corpus only.
 
@@ -1484,7 +1485,7 @@ Each source has its own action on the tab, and none runs at startup.
   Both copies are suspects, linked as a pair, since nothing says which one is wrong.
   Each copy's proposed turn is the one, 90 or 270, under which its edited thumbnail best matches the other copy's.
   Both thumbnails are reduced to small gray squares and compared by mean absolute difference.
-  The confidence is the margin between the better and the worse turn.
+  The confidence is the worse turn's difference minus the better turn's, divided by the worse turn's, so it runs from 0 to 1.
   Accepting a turn for one copy dismisses its partner.
 - **Smart search.**
   The user enters a prompt, or picks one of the presets "a photo rotated sideways" and "an upside-down photo", with a result limit up to 1000.
@@ -1492,7 +1493,9 @@ Each source has its own action on the tab, and none runs at startup.
   This source is weak and noisy, but it needs nothing beyond the API.
 - **Imported proposals.**
   The user pastes or uploads a CSV with the header `asset_id,turn,confidence`, the confidence optional and from 0 to 1.
-  An imported turn makes the unedited image upright, since an external detector reads the stored image rather than the edited preview.
+  A turn is the integer 90, 180, or 270, and any other value rejects its row.
+  An imported turn makes the unedited preview upright, EXIF orientation applied, as Immich draws it.
+  That is the image an external detector reads, rather than the edited preview.
   The import converts it to a turn relative to the edited preview by subtracting the asset's current rotate angle.
   A row whose turn comes out at 0 is rejected as already upright.
   An asset carrying a mirror edit takes no proposed turn, and the user picks one on the tab.
@@ -1511,8 +1514,11 @@ Each source has its own action on the tab, and none runs at startup.
 The tab is `#/orientation`, a top-level page beside the workbench.
 It shows the suspects as a virtualized grid, filtered by source, face count, and status.
 Each card shows the asset's edited preview in the four quarter turns, drawn client-side with CSS transforms of one image, with the proposed turn marked.
-The keys 1 to 4 pick a turn (none, 90, 180, 270), Enter accepts it, and D dismisses the suspect.
-"Accept proposals" accepts every proposed turn at or above a chosen confidence in one action.
+The keys 2 to 4 pick a turn (90, 180, 270), and 1 returns the card to its current picture.
+Enter accepts the picked turn, and D dismisses the suspect.
+A card with no turn picked cannot be accepted, and the apply route takes only 90, 180, or 270.
+"Accept proposals" accepts the proposed turns of one source at or above a chosen confidence in one action.
+It skips both copies of a duplicate pair, since their confidences are alike and only the user can tell which copy is wrong.
 A card names the asset's other edits, which the suspects route reads from `asset_edit` in `sequence` order.
 A turn is added to them rather than replacing them:
 
@@ -1540,13 +1546,17 @@ So a merge run and an orientation run exclude each other, and either is refused 
 A live apply is refused with 403 before anything is journaled where the Immich version is untested (section 5, Compatibility Rules item 6).
 The refusal carries the same reason and override, and the version is read at the start of each run.
 A dry run is still allowed on any version.
-An apply is a dry run where `dry_run` is true or the key lacks `asset.edit.create` or `asset.edit.delete`, and the confirmation names which.
+An apply is a dry run where `dry_run` is true, or the key lacks `asset.edit.get`, `asset.edit.create`, or `asset.edit.delete`.
+The confirmation names which.
+A key whose permissions Immich does not report forces nothing.
+A live apply or undo is then refused until that is resolved, as a live merge is (section 5, Security).
 Without `asset.edit.delete`, a fix to an asset with no edits could never be undone, so it is not made live.
 A dry run journals each change as `simulated` and sends nothing.
 The confirmation shows the number of photos, the mode, and a contact sheet, and it warns about assets with other edits.
 Each asset is applied in order:
 
-1. Refuse it as `pending redraw` where its newest change is not yet ready (Then Faces below), and as `edited-space faces` where the rule below says so.
+1. Refuse it as `pending redraw` where its newest verified change is not yet ready (Then Faces below).
+   Refuse it as `edited-space faces` where the rule below says so.
 2. GET its edits, and skip it as `changed` where their fingerprint differs from the one the review showed.
 3. Fetch its edited thumbnail and keep its SHA-256, the readiness baseline.
 4. Read the ids of its faces that are not deleted from `asset_face`, owner-scoped, rather than from the store, which can lag.
@@ -1567,15 +1577,17 @@ Where the edits have changed since, it refuses that asset as `changed` rather th
 An undone asset's suspect returns to `pending`.
 
 **Faces detected after a fix.**
-A face on a fixed asset whose id the change did not journal was detected after the fix.
+A fixed asset here means one whose newest verified apply in `asset_edit_changes` is not undone, whatever its suspect status says.
+A face on a fixed asset whose id that apply did not journal was detected after the fix.
 The tool's request or Immich's own action may have run that detection.
-Its detection version is the one the newest request journaled for the asset since the change, counting any outcome but `refused` and `simulated`.
-Where no such request exists, it is the version the tool reads now.
+The tool reads the Immich version when an assignments read first brings in such a face, and records it in `orientation_faces`.
+That is the face's detection version, and a version it cannot read is recorded as unknown.
 Below 4.0.0 such a face is in the fixed edit's space, which no edit describes once the edit changes again.
 So the undo, and any further apply to that asset, is refused as `edited-space faces` while the asset holds one.
+An unknown detection version counts as below 4.0.0 for that refusal.
 On 4.0.0 and later they go ahead, and the confirmation warns that those faces were detected on the fixed photo.
-A detection run through Immich's own action before an Immich upgrade, which the tool never saw, is read at the newer version.
-That case is named in the README, since no stored field records it.
+A face detected before an Immich upgrade, but first seen by the tool after it, is read at the newer version.
+The README names that case, since no stored field records the detection itself.
 
 ### Then Faces
 
@@ -1587,7 +1599,9 @@ That signal holds for any turn, a half turn and a square photo included.
 A thumbnail job Immich still held from an earlier edit can also change it, so the signal can come early.
 So the confirmation shows each asset's current edited preview, and the user confirms they are upright before anything is sent.
 "Detect faces again" sends `POST /assets/jobs` with `refresh-faces` for the selected assets, in chunks of 100.
-The server sends it only for assets whose newest change is verified, not undone, and ready, and it refuses the request with 409 otherwise.
+The server sends it only for fixed assets whose apply is ready, and refuses the request with 409 otherwise.
+A verified undo is never a fix, so a reverted asset is refused.
+A key whose permissions Immich does not report gets the link, as a key lacking them does.
 It also refuses with 409 while a merge or orientation run is active, since the detection deletes faces a merge may be moving.
 A live request is refused with 403 on an untested Immich version, read at each request, and a dry run is still allowed.
 It is a dry run where `dry_run` is true.
@@ -1606,19 +1620,18 @@ It says that the new boxes are stored in the edited space and show off their fac
 
 **The crop rules learn the space of these faces from the journal.**
 A face detected after a fix, by the rule under Apply, is in the edited space where its detection version is below 4.0.0.
+A face whose detection version is unknown keeps section 5's size test.
 So section 5 (Images) cuts it from the edited preview as it is.
 That holds for a half turn and a square photo too, where the size test cannot tell.
 On 4.0.0 and later such a face is pre-edit, which the crop rules for 4.0 in #37 handle.
 After this phase, the workbench works on correct crops.
 
-The asset proxy serves an asset whose newest change is not yet ready with `Cache-Control: no-cache`.
-The frontend's asset URL carries the readiness as well as the angle.
-So the browser fetches the new edited preview once Immich has drawn it.
-It does not keep the old one under the new angle for a day.
+The asset proxy serves a fixed asset whose apply is not yet ready with `Cache-Control: no-cache`.
+So the browser revalidates the preview under the new angle until Immich has drawn it, rather than keeping the old one for a day.
 
 ### State and Routes
 
-Migration 3 adds four tables to `state.db`.
+Migration 3 adds five tables to `state.db`.
 
 | Table | Columns |
 | --- | --- |
@@ -1626,6 +1639,7 @@ Migration 3 adds four tables to `state.db`.
 | `orientation_runs` | `id`, `kind` (`apply` or `undo`), `created_at`, `mode`, `outcome`, `finished_at`, `results_json` |
 | `asset_edit_changes` | `id`, `run_id`, `created_at`, `asset_id`, `mode`, `before_json`, `after_json`, `baseline_sha256`, `face_ids_json`, `outcome`, `detail`, `undo_of` |
 | `immich_job_requests` | `id`, `created_at`, `name`, `asset_ids_json`, `mode`, `immich_version`, `outcome`, `detail` |
+| `orientation_faces` | `face_id` (primary key), `asset_id`, `change_id`, `detection_version`, `first_seen_at` |
 
 The routes follow the HTTP API rules in section 5, with JSON bodies only.
 
@@ -1640,7 +1654,9 @@ The routes follow the HTTP API rules in section 5, with JSON bodies only.
 | `POST /api/orientation/apply` | `{items: [{asset_id, turn, edits_fingerprint}]}` starts an apply run and answers 202 with its state document. 403 for a live run on an untested version, 409 while any run is active |
 | `POST /api/orientation/undo` | `{change_ids}` starts an undo run, with the same answers as apply |
 | `GET /api/orientation/runs/current`, `GET /api/orientation/runs/{id}`, `POST /api/orientation/runs/{id}/stop` | As the merge run routes, read from memory and else from `orientation_runs` and its changes |
-| `GET /api/orientation/fixed` | The fixed assets with their faces, readiness, and named-face counts |
+| `GET /api/orientation/runs?limit=` | Run rows newest first as state documents, as `GET /api/merges` |
+| `GET /api/orientation/changes?asset_id=&limit=` | Journal rows newest first, with their ids, outcomes, and whether each can be undone |
+| `GET /api/orientation/fixed` | The fixed assets with their newest apply's change id, faces, readiness, and named-face counts |
 | `POST /api/orientation/refresh-faces` | `{asset_ids}` sends the detection request, gated as above, and answers its journal rows. 403 for a live request on an untested version, 409 for an asset that is not a ready fix or while any run is active |
 
 `GET /img/asset/{assetId}` also serves an asset in the orientation queue, read owner-scoped, and still answers 404 for any other asset.
