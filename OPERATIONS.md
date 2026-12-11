@@ -199,7 +199,7 @@ The rest is trusted, so it is guarded only against a realistic mistake that woul
 Search these before writing a helper that does the same job.
 
 - `check_uuid()` in `src/immich_people_merge/immich_client.py` returns a UUID's canonical form or refuses the value.
-  It checks the owner id, and every id from a request that reaches an Immich route path or a query against Immich's database.
+  It checks the owner id, and each request's person or face id before it reaches an Immich route path or database query.
 - `has_permission()` in `src/immich_people_merge/immich_client.py` reads a key's permission list, where `all` grants every permission.
 - `ImmichClient` in `src/immich_people_merge/immich_client.py` is the app's one REST client for Immich, and its `_object()` refuses a response body that is not a JSON object.
 - `src/immich_people_merge/immich_schema.py` holds every query the app runs against Immich's tables, and `src/immich_people_merge/state.py` the only one holding SQL against `state.db`.
