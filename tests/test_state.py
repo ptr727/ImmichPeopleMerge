@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from immich_people_merge import state
 from immich_people_merge.state import (
     MIGRATIONS,
     ChangeMark,
@@ -280,6 +281,35 @@ def test_a_change_still_sent_at_the_mark_keeps_its_row_after_it_finishes(tmp_pat
         conn.execute("UPDATE asset_edit_changes SET outcome = 'not applied' WHERE id = ?", (change,))
     counts = add_suspects(tmp_path, [Proposal(ASSET_A, "import", None, 90, 1.0)], set(), mark)
     assert counts.kept == 1
+
+
+def test_a_change_that_finishes_while_the_mark_is_read_cannot_slip_past_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    change = journal_change(tmp_path, ASSET_A, "sent")
+    finished: list[bool] = []
+    real_open = state.open_state
+
+    def finish_between_the_reads(statement: str) -> None:
+        if "outcome = 'sent'" not in statement or finished:
+            return
+        with closing(sqlite3.connect(tmp_path / "state.db", timeout=0)) as other:
+            try:
+                with other:
+                    other.execute("UPDATE asset_edit_changes SET outcome = 'not applied' WHERE id = ?", (change,))
+                finished.append(True)
+            except sqlite3.OperationalError:
+                finished.append(False)
+
+    def traced(config_dir: Path) -> sqlite3.Connection:
+        conn = real_open(config_dir)
+        conn.set_trace_callback(finish_between_the_reads)
+        return conn
+
+    monkeypatch.setattr(state, "open_state", traced)
+    mark = change_mark(tmp_path)
+    assert finished == [False]
+    assert mark == ChangeMark(change, frozenset({ASSET_A}))
 
 
 def test_a_failed_write_rolls_the_whole_source_back(tmp_path: Path) -> None:

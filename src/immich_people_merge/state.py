@@ -332,10 +332,16 @@ def is_queued(config_dir: Path, asset_id: str) -> bool:
 
 
 def change_mark(config_dir: Path) -> ChangeMark:
-    """The edit change journal's mark, taken before a source or a status change reads anything."""
+    """The edit change journal's mark, taken before a source or a status change reads anything.
+
+    Both reads run in one read transaction, so a change that finishes between them cannot slip past the mark.
+    """
     with closing(open_state(config_dir)) as conn:
+        conn.isolation_level = None
+        conn.execute("BEGIN")
         last = conn.execute("SELECT coalesce(max(id), 0) FROM asset_edit_changes").fetchone()
         sent = conn.execute("SELECT DISTINCT asset_id FROM asset_edit_changes WHERE outcome = 'sent'").fetchall()
+        conn.execute("COMMIT")
     return ChangeMark(int(last[0]), frozenset(str(row[0]) for row in sent))
 
 
