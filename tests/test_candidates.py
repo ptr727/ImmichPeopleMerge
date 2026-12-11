@@ -3,8 +3,8 @@ from datetime import datetime
 
 import numpy as np
 import pytest
+import synthetic
 
-from immich_people_merge import synthetic
 from immich_people_merge.candidates import Candidate, CandidateEngine, SearchResult, UnknownAnchorError
 from immich_people_merge.face_store import (
     AssetRecord,

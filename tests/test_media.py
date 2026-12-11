@@ -7,12 +7,12 @@ import pytest
 from PIL import Image, ImageChops, ImageOps, ImageStat
 from stub_immich import StubImmich
 from support import library_stub, make_app
+from synthetic import Corpus
 
 from immich_people_merge import media
 from immich_people_merge.face_store import AssetEdit
 from immich_people_merge.immich_client import ImmichError
 from immich_people_merge.media import CACHE_MAX_BYTES, CropPlan, ImageCache, crop_face, plan_crop
-from immich_people_merge.synthetic import Corpus
 
 
 def solid(width: int, height: int, color: tuple[int, int, int]) -> bytes:

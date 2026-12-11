@@ -41,6 +41,11 @@ select = ["E", "W", "F", "I", "B", "UP", "N", "SIM", "RUF"]
 include = ["src", "tests", "scripts"]
 strict = ["src"]
 
+# The benchmark script imports the corpus generator from tests/, which is test code the package never holds.
+[[tool.pyright.executionEnvironments]]
+root = "scripts"
+extraPaths = ["tests"]
+
 [tool.mypy]
 files = ["src"]
 strict = true

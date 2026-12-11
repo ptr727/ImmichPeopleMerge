@@ -1,8 +1,7 @@
 import numpy as np
 from PIL import Image, ImageChops
-
-from immich_people_merge.synthetic import Corpus
-from immich_people_merge.synthetic_images import ASSET_SALT, _background, identity_look, render_asset  # pyright: ignore[reportPrivateUsage]
+from synthetic import Corpus
+from synthetic_images import ASSET_SALT, _background, identity_look, render_asset  # pyright: ignore[reportPrivateUsage]
 
 
 def multi_face_asset(corpus: Corpus) -> int:

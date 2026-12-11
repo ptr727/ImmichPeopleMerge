@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from stub_immich import HeldSource
 from support import KEY, URL, library_stub
+from synthetic import Corpus
 
 from immich_people_merge.face_store import (
     AssetEdit,
@@ -23,7 +24,6 @@ from immich_people_merge.face_store import (
     PersonRecord,
 )
 from immich_people_merge.immich_client import ImmichClient
-from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import NotLoading, NotReady, Searched, UnknownIdError, Workbench
 
 

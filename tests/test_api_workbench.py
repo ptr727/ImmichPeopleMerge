@@ -13,13 +13,13 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from stub_immich import STUB_USER_ID, HeldSource, StubImmich
 from support import KEY, URL, library_stub, make_app
+from synthetic import Corpus
+from synthetic_images import identity_look
 
 from immich_people_merge.api import Dependencies
 from immich_people_merge.candidates import CandidateEngine
 from immich_people_merge.face_store import AssetEdit, AssignmentSnapshot, FaceSnapshot, FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
-from immich_people_merge.synthetic import Corpus
-from immich_people_merge.synthetic_images import identity_look
 from immich_people_merge.workbench import Searched, Workbench
 
 

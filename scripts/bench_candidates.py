@@ -8,12 +8,17 @@ collect it. It runs on Linux and macOS. On Windows the `resource` module is abse
 import argparse
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
-from immich_people_merge import interrupt, synthetic
+from immich_people_merge import interrupt
 from immich_people_merge.candidates import DEFAULT_BUDGET, DEFAULT_MAX_EXEMPLARS, CandidateEngine
 from immich_people_merge.face_store import FaceStore, FixtureSource
+
+# The corpus generator is test code, kept under tests/ so the package and the image never ship it.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+import synthetic
 
 if sys.platform != "win32":
     import resource
