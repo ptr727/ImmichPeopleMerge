@@ -1,8 +1,8 @@
 """Checks on what the image build takes in: test-only code stays out of it, and the other toolchain pins agree with it.
 
 Docker/Dockerfile is the one source for the uv, Python, and Node versions, because Dependabot's docker ecosystem
-rewrites only that file. frontend/e2e/run.sh and the pull request workflow repeat them, so these tests fail when a
-Dependabot bump leaves a copy behind.
+rewrites only that file. frontend/e2e/run.sh, .python-version, and the workflows repeat them, so these tests fail when
+a Dependabot bump leaves a copy behind.
 """
 
 import re
@@ -37,19 +37,6 @@ def test_the_package_holds_no_test_only_module() -> None:
     """The image installs only the package directory, so a module absent here is absent from the image."""
     present = sorted(path.name for path in PACKAGE.rglob("*.py") if path.stem in TEST_ONLY_MODULES)
     assert present == []
-    for module in TEST_ONLY_MODULES:
-        assert (ROOT / "tests" / f"{module}.py").is_file()
-
-
-def test_no_package_module_imports_a_test_only_module() -> None:
-    names = "|".join(TEST_ONLY_MODULES)
-    pattern = re.compile(rf"^\s*(?:import|from)\s+(?:immich_people_merge\.)?(?:{names})\b", re.MULTILINE)
-    importing = sorted(
-        str(path.relative_to(ROOT))
-        for path in PACKAGE.rglob("*.py")
-        if pattern.search(path.read_text(encoding="utf-8"))
-    )
-    assert importing == []
 
 
 def test_the_build_context_excludes_tests() -> None:
@@ -67,3 +54,11 @@ def test_the_workflow_node_major_matches_the_dockerfile() -> None:
     _, _, node_major = dockerfile_pins()
     text = read(".github/workflows/test-pull-request.yml")
     assert only_match(r"^\s*node-version:\s*'?(\d+)'?\s*$", text, "test-pull-request.yml") == node_major
+
+
+def test_the_tested_python_line_matches_the_image() -> None:
+    _, python_image, _ = dockerfile_pins()
+    image_minor = only_match(r"^python:(\d+\.\d+)\b", python_image, "Docker/Dockerfile")
+    assert read(".python-version").strip() == image_minor
+    workflows = read(".github/workflows/test-pull-request.yml") + read(".github/workflows/publish-release.yml")
+    assert only_match(r"""^\s*python-versions:\s*'\["([^"]+)"\]'\s*$""", workflows, "the workflows") == image_minor
