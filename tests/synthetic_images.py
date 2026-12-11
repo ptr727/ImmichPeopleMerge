@@ -122,3 +122,24 @@ def render_asset(corpus: Corpus, asset_row: int, width: int, height: int) -> Ima
         look = identity_look(int(corpus.identity_of_face[row]))
         _draw_face(draw, (x1 * scale_x, y1 * scale_y, x2 * scale_x, y2 * scale_y), look, int(face_rng.integers(-8, 9)))
     return image
+
+
+SCENE_SALT = 0x5CE
+
+
+def render_scene(seed: int, width: int, height: int) -> Image.Image:
+    """A photo with no faces whose every quarter turn looks different, for the Orientation tab's duplicate scan.
+
+    It is a gradient with a light band along its top edge and a few shapes at fixed places.
+    So no turn maps it onto itself.
+    """
+    rng = np.random.default_rng([seed, SCENE_SALT])
+    image = _background(rng, width, height)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, width, height // 6), fill=(235, 235, 225))
+    for _ in range(5):
+        x, y = float(rng.uniform(0.1, 0.7)) * width, float(rng.uniform(0.3, 0.8)) * height
+        side = float(rng.uniform(0.08, 0.2)) * min(width, height)
+        shade = int(rng.integers(0, 60))
+        draw.ellipse((x, y, x + side, y + side * 0.6), fill=(shade, shade, shade + 30))
+    return image

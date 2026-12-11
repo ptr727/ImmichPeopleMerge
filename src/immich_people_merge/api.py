@@ -1,4 +1,4 @@
-"""FastAPI application: health, status, the workbench and merge routes, images, and the built frontend."""
+"""FastAPI application: health, status, the workbench, merge, and orientation routes, images, and the frontend."""
 
 import threading
 from collections.abc import Callable, Iterator, MutableMapping
@@ -34,6 +34,8 @@ from immich_people_merge.media import (
     plan_crop,
 )
 from immich_people_merge.merge import MergeEnvironment, MergeManager, MergeRefused
+from immich_people_merge.orientation import Orientation, PostgresSuspectReads, ReadFailedError, SuspectReads
+from immich_people_merge.orientation_api import build_router
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge, write_refusal
@@ -99,6 +101,10 @@ class ImmichApi(SettingsClient, Protocol):
         """Open an asset image as a stream, the edited one when `edited`."""
         ...
 
+    def smart_search(self, query: str, size: int, search_filter: dict[str, Any] | None = None) -> list[str]:
+        """The ids of the assets a smart search ranks first."""
+        ...
+
     def close(self) -> None:
         """Release resources."""
         ...
@@ -114,7 +120,11 @@ def _default_client(url: str, key: str | None) -> ImmichApi:
 
 @dataclass
 class Dependencies:
-    """Everything the app needs from outside, replaceable in tests."""
+    """Everything the app needs from outside, replaceable in tests.
+
+    `orientation_reads` is the Orientation tab's owner-scoped database reads, None where the database, Immich, or
+    the key is not set.
+    """
 
     env: Environment
     settings: SettingsStore
@@ -122,6 +132,7 @@ class Dependencies:
     database_check: DatabaseCheck = check_database
     workbench: Workbench = field(default_factory=Workbench)
     cache_max_bytes: int = CACHE_MAX_BYTES
+    orientation_reads: SuspectReads | None = None
 
 
 def _read_key_info(client: ImmichApi) -> KeyInfo:
@@ -458,6 +469,28 @@ def create_app(deps: Dependencies) -> FastAPI:
         ),
     )
 
+    queue = (
+        None
+        if deps.orientation_reads is None
+        else Orientation(deps.env.config_dir, deps.orientation_reads, immich_client)
+    )
+
+    def orientation() -> Orientation:
+        if queue is None:
+            raise HTTPException(status_code=503, detail=_unconfigured_reason(deps.env))
+        return queue
+
+    def queued_image(asset_id: str) -> bool:
+        """The asset proxy's queue rule, which reads state.db and the database, so it answers while the store loads."""
+        if queue is None:
+            return False
+        try:
+            return queue.is_queued_image(asset_id)
+        except ReadFailedError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+
+    app.include_router(build_router(orientation))
+
     @app.exception_handler(NotReady)
     def not_ready(_request: Request, error: NotReady) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         return JSONResponse(status_code=503, content={"detail": {"state": error.state, "error": error.error}})
@@ -697,9 +730,20 @@ def create_app(deps: Dependencies) -> FastAPI:
     def asset_image(  # pyright: ignore[reportUnusedFunction]
         asset_id: str, size: Literal["preview", "fullsize"] = "preview", edited: bool = False
     ) -> Response:
-        # Only assets the store knows are proxied, so the browser cannot make the server fetch an arbitrary asset.
-        if not workbench.has_asset(asset_id):
-            raise HTTPException(status_code=404, detail=f"{asset_id} is not in the face store")
+        """Proxy a face store asset or an image in the orientation queue, and no other asset.
+
+        So the browser cannot make the server fetch an arbitrary asset.
+        """
+        try:
+            in_store = workbench.has_asset(asset_id)
+        except NotReady:
+            if not queued_image(asset_id):
+                raise
+        else:
+            if not in_store and not queued_image(asset_id):
+                raise HTTPException(
+                    status_code=404, detail=f"{asset_id} is not in the face store or the orientation queue"
+                )
         client = immich_client()
         proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size, edited))
         try:
@@ -756,17 +800,31 @@ def default_app_dependencies(env: Environment, client_factory: ClientFactory = _
         settings=SettingsStore(env.config_dir),
         client_factory=client_factory,
         workbench=_build_workbench(env, client_factory),
+        orientation_reads=_build_orientation_reads(env, client_factory),
     )
 
 
-def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workbench:
+def _unconfigured_reason(env: Environment) -> str:
+    """Why the owner-scoped reads cannot run, naming a missing Immich URL before a missing key."""
     if env.database_url is None:
-        return Workbench(None, unconfigured_reason=NO_DATABASE_URL)
+        return NO_DATABASE_URL
     if env.immich_url is None:
-        return Workbench(None, unconfigured_reason=NO_IMMICH_URL)
+        return NO_IMMICH_URL
     if env.api_key is None:
-        return Workbench(None, unconfigured_reason=NO_OWNER_KEY)
+        return NO_OWNER_KEY
+    return "The Orientation tab's database reads are not configured"
+
+
+def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workbench:
+    if env.database_url is None or env.immich_url is None or env.api_key is None:
+        return Workbench(None, unconfigured_reason=_unconfigured_reason(env))
     return Workbench(PostgresSource(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory)))
+
+
+def _build_orientation_reads(env: Environment, client_factory: ClientFactory) -> SuspectReads | None:
+    if env.database_url is None or env.immich_url is None or env.api_key is None:
+        return None
+    return PostgresSuspectReads(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory))
 
 
 def _owner_resolver(url: str, key: str, client_factory: ClientFactory) -> Callable[[], str]:

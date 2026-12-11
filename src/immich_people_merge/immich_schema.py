@@ -145,6 +145,14 @@ ASSET_EDITS_SQL: LiteralString = (
     'ORDER BY asset_edit."assetId", asset_edit.sequence'
 )
 
+# How many faces that are not deleted each of the owner's given assets holds, 0 included.
+# The parameters are the owner and the asset ids.
+ASSET_FACE_COUNTS_SQL: LiteralString = (
+    "SELECT asset.id::text, (SELECT count(*) FROM asset_face "
+    'WHERE asset_face."assetId" = asset.id AND asset_face."deletedAt" IS NULL)::integer '
+    'FROM asset WHERE asset."ownerId" = %s AND asset.id = ANY(%s::uuid[])'
+)
+
 COUNTS_SQL: dict[str, LiteralString] = {
     "faces": "SELECT count(*) " + VISIBLE_FACES,
     "people": "SELECT count(*) FROM person",

@@ -282,7 +282,7 @@ One container, one process.
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
 | `fingerprint` | exists | The stable hash a write's confirmation compares: the settings write's over the config read, and the Orientation tab's over an asset's edit list (section 14) |
-| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. The Orientation tab's image and edit reads live there too, scoped the same way. The schema check and `postgres_source` both read through the read-only session it opens. |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. The Orientation tab's image, edit, and face count reads live there too, scoped the same way. The schema check and `postgres_source` both read through the read-only session it opens. |
 | `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. It also holds the Orientation tab's calls: an asset's edits read, replaced, and cleared, the face detection request, and smart search. Each id it puts in a path is checked where it enters. `merge` checks a merge's ids as UUIDs, and an asset route serves only a face store asset or an asset in the orientation queue. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
@@ -292,9 +292,9 @@ One container, one process.
 | `merge` | exists | `MergeExecutor` protocol, which `ImmichClient` satisfies for a live run and `DryRunExecutor` for a dry one. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
-| `orientation` | planned | The Orientation tab's suspect queue and its sources (section 14) |
+| `orientation` | exists | The Orientation tab's suspect queue, its four sources, its listing with the status reads, and its owner-scoped database reads (section 14) |
 | `orientation_runs` | planned | The apply and undo runs over asset edits, as run kinds of `merge`'s machinery and journal. Also the face phase's detection request (section 14) |
-| `orientation_api` | planned | The `/api/orientation` router, which `api` includes (section 14) |
+| `orientation_api` | exists | The `/api/orientation` router, which `api` includes. It holds the suspect routes, and the change routes join it in P12 (section 14) |
 
 The synthetic corpus generator and its photo renderer are test code, in `tests/synthetic.py` and `tests/synthetic_images.py`.
 They sit outside the package, so the image never holds them.
@@ -1488,16 +1488,23 @@ A suspect whose asset has a fix (Apply below) shows as `fixed`, a status read fr
 So a fix that landed shows as fixed whatever its outcome said, and an undone fix shows as pending again.
 A status read wins over the stored one, `fixed` first and then `partner fixed`.
 Dismiss and restore act only on a suspect showing `pending` or `dismissed`.
+They take the same mark, and keep a row whose asset or pair partner has a change journaled since it or `sent` at it.
 A source never changes a row that is `dismissed` or whose asset has a fix.
 So a dismissed asset is not proposed again, and a stale proposal never lands on a fixed photo.
+A source takes the change journal's mark before its first read: the newest change's id, and the assets with a change still `sent`.
+It writes in one `state.db` transaction, which keeps any row whose asset has a change journaled since the mark or `sent` at it.
+Such a change may land after the source read the asset's edits, so a proposal never lands on an asset fixed moments later either.
 A source adding an asset already `pending` fills in a proposed turn and its confidence only where the row has none.
-The duplicate scan sets the pair link and its own source on each row it may change.
+With them it sets its own source on the row, so a row's confidence always comes from the row's source.
+So the grid's sort within a source compares confidences of one scale.
+A row that takes no proposal keeps its source.
+The duplicate scan sets the pair link on each row it may change.
 An asset's pair partner is read from either row's link, so a link written on one side holds for both.
 A live apply clears its suspect's proposed turn and confidence when it journals the change at step 5, and a dry run clears nothing.
 A turn is relative to the edits it was proposed against, which the apply changes.
 So neither an undo nor an outcome left `unknown` leaves a stale proposal marked on its card.
 A workbench flag is the one exception to the rules above, since the user asked for it.
-It returns a `dismissed` row to `pending` and clears its proposal.
+It returns a `dismissed` row to `pending` and clears its proposal, keeping the row's source.
 An asset with a fix stays fixed, and its card offers undo while the undo would not be refused as `edited-space faces`.
 Restore returns `dismissed` suspects to `pending`, from the grid's dismissed filter, which reaches a photo with no face to flag from the workbench.
 Every source only adds suspects that an owner-scoped database read confirms.
@@ -1508,11 +1515,17 @@ Each source has its own action on the tab, and none runs at startup.
 
 - **Duplicates with swapped dimensions.**
   A database read finds duplicate groups of exactly two images whose recorded sizes are swapped, neither square.
+  The group is counted among the images the owner-scoped read admits, so a video or a trashed copy beside two images leaves an unambiguous pair.
   A larger group adds no suspects, since one pair link cannot say which copy each was compared with.
   Both copies are suspects, linked as a pair, since nothing says which one is wrong.
   Each copy's proposed turn is the one, 90 or 270, under which its edited thumbnail best matches the other copy's.
   Both thumbnails are reduced to small gray squares and compared by mean absolute difference.
   The confidence is the worse turn's difference minus the better turn's, divided by the worse turn's, so it runs from 0 to 1.
+  Where both turns differ equally, both zero included as for two uniform images, neither is better, so neither copy takes a proposed turn.
+  Turning both thumbnails together changes no difference, so the second copy's turn is the first's opposite, with the same confidence.
+  A pair whose thumbnails cannot be fetched or decoded is still queued and linked, with no proposed turn, and the answer counts it as unscored.
+  A pair where neither copy could take a proposed turn fetches no thumbnail.
+  One scan runs at a time, and a second answers 409.
   While one copy has a fix, its partner shows as `partner fixed`, another status read rather than stored, and cannot be accepted.
   Undoing that fix returns the partner to `pending`, since nothing was written to its row.
 - **Smart search.**
@@ -1523,6 +1536,7 @@ Each source has its own action on the tab, and none runs at startup.
   The user pastes or uploads a CSV with the header `asset_id,turn,confidence`, the confidence optional and from 0 to 1.
   A turn is the integer 90, 180, or 270, and any other value rejects its row.
   An `asset_id` that is not a UUID rejects its row too, before any read, and the other rows still import.
+  So does an asset on an earlier row, and an asset the owner-scoped read rejects.
   An imported turn makes the unedited preview upright, EXIF orientation applied, as Immich draws it.
   That is the image an external detector reads, rather than the edited preview.
   The import converts it to a turn relative to the edited preview by subtracting the asset's current rotate angle.
@@ -1534,6 +1548,8 @@ Each source has its own action on the tab, and none runs at startup.
 - **Flagged from the workbench.**
   The inspector and the lightbox offer "Photo is sideways" on the source photo.
   The asset joins the queue with no proposed turn, and the user picks one on the tab.
+  An asset the owner-scoped read rejects, such as a video or a live photo, is not queued.
+  The route answers 422 with a reason that lists what the read requires, and the workbench shows it.
 - **Face count filter.**
   The grid filters suspects by how many faces their asset holds in `asset_face`: none, at most one, or any.
   A sideways photo often has no detected faces.
@@ -1720,13 +1736,13 @@ The routes follow the HTTP API rules in section 5, with JSON bodies only.
 
 | Route | Answer |
 | --- | --- |
-| `GET /api/orientation/suspects?source=&status=&faces=&limit=&offset=` | `{total, counts, suspects}`, each suspect with its asset's size, edits in order, edit fingerprint, face count from `asset_face`, source, pair, proposed turn, confidence, and status. The status includes `fixed` and `partner fixed` |
-| `POST /api/orientation/scan` | `{source: "duplicates"}` runs the duplicate scan and answers the counts added |
-| `POST /api/orientation/search` | `{prompt, limit}` runs a smart search and answers the counts added. A 400 from Immich answers 502 with its reason |
-| `POST /api/orientation/import` | `{csv}` answers the rows added and the rejected rows with reasons |
-| `POST /api/orientation/flags` | `{asset_id}` adds a workbench flag |
-| `POST /api/orientation/dismiss` | `{asset_ids}` dismisses suspects |
-| `POST /api/orientation/restore` | `{asset_ids}` returns dismissed suspects to pending |
+| `GET /api/orientation/suspects?source=&status=&faces=&limit=&offset=` | `{total, counts, suspects}`, each suspect with its asset's size, edits in order, edit fingerprint, face count from `asset_face`, source, pair, proposed turn, confidence, and status. The status includes `fixed` and `partner fixed`. `source` is `duplicates`, `import`, `search`, or `flag`, `status` is one of the four statuses, and `faces` is `any` (the default), `at-most-one`, or `none`. `limit` is 1 to 500 with a default of 100. Suspects sort by source in that order, then by confidence descending with none last. `counts` holds each source's and each status's count over the whole queue. Only rows whose asset the owner-scoped read still admits are listed or counted, so a trashed photo leaves the grid until it is restored |
+| `POST /api/orientation/scan` | `{source: "duplicates"}` runs the duplicate scan and answers `{pairs, added, updated, kept, unscored, error}`. 409 while a scan runs |
+| `POST /api/orientation/search` | `{prompt, limit}` runs a smart search and answers `{results, rejected, added, updated, kept}`. A 400 from Immich answers 502 with its reason |
+| `POST /api/orientation/import` | `{csv}` answers `{added, updated, kept, rejected}`, each rejected row with its line, `asset_id`, and reason. A CSV without its header, past 100,000 rows, or unreadable as CSV answers 422 and imports nothing |
+| `POST /api/orientation/flags` | `{asset_id}` adds a workbench flag and answers `{asset_id, added}`. 422 for an id that is not a UUID or an asset the owner-scoped read rejects |
+| `POST /api/orientation/dismiss` | `{asset_ids}` dismisses suspects and answers `{changed, skipped}`, each skipped id with the status it shows, `null` where it is not queued |
+| `POST /api/orientation/restore` | `{asset_ids}` returns dismissed suspects to pending, with the same answer as dismiss |
 | `POST /api/orientation/apply` | `{items: [{asset_id, turn, edits_fingerprint}]}` starts an apply run and answers 202 with its state document. 403 for a live run on an untested version, 409 while any run is active |
 | `POST /api/orientation/undo` | `{asset_ids}` starts an undo run of each asset's fix, with the same answers as apply |
 | `GET /api/orientation/changes?asset_id=&limit=` | Journal rows newest first, with their ids, outcomes, and whether each is an asset's fix |
@@ -1742,5 +1758,8 @@ For any other kind it shows that an orientation run is active and offers no merg
 
 `GET /img/asset/{assetId}` also serves an asset in the orientation queue, read owner-scoped, and still answers 404 for any other asset.
 Its queue rule reads `state.db` and the database rather than the store, so it answers while the store loads.
+While the store is not ready, an asset outside the queue answers 503, as every workbench route does.
 The tab's routes other than the fixed list need no store either, since the tab comes before faces are worked on.
+They need the database URL, the Immich URL, and the API key, and answer 503 naming the first one missing, in that order.
+A database or owner read that fails answers 502 with its reason.
 The routes live in their own router module, so `api` only includes it.
