@@ -669,7 +669,12 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
             const until = versionRef.current + 1;
             // The card is found by its asset, since a read that landed while the request was out can have moved it.
             const drawn = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
-            if (drawn?.contains(document.activeElement)) refocusAt.current = { id, index: Number(drawn.dataset.index), until };
+            if (drawn?.contains(document.activeElement)) {
+              // A second dismiss answered before the first one's read lands supersedes it, and both cards leave in one read,
+              // so the place to fill is the earlier of the two.
+              const index = Math.min(Number(drawn.dataset.index), refocusAt.current?.index ?? Number.MAX_SAFE_INTEGER);
+              refocusAt.current = { id, index, until };
+            }
             if (result.changed.includes(id)) {
               patch(id, restoring ? "pending" : "dismissed");
               setReview((previous) => drop(previous, [id]));
@@ -680,7 +685,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
                 shown === null
                   ? "Not changed: the photo is no longer in the queue."
                   : shown === suspect.status
-                    ? "Not changed: the photo changed while the request was out. Try again once the queue is read again."
+                    ? "Not changed: the photo or its pair partner changed while the request was out. Try again once the queue is read again."
                     : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
               );
             }

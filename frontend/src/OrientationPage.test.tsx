@@ -363,10 +363,46 @@ describe("OrientationPage", () => {
     press(1, "d");
     await waitFor(() =>
       expect(screen.getByTestId("orientation-note").textContent).toBe(
-        "Not changed: the photo changed while the request was out. Try again once the queue is read again.",
+        "Not changed: the photo or its pair partner changed while the request was out. Try again once the queue is read again.",
       ),
     );
     await waitFor(() => expect(card(1).dataset.status).toBe("pending"));
+  });
+
+  it("gives the focus on when a refused dismiss's read no longer lists the card", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    act(() => card(1).focus());
+    server.queue = server.queue.map((item) => (item.asset_id === suspect(1).asset_id ? { ...item, status: "fixed" } : item));
+    server.refuse = true;
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toBe("Not changed: it shows fixed now."));
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("gives the focus to the first place two dismisses answered before their read leave", async () => {
+    const server = serve([suspect(1), suspect(2), suspect(3), suspect(4)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    act(() => card(2).focus());
+    press(2, "d");
+    await waitFor(() => expect(card(2).dataset.status).toBe("dismissed"));
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    await waitFor(() => expect(document.activeElement).toBe(card(3)));
   });
 
   it("leaves no focus request behind when a dismiss empties the grid", async () => {
