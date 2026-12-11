@@ -80,6 +80,17 @@ export const postJson = <T>(url: string, body: unknown, signal?: AbortSignal): P
 
 export const putJson = <T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> => sendJson<T>("PUT", url, body, signal);
 
+// The flags route's answer: `added` is false for an asset already queued, which the flag returns to pending.
+export interface FlagAnswer {
+  asset_id: string;
+  added: boolean;
+}
+
+// Queues a photo as sideways.
+// An asset the owner-scoped read rejects answers 422 with the reasons, as an ApiError.
+export const flagSideways = (assetId: string, signal?: AbortSignal): Promise<FlagAnswer> =>
+  postJson<FlagAnswer>("/api/orientation/flags", { asset_id: assetId }, signal);
+
 export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal });
   if (!response.ok) throw new HttpError(url, response.status);
