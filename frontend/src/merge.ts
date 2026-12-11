@@ -83,7 +83,7 @@ export function mergeMode(status: Status): MergeModeInfo {
   } else if (!dryRun && !check.merge_allowed) {
     blocked = untestedReason(status.immich.version, check, "merging is off", remedy);
   }
-  return { dryRun, reason, canAssignFaces: dryRun || grants(permissions, "face.update"), blocked };
+  return { dryRun, reason, canAssignFaces: dryRun || unknown || grants(permissions, "face.update"), blocked };
 }
 
 // The button text.

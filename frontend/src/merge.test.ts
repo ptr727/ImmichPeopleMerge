@@ -113,6 +113,7 @@ describe("mergeMode", () => {
     expect(mode.blocked).toContain("could not be read");
     expect(mode.blocked).toContain("unknown");
     expect(mode.blocked).not.toContain("lacks");
+    expect(mode.canAssignFaces).toBe(true);
     expect(confirmLabel(mode, [])).not.toContain("Simulate");
     expect(confirmLabel(mode, [candidate("a")])).toBe("Merge");
   });
