@@ -428,6 +428,21 @@ def test_assigning_faces_without_face_update_is_refused_before_the_journal(tmp_p
     assert live.start(live.sources[:2]).status_code == 202
 
 
+def test_unknown_key_permissions_refuse_a_live_run_before_it_is_classified(live: Live) -> None:
+    live.stub.report_permissions = False
+    response = live.start(live.sources[:2])
+    assert response.status_code == 403
+    assert "whether it holds person.merge is unknown" in response.json()["detail"]
+    assert not live.writes()
+    assert list_merges(live.tmp_path / "cfg") == []
+    absent = {"anchor_id": str(uuid.uuid4()), "person_ids": live.sources[:2]}
+    assert live.client.post("/api/merge", json=absent).status_code == 403
+    assert live.client.put("/api/settings", json={"dry_run": True}).status_code == 200
+    assert live.client.post("/api/merge", json=absent).status_code == 404
+    document = live.run(live.sources[:2])
+    assert (document["mode"], document["outcome"]) == ("dry_run", "simulated")
+
+
 def test_a_failed_permission_read_is_refused_with_502(live: Live) -> None:
     live.stub.fail_routes = {"/api/api-keys/me"}
     response = live.start(live.sources[:2])
