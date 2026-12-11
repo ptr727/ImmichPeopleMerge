@@ -195,6 +195,7 @@ test("Matching faces orders by the faces within the slider and follows it", asyn
     if (request.url().includes("/api/")) requests.push(request.url());
   });
   await setSlider(page, 0.2);
+  await page.waitForTimeout(50);
   const narrow = await expected();
   expect(await shownIds(page, 24)).toEqual(narrow);
   expect(narrow).not.toEqual(first);
