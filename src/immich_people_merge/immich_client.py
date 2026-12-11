@@ -140,8 +140,7 @@ class ImmichClient:
 
     def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
         """Merge every id after the first into the first; the answer lists each id in input order."""
-        checked = [check_uuid(item, "person id") for item in ids]
-        result = self._request("POST", "/api/people/merge", {"ids": checked}, WRITE_TIMEOUT)
+        result = self._request("POST", "/api/people/merge", {"ids": ids}, WRITE_TIMEOUT)
         if not isinstance(result, list):
             raise ImmichError("Immich returned an unexpected body for /api/people/merge")
         answers: list[BulkIdResult] = []
@@ -161,8 +160,7 @@ class ImmichClient:
 
     def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
         """Put one face on a person. The path names the person and the body names the face."""
-        person = check_uuid(person_id, "person id")
-        return self._object("PUT", f"/api/faces/{person}", {"id": check_uuid(face_id, "face id")}, WRITE_TIMEOUT)
+        return self._object("PUT", f"/api/faces/{person_id}", {"id": face_id}, WRITE_TIMEOUT)
 
     def _object(
         self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT

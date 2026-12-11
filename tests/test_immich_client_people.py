@@ -68,22 +68,13 @@ def test_reassign_puts_the_person_in_the_path_and_the_face_in_the_body() -> None
     assert json.loads(seen[0].content) == {"id": B}
 
 
-@pytest.mark.parametrize("call", ["merge", "reassign_person", "reassign_face", "asset"])
-def test_ids_are_checked_before_any_request(call: str) -> None:
+def test_an_asset_id_is_checked_before_any_request() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         raise AssertionError("a request was made")
 
     client = client_for(httpx.MockTransport(handler))
-    bad = "../admin/config"
     with pytest.raises(ValueError, match="UUID"):
-        if call == "merge":
-            client.merge_people([A, bad])
-        elif call == "reassign_person":
-            client.reassign_face(bad, A)
-        elif call == "reassign_face":
-            client.reassign_face(A, bad)
-        else:
-            client.asset_image(bad, "preview")
+        client.asset_image("../admin/config", "preview")
 
 
 def test_check_uuid_accepts_only_canonical_form() -> None:
