@@ -91,7 +91,8 @@ class StubAsset:
     `size` is its recorded width and height, or None where Immich has not recorded them.
     `refusal` is the reason Immich refuses an edit write to it, as for a video, a live photo, a panorama, a GIF, or
     an SVG.
-    An asset that is not `owned` belongs to another user, whom the key's owner shares nothing with.
+    An asset that is not `owned` belongs to another user.
+    It is `shared` where a partner or a shared album lets the key's owner read it, which the edits GET admits.
     These edits are what Immich's edit routes answer.
     `Library.asset_edits` is the database's rotate and size, which the face crops and the drawn images read.
     In Immich a write changes the rotate at once, and the size and the drawn images once its thumbnail job runs.
@@ -102,6 +103,7 @@ class StubAsset:
     size: tuple[int, int] | None = (4000, 3000)
     refusal: str | None = None
     owned: bool = True
+    shared: bool = False
 
 
 @dataclass
@@ -368,8 +370,9 @@ class StubImmich:
 
     def _get_edits(self, asset_id: str) -> httpx.Response:
         with self.lock:
-            asset = self._owned_asset(asset_id)
-            if asset is None:
+            asset = self.assets.get(asset_id)
+            # Immich checks read access here, which a partner or a shared album grants, and owner access on writes.
+            if asset is None or not (asset.owned or asset.shared):
                 return _error(400, "Not found or no asset.read access")
             return _ok({"assetId": asset_id, "edits": asset.edits})
 

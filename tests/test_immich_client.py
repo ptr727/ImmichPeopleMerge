@@ -127,7 +127,7 @@ def test_writes_get_a_long_read_timeout_and_reads_keep_the_short_one() -> None:
     }
 
 
-ASSET, OTHER, FOREIGN = (str(uuid.UUID(int=n, version=4)) for n in (11, 12, 13))
+ASSET, OTHER, FOREIGN, SHARED, EDIT_ID = (str(uuid.UUID(int=n, version=4)) for n in (11, 12, 13, 14, 15))
 EDIT_PERMISSIONS = ["asset.edit.get", "asset.edit.create", "asset.edit.delete", "job.create", "asset.read"]
 CROP = {"action": "crop", "parameters": {"x": 10, "y": 20, "width": 300, "height": 200}}
 ROTATE = {"action": "rotate", "parameters": {"angle": 90}}
@@ -137,7 +137,12 @@ MIRROR = {"action": "mirror", "parameters": {"axis": "horizontal"}}
 def stub_with_assets(version: tuple[int, int, int], permissions: list[str] | None = None) -> StubImmich:
     stub = StubImmich(version=version)
     stub.keys["key-value"] = KeyRecord(EDIT_PERMISSIONS if permissions is None else permissions, admin=False)
-    stub.assets = {ASSET: StubAsset(), OTHER: StubAsset(), FOREIGN: StubAsset(owned=False)}
+    stub.assets = {
+        ASSET: StubAsset(),
+        OTHER: StubAsset(),
+        FOREIGN: StubAsset(owned=False),
+        SHARED: StubAsset(edits=[{"id": EDIT_ID, **ROTATE}], owned=False, shared=True),
+    }
     return stub
 
 
@@ -222,6 +227,19 @@ def test_immich_refuses_an_edit_to_an_asset_it_cannot_edit(asset: StubAsset, rea
     stub.assets[ASSET] = asset
     with pytest.raises(ImmichError, match=reason):
         client_over(stub).replace_asset_edits(ASSET, [ROTATE])
+
+
+def test_a_shared_asset_reads_its_edits_and_refuses_every_write() -> None:
+    stub = stub_with_assets((3, 4, 2))
+    client = client_over(stub)
+    assert client.asset_edits(SHARED) == [{"id": EDIT_ID, **ROTATE}]
+    with pytest.raises(ImmichError, match=r"no asset\.edit\.create access"):
+        client.replace_asset_edits(SHARED, [MIRROR])
+    with pytest.raises(ImmichError, match=r"no asset\.edit\.delete access"):
+        client.delete_asset_edits(SHARED)
+    with pytest.raises(ImmichError, match=r"no asset\.update access"):
+        client.refresh_faces([SHARED])
+    assert stub.assets[SHARED].edits == [{"id": EDIT_ID, **ROTATE}]
 
 
 def test_another_users_asset_is_refused_on_every_edit_route() -> None:

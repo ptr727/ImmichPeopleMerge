@@ -253,7 +253,7 @@ class ImmichClient:
     def asset_edits(self, asset_id: str) -> list[dict[str, Any]]:
         """Return an asset's edits, each `{id, action, parameters}`, in Immich's sequence order.
 
-        It needs asset.edit.get, and Immich answers it only for the key owner's own asset.
+        It needs asset.edit.get, and Immich answers it for any asset the key can read, a partner's included.
         """
         path = f"/api/assets/{check_uuid(asset_id, 'asset id')}/edits"
         return _edit_list(self._get(path), path)
@@ -276,7 +276,10 @@ class ImmichClient:
         self._send("DELETE", f"/api/assets/{check_uuid(asset_id, 'asset id')}/edits", None, WRITE_TIMEOUT, 204)
 
     def refresh_faces(self, asset_ids: list[str]) -> None:
-        """Queue face detection again for each asset; it needs job.create and asset.update, and Immich answers 204."""
+        """Queue face detection again for each asset; it needs job.create and Immich answers 204.
+
+        Immich refuses the whole request where the key's owner does not own every asset.
+        """
         body = {"assetIds": [check_uuid(asset_id, "asset id") for asset_id in asset_ids], "name": "refresh-faces"}
         self._send("POST", "/api/assets/jobs", body, WRITE_TIMEOUT, 204)
 

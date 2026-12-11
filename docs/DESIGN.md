@@ -1447,7 +1447,8 @@ Read in the server source at v3.4.2 and `v4.0.0-rc.1`, the same at both unless s
   It refuses an empty list with 400, so clearing every edit is `DELETE /assets/{id}/edits` (`asset.edit.delete`), which answers 204.
   The actions are `crop` (`{x, y, width, height}`), `rotate` (`{angle}`, one of 0, 90, 180, 270), and `mirror` (`{axis}`, `horizontal` or `vertical`).
   A crop must come first, and an action may appear once, except two mirrors on different axes.
-  All three routes are owner-only, so a partner's or a shared asset is refused.
+  The two writes are owner-only, so a partner's or a shared asset is refused.
+  The GET checks read access, so it also answers for a partner's or an album-shared asset.
   A write is refused with 400 for a video, a live photo, a panorama, a GIF, an SVG, or an asset without recorded dimensions.
   A trashed asset is not refused, so the tool never offers one.
   The rotate angle is applied clockwise by the image library Immich uses, which no Immich document states, so Tier 2 confirms it (#6).
