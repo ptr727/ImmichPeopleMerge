@@ -157,7 +157,7 @@ Each untrusted input below names the check it gets where it enters, or says it g
   FastAPI and Pydantic check each parameter and body against its declared type and bounds.
   A person, face, or asset id in a request is looked up in the face store before it is used.
   An unknown one answers 404, or is skipped as gone in a merge, and is never sent to Immich.
-  A person, face, or owner id that reaches an Immich route path or a query against Immich's database passes `check_uuid()` first.
+  A person or face id that reaches an Immich route path or a query against Immich's database passes `check_uuid()` first.
   A merge run id is read only as a decimal number.
   `/img/asset` proxies only assets the face store holds, and the frontend route serves only files inside the static directory.
   A settings change is validated by the `Settings` model before it is written.
@@ -199,7 +199,7 @@ The rest is trusted, so it is guarded only against a realistic mistake that woul
 Search these before writing a helper that does the same job.
 
 - `check_uuid()` in `src/immich_people_merge/immich_client.py` returns a UUID's canonical form or refuses the value.
-  It is the check for every id from a request that reaches an Immich route path or a query against Immich's database.
+  It checks the owner id, and every id from a request that reaches an Immich route path or a query against Immich's database.
 - `has_permission()` in `src/immich_people_merge/immich_client.py` reads a key's permission list, where `all` grants every permission.
 - `ImmichClient` in `src/immich_people_merge/immich_client.py` is the app's one REST client for Immich, and its `_object()` refuses a response body that is not a JSON object.
 - `src/immich_people_merge/immich_schema.py` holds every query the app runs against Immich's tables, and `src/immich_people_merge/state.py` the only one holding SQL against `state.db`.
