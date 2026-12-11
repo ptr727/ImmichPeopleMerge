@@ -40,18 +40,18 @@ function candidate(assetId: string): Candidate {
 }
 
 const lightbox = (assetId: string) => (
-    <Lightbox
-      candidate={candidate(assetId)}
-      position={1}
-      total={1}
-      zoomed={false}
-      selected={false}
-      anchorId="anchor"
-      onToggleZoom={vi.fn()}
-      onToggleSelect={vi.fn()}
-      onStep={vi.fn()}
-      onClose={vi.fn()}
-    />
+  <Lightbox
+    candidate={candidate(assetId)}
+    position={1}
+    total={1}
+    zoomed={false}
+    selected={false}
+    anchorId="anchor"
+    onToggleZoom={vi.fn()}
+    onToggleSelect={vi.fn()}
+    onStep={vi.fn()}
+    onClose={vi.fn()}
+  />
 );
 
 const show = (assetId: string) => render(lightbox(assetId));
