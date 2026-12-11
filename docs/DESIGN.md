@@ -623,6 +623,8 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
   It returns the key's permissions as a flat list of strings such as `person.merge`, and a full-access key reads `["all"]`.
   A key without `person.merge` forces dry-run mode, and the UI says so.
   The `dry_run` setting forces it regardless.
+  A key whose permissions Immich does not report forces nothing, since whether it holds `person.merge` is unknown.
+  With `dry_run` off, merging is refused until that is resolved, by the UI and at run start alike.
 - **Main key permissions needed:**
   `user.read`, `person.read`, `person.merge`, `face.read`, `face.update` (to put a loose face on a person), `asset.read`, and `asset.view`.
   `userPreference.read` shows the key owner's People preferences, and `userPreference.update` changes them.
@@ -949,7 +951,9 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
 2. **The mode is decided when the run starts.**
    With `dry_run` set the run is a dry run and Immich is not asked anything.
    Otherwise the key's permissions are read from Immich at that moment.
-   A key lacking `person.merge` makes the run a dry run.
+   A key whose permissions Immich does not report is refused with 403 before anything is journaled, since whether it holds `person.merge` is unknown.
+   The refusal's detail is the reason the confirmation dialog gives for the same state.
+   A key whose permissions were read and lack `person.merge` makes the run a dry run.
    A request with loose faces against a key lacking `face.update` is refused with 403 before anything is journaled.
    A live run then reads the server version.
    A version outside the tested range, or one that cannot be read, is refused with 403 before anything is journaled unless `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true`.

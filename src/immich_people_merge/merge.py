@@ -508,6 +508,11 @@ class MergeManager:
             mode: Mode = "dry_run" if dry_run else "live"
             if mode == "live":
                 permissions = self._env.permissions()
+                if permissions is None:
+                    raise MergeRefused(
+                        403,
+                        "The API key's permissions could not be read, so whether it holds person.merge is unknown",
+                    )
                 if not has_permission(permissions, "person.merge"):
                     mode = "dry_run"
                 elif faces and not has_permission(permissions, "face.update"):
