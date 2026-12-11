@@ -53,11 +53,7 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
         </p>
         <button
           type="button"
-          onClick={(event) => {
-            sideways.flag();
-            // A pointer click leaves focus here, where the Space shortcut for selecting would flag again.
-            if (event.detail > 0) dialog.current?.focus();
-          }}
+          onClick={sideways.flag}
           aria-disabled={sideways.state.kind === "busy"}
           className={`${button} aria-disabled:cursor-wait aria-disabled:opacity-60`}
         >

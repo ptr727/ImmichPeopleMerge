@@ -196,13 +196,4 @@ describe("Lightbox flag", () => {
     await screen.findByRole("status");
     expect(flagButton().textContent).toBe("Photo is sideways");
   });
-
-  it("hands focus back to the dialog after a pointer click, so Space keeps selecting", async () => {
-    stageSize = { width: 400, height: 300 };
-    serveFlag(plain, ok);
-    show("plain");
-    fireEvent.click(flagButton(), { detail: 1 });
-    expect(document.activeElement).toBe(screen.getByRole("dialog"));
-    await screen.findByRole("status");
-  });
 });
