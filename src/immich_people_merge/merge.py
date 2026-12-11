@@ -249,7 +249,7 @@ def _initial_results(people: int, faces: int, chunk_size: int, not_attempted: li
 class MergeRun(Run):
     """One merge request executing on a background thread."""
 
-    kind: ClassVar[str] = "merge"
+    kind: ClassVar[str] = state.MERGE_KIND
 
     def __init__(
         self,
@@ -643,7 +643,7 @@ class RunManager:
             return run.snapshot()
         return document
 
-    def history(self, limit: int, kind: str = "merge") -> list[dict[str, Any]]:
+    def history(self, limit: int, kind: str) -> list[dict[str, Any]]:
         """The journal rows of one kind newest first, each as a state document without its payload."""
         rows = state.list_merges(self._config_dir, limit, kind)
         return [self._journal_document(row, detail=False) for row in rows]
@@ -765,6 +765,7 @@ class MergeManager:
                 payload,
                 mode,
                 _initial_results(len(eligible_people), len(eligible_faces), chunk_size, skipped),
+                MergeRun.kind,
             )
         except BaseException:
             executor.close()

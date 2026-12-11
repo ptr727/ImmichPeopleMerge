@@ -576,7 +576,7 @@ def create_app(deps: Dependencies) -> FastAPI:
 
     @app.get("/api/merges")
     def list_merges(  # pyright: ignore[reportUnusedFunction]
-        limit: int = Query(50, ge=1, le=500), kind: str = "merge"
+        limit: int = Query(50, ge=1, le=500), kind: str = MERGE.name
     ) -> list[dict[str, Any]]:
         if not runs.knows(kind):
             raise HTTPException(status_code=422, detail=f"{kind} is not a run kind")

@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -92,9 +92,15 @@ class Live:
 
 
 def wait_done(client: TestClient, run_id: str, timeout: float = 30.0) -> Doc:
+    return wait_read(lambda: client.get(f"/api/merge/{run_id}").json(), timeout)
+
+
+def wait_read(read: Callable[[], Doc | None], timeout: float = 30.0) -> Doc:
+    """Read a run's state document until it is done, bounded by the timeout."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        document: Doc = client.get(f"/api/merge/{run_id}").json()
+        document = read()
+        assert document is not None
         if document["state"] == "done":
             return document
         time.sleep(0.02)
@@ -1129,14 +1135,7 @@ class Kinds:
         return self.runs.launch(lambda: begin_probe(self.config, self.probes))
 
     def finished(self, run_id: str) -> dict[str, Any]:
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            document = self.runs.get(run_id)
-            assert document is not None
-            if document["state"] == "done":
-                return document
-            time.sleep(0.02)
-        raise AssertionError("the run never finished")
+        return wait_read(lambda: self.runs.get(run_id))
 
 
 def test_a_run_of_another_kind_refuses_a_merge_with_409(tmp_path: Path, corpus: Corpus) -> None:
@@ -1194,7 +1193,7 @@ def test_a_run_of_another_kind_is_stopped_and_read_through_the_run_reads(tmp_pat
     assert (stored["kind"], stored["outcome"], stored["detail"]) == ("probe", "stopped", True)
     listed = again.history(10, "probe")
     assert [(row["run_id"], row["detail"]) for row in listed] == [(probe["run_id"], False)]
-    assert again.history(10) == []
+    assert again.history(10, MERGE.name) == []
 
 
 def test_the_startup_sweep_closes_open_rows_of_every_kind(tmp_path: Path, corpus: Corpus) -> None:

@@ -146,13 +146,17 @@ def set_config_change_outcome(config_dir: Path, change_id: int, outcome: str) ->
         conn.execute("UPDATE immich_config_changes SET outcome = ? WHERE id = ?", (outcome, change_id))
 
 
+MERGE_KIND = "merge"
+"""The kind of a merge run, which migration 3 gives every row written before it."""
+
+
 def start_merge(
     config_dir: Path,
     anchor_id: str | None,
     payload: dict[str, Any],
     mode: str,
     results: dict[str, Any],
-    kind: str = "merge",
+    kind: str = MERGE_KIND,
 ) -> tuple[int, str]:
     """Insert a journal row of a run of the kind with no outcome and return its id and creation time.
 
@@ -224,7 +228,7 @@ def interrupt_open_merges(config_dir: Path, sweeps: Mapping[str, SweepHook] | No
     """
     if not (config_dir / "state.db").exists():
         return 0
-    hooks: Mapping[str, SweepHook] = {"merge": sweep_merge} if sweeps is None else sweeps
+    hooks: Mapping[str, SweepHook] = {MERGE_KIND: sweep_merge} if sweeps is None else sweeps
     with closing(open_state(config_dir)) as conn, conn:
         open_rows = conn.execute(
             "SELECT id, kind, payload_json, results_json FROM merge_journal WHERE outcome IS NULL"
@@ -258,7 +262,7 @@ def _merge_row(row: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
-def list_merges(config_dir: Path, limit: int = 50, kind: str = "merge") -> list[dict[str, Any]]:
+def list_merges(config_dir: Path, limit: int = 50, kind: str = MERGE_KIND) -> list[dict[str, Any]]:
     """Return the newest journal rows of one kind without their payload, newest first."""
     with closing(open_state(config_dir)) as conn:
         rows = conn.execute(
