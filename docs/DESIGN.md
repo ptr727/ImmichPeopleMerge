@@ -425,7 +425,7 @@ The schema check opens its session through the same read-only helper as the face
 - `asset_edit("assetId", action, parameters)`, and for the Orientation tab also `sequence`
 
 Every table above is identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column.
-The Orientation tab's added columns are not yet compared, and P10 adds them to that comparison.
+The Orientation tab's added columns are not yet compared, and P10 compares them at 3.4.2 and `v4.0.0-rc.1`, the 4.0 tag the tab was read at.
 `asset_edit` was compared on 2026-12-10 and the others on 2026-12-06.
 The recognition distance shown as a marker on the slider comes from `GET /admin/config` through `/api/face-settings`, not from the database.
 
@@ -442,7 +442,8 @@ A size Immich has not recorded reads as 0 by 0.
 An edit changes how a face is cropped and not which faces exist, so a changed edit does not move the assignment generation.
 The face image route reads the edits without the lock, from the mapping the last assignments read replaced.
 Each assignments read also reads the Immich server version and keeps it beside that mapping, or none where the read fails.
-The face image route takes the version from there (section 14, Then Faces), so a crop never reads it from Immich.
+It also keeps the fingerprint of the whole edit list of each asset the Orientation tab's journal holds a landed change for.
+The face image route takes both from there (section 14, Then Faces), so a crop reads neither from Immich.
 
 Every query is scoped to one owner, the owner of the API key.
 The app passes `PostgresSource` a resolver that looks up the key's current user, and the source calls it at the start of the first load.
@@ -1474,11 +1475,13 @@ The queue lives in `state.db` (`orientation_suspects` below), so it survives a r
 It holds one row per asset, with a stored status of `pending` or `dismissed`.
 A suspect whose asset has a fix (Apply below) shows as `fixed`, a status read from the asset's live edits rather than stored.
 So a fix that landed shows as fixed whatever its outcome said, and an undone fix shows as pending again.
+A status read wins over the stored one, `fixed` first and then `partner fixed`.
+Dismiss and restore act only on a suspect showing `pending` or `dismissed`.
 A source never changes a row that is `dismissed` or whose asset has a fix.
 So a dismissed asset is not proposed again, and a stale proposal never lands on a fixed photo.
 A source adding an asset already `pending` fills in a proposed turn and its confidence only where the row has none.
 The duplicate scan always sets the pair link and its own source, since the pair rule depends on them.
-An apply clears its suspect's proposed turn and confidence when it journals the change.
+A live apply clears its suspect's proposed turn and confidence when it journals the change at step 5, and a dry run clears nothing.
 A turn is relative to the edits it was proposed against, which the apply changes.
 So neither an undo nor an outcome left `unknown` leaves a proposal that "Accept proposals" could apply again.
 A workbench flag is the one exception to the rules above, since the user asked for it.
@@ -1492,7 +1495,8 @@ A panorama passes that read, and its apply ends `refused` with Immich's reason.
 Each source has its own action on the tab, and none runs at startup.
 
 - **Duplicates with swapped dimensions.**
-  A database read finds pairs in one duplicate group whose recorded sizes are swapped, neither square.
+  A database read finds duplicate groups of exactly two images whose recorded sizes are swapped, neither square.
+  A larger group adds no suspects, since one pair link cannot say which copy each was compared with.
   Both copies are suspects, linked as a pair, since nothing says which one is wrong.
   Each copy's proposed turn is the one, 90 or 270, under which its edited thumbnail best matches the other copy's.
   Both thumbnails are reduced to small gray squares and compared by mean absolute difference.
@@ -1531,6 +1535,7 @@ The keys 2 to 4 pick a turn (90, 180, 270), and 1 returns the card to its curren
 Enter accepts the picked turn, and D dismisses the suspect, or restores a dismissed one, as X does in the workbench.
 A card with no turn picked cannot be accepted, and the apply route takes only 90, 180, or 270.
 "Accept proposals" accepts the proposed turns of one source at or above a chosen confidence in one action.
+It never takes a proposal with no confidence, which is accepted one card at a time.
 It skips both copies of a duplicate pair, since their confidences are alike and only the user can tell which copy is wrong.
 A card names the asset's other edits, which the suspects route reads from `asset_edit` in `sequence` order.
 A turn is added to them rather than replacing them:
@@ -1569,8 +1574,9 @@ A live apply or undo is then refused until that is resolved, as a live merge is 
 The confirmation shows the number of photos, the mode, and a contact sheet, and it warns about assets with other edits.
 Each asset is applied in order:
 
-1. Refuse it as `pending redraw` where its newest verified change is not yet ready (Then Faces below).
+1. Refuse it as `pending redraw` where its current change is not yet ready (Then Faces below).
    Refuse it as `edited-space faces` where the rule below says so.
+   Refuse it as `partner fixed` where its pair partner has a fix, read live, so a run holding both copies turns only the first.
 2. GET its edits, and skip it as `changed` where their fingerprint differs from the one the review showed.
 3. Fetch its edited thumbnail and keep its SHA-256, the readiness baseline.
 4. Read the ids of its faces that are not deleted from `asset_face`, owner-scoped, rather than from the store, which can lag.
@@ -1587,6 +1593,11 @@ At startup, a change still `sent` from a run the process did not finish becomes 
 That apply's outcome is `verified`, `unknown`, or `interrupted`, and the newest such apply is the asset's fix.
 So a write whose read-back failed is still recognized where it landed, and an earlier fix stays a fix after a later one is undone.
 An edit made later in Immich's own editor ends the fix, and the suspect shows as pending again.
+**The asset's current change** is found the same way over its applies and undos together.
+It is the newest of them whose after list equals the asset's edits.
+Readiness, the `pending redraw` refusal, and the proxy's `no-cache` follow it.
+So a landed fix whose outcome is `unknown` is tracked as a verified one is.
+An asset whose edits match no change has none, so nothing waits on a redraw for it.
 
 **Undo** is exact, and it is offered for an asset's fix.
 It takes steps 1 to 8 as an apply does.
@@ -1595,15 +1606,21 @@ So it journals its own baseline and face ids, as its own row naming the change i
 Where the edits differ from the fix's after list, it refuses that asset as `changed` rather than overwriting them.
 
 **Faces in an edited space.**
-A face on a fixed asset whose id the fix did not journal was detected after the fix.
-The tool's request or Immich's own action may have run that detection.
-A face whose box section 5's size test places in the edited space was detected after an edit made in Immich's own editor.
 Each undo or apply reads the asset's faces, with their stored image sizes, from `asset_face` at its step 1.
 So it never depends on the store having seen them.
-Below 4.0.0, by the version the run reads at its start, either face is in the space of the edit it was detected on.
-That space is one no edit describes once the edit changes again (section 5, Images).
+Below 4.0.0, by the version the run reads at its start, a box detected after a rotate edit is in that edit's space.
+Section 5 (Images) states that rule.
+On an asset with a current change, the journal decides each face's space rather than section 5's size test.
+A face the change journaled is pre-edit, since below 4.0.0 no change is made over a face in an edited space.
+A face it did not journal was detected after it, in the space of the asset's live edits.
+The tool's request or Immich's own action may have run that detection.
+On an asset with no current change, the size test decides.
+A face it places in the edited space was detected after an edit made in Immich's own editor.
+Either kind, where the live edits hold a rotate, is in a space no edit describes once they change again.
 So the undo, and any apply to that asset, is refused as `edited-space faces` while the asset holds one.
 The refusal names the faces, and the asset's link to Immich, whose own editor still makes the change.
+A run whose version read fails takes the version as below 4.0.0, the side that refuses.
+That happens only where `PEOPLEMERGE_ALLOW_UNTESTED_VERSION` lifts the version gate.
 On 4.0.0 and later they go ahead, and the confirmation warns that those faces were detected on an edited photo.
 A face detected before an Immich upgrade from below 4.0.0 is read at the newer version, since no stored field records the detection.
 The README names that case.
@@ -1618,13 +1635,13 @@ Ready means the edited thumbnail Immich serves now differs from the readiness ba
 That signal holds for any turn, a half turn and a square photo included.
 Readiness only moves from not ready to ready, so the time it is first seen is recorded in the change's `ready_at`.
 No later check fetches that thumbnail again.
-Every reader of an asset's readiness checks it itself while its newest verified change, an apply or an undo, has no `ready_at`.
+Every reader of an asset's readiness checks it itself while its current change, an apply or an undo, has no `ready_at`.
 Those readers are the fixed list, step 1 of an apply or undo, the detection request's gate, and the asset proxy.
 So a change nobody lists still turns ready the first time the asset is shown or worked on.
 A thumbnail job Immich still held from an earlier edit can also change it, so the signal can come early.
 So the confirmation shows each asset's current edited preview, and the user confirms they are upright before anything is sent.
 "Detect faces again" sends `POST /assets/jobs` with `refresh-faces` for the selected assets, in chunks of 100.
-The server sends it only for fixed assets whose fix is ready, and refuses the request with 409 otherwise.
+The server sends it only for fixed assets whose current change is ready, and refuses the request with 409 otherwise.
 It also refuses with 409 while a merge or orientation run is active, since the detection deletes faces a merge may be moving.
 A live request is refused with 403 on an untested Immich version, read at each request, and a dry run is still allowed.
 It is a dry run where `dry_run` is true.
@@ -1640,19 +1657,23 @@ Where the admin key cannot read queues, it warns for an hour after the tool's la
 The detection confirmation says that faces the new detection does not overlap are deleted with their people.
 It counts the faces on named people that are at risk.
 On a version below 4.0.0 it also warns, without refusing, that most or all existing machine-learning faces on these assets are deleted.
+A request whose version read fails warns as below 4.0.0 and journals no version.
 It says that the new boxes are stored in the edited space and show off their faces in Immich's own views.
 
 **The crop rules learn the space of these faces from the journal.**
-A face detected after a fix, by the rule under Apply, is in the edited space while the Immich version is below 4.0.0.
-So section 5 (Images) cuts it from the edited preview as it is.
+Below 4.0.0, on an asset with a current change, the rule under Apply decides each face's space rather than section 5's size test.
+So section 5 (Images) cuts a face the change journaled from the unedited preview, turned by the edit's angle.
+It cuts a face detected after the change from the edited preview as it is.
 That holds for a half turn and a square photo too, where the size test cannot tell.
-The version is the one the store's last assignments read recorded (section 5, Database Reads), so a crop makes no Immich call for it.
+It also holds before Immich's job updates the asset's size, where the size test would read the old one.
+The face image route takes the version and the asset's edit fingerprint from the store's last assignments read (section 5, Database Reads).
+It reads the journal from `state.db`, so a crop makes no Immich call to decide the space.
 The space it decides is the preview the crop's cache key and ETag already name, so a 304 still answers with no Immich call.
-While that read recorded no version, such a face keeps section 5's size test.
+While that read recorded no version, a face keeps section 5's size test.
 On 4.0.0 and later such a face is pre-edit, which the crop rules for 4.0 in #37 handle.
 After this phase, the workbench works on correct crops.
 
-The asset proxy serves an asset whose newest verified change is not yet ready with `Cache-Control: no-cache`.
+The asset proxy serves an asset whose current change is not yet ready with `Cache-Control: no-cache`.
 That covers an undo as well as an apply.
 So the browser revalidates the preview under the new angle until Immich has drawn it, rather than keeping the old one for a day.
 
