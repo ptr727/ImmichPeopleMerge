@@ -1,9 +1,8 @@
 import { useRef, useState } from "react";
-import { assetUrl } from "./api";
 import { CheckIcon } from "./icons";
 import { useFocusTrap, useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
-import { boxRect, fitRect, zoomTransform } from "./logic";
+import { boxRect, fitRect, verifyPhoto, zoomTransform } from "./logic";
 import { candidateLabel } from "./merge";
 import type { AssetFaces, Candidate } from "./types";
 
@@ -24,10 +23,12 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
   const [stage, setStage] = useState<HTMLDivElement | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const size = useSize(stage);
-  const faces = useJson<AssetFaces>(`/api/assets/${encodeURIComponent(candidate.best_face.asset_id)}/faces`).data;
-  const reference = faces?.faces[0];
+  const assetId = candidate.best_face.asset_id;
+  const asset = useJson<AssetFaces>(`/api/assets/${encodeURIComponent(assetId)}/faces`);
+  const { src, faces } = verifyPhoto(assetId, asset.data, asset.error !== null);
+  const reference = faces?.[0];
   const shown = reference ? fitRect(size.width, size.height, reference.image_width, reference.image_height) : null;
-  const target = faces?.faces.find((face) => face.id === candidate.best_face.id);
+  const target = faces?.find((face) => face.id === candidate.best_face.id);
   const faceRect = target && shown ? boxRect(target.box, target.image_width, target.image_height, shown) : null;
   const transform = zoomed && shown && faceRect ? zoomTransform(size, shown, faceRect) : { scale: 1, x: 0, y: 0 };
 
@@ -59,23 +60,25 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
         </button>
       </div>
       <div ref={setStage} className="relative min-h-0 flex-1 overflow-hidden" data-testid="lightbox-stage">
-        <img
-          src={assetUrl(candidate.best_face.asset_id)}
-          alt="Source photo"
-          draggable={false}
-          data-testid="lightbox-photo"
-          data-zoomed={zoomed}
-          className="absolute max-w-none motion-safe:transition-transform motion-safe:duration-200"
-          style={{
-            left: shown?.x ?? 0,
-            top: shown?.y ?? 0,
-            width: shown?.w ?? "100%",
-            height: shown?.h ?? "100%",
-            objectFit: "contain",
-            transformOrigin: "0 0",
-            transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
-          }}
-        />
+        {src !== null && (
+          <img
+            src={src}
+            alt="Source photo"
+            draggable={false}
+            data-testid="lightbox-photo"
+            data-zoomed={zoomed}
+            className="absolute max-w-none motion-safe:transition-transform motion-safe:duration-200"
+            style={{
+              left: shown?.x ?? 0,
+              top: shown?.y ?? 0,
+              width: shown?.w ?? "100%",
+              height: shown?.h ?? "100%",
+              objectFit: "contain",
+              transformOrigin: "0 0",
+              transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
+            }}
+          />
+        )}
         {shown && faces && (
           <div
             className="absolute motion-safe:transition-transform motion-safe:duration-200"
@@ -89,7 +92,7 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
               ["--s" as string]: transform.scale,
             }}
           >
-            <FaceOverlay faces={faces.faces} targetId={candidate.best_face.id} anchorId={anchorId} shown={{ x: 0, y: 0, w: shown.w, h: shown.h }} frame={{ width: shown.w, height: shown.h }} scaled />
+            <FaceOverlay faces={faces} targetId={candidate.best_face.id} anchorId={anchorId} shown={{ x: 0, y: 0, w: shown.w, h: shown.h }} frame={{ width: shown.w, height: shown.h }} scaled />
           </div>
         )}
         <button

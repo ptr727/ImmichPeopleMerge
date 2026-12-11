@@ -180,6 +180,19 @@ def test_stream_yields_type_and_chunks_then_closes() -> None:
     assert body.closed
 
 
+@pytest.mark.parametrize("edited", [False, True])
+def test_stream_asks_for_the_edited_image_only_when_told(edited: bool) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=b"jpeg-bytes", headers={"content-type": "image/jpeg"})
+
+    with client_for(httpx.MockTransport(handler)).stream_asset_image(B, "preview", edited=edited) as (_, chunks):
+        assert b"".join(chunks) == b"jpeg-bytes"
+    assert dict(seen[0].url.params) == {"size": "preview", "edited": "true" if edited else "false"}
+
+
 class BrokenErrorBody(httpx.SyncByteStream):
     def __iter__(self) -> Generator[bytes]:
         raise httpx.ReadTimeout("timed out")

@@ -16,7 +16,7 @@ from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.api import Dependencies
 from immich_people_merge.candidates import CandidateEngine
-from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceStore, FixtureSource
+from immich_people_merge.face_store import AssetEdit, AssignmentSnapshot, FaceSnapshot, FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import identity_look
@@ -245,9 +245,46 @@ def test_asset_faces(tmp_path: Path, corpus: Corpus) -> None:
     ids = {face["id"] for face in body["faces"]}
     assert faces.face_ids[0] in ids
     face = next(item for item in body["faces"] if item["id"] == faces.face_ids[0])
-    assert set(face) == {"id", "box", "image_width", "image_height", "person_id", "name", "is_hidden"}
+    assert set(face) == {"id", "box", "image_width", "image_height", "person_id", "name", "is_hidden", "box_edited"}
     assert face["person_id"] == corpus.assignments.face_person[faces.face_ids[0]]
+    assert (body["edited"], body["edit_angle"], face["box_edited"]) == (False, 0, False)
     assert client.get("/api/assets/nope/faces").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("angle", "swapped", "box_edited"),
+    [(90, True, False), (90, False, True), (180, False, False), (270, True, False), (270, False, True)],
+)
+def test_asset_faces_names_the_rotate_edit_and_the_space_of_each_box(
+    tmp_path: Path, corpus: Corpus, angle: int, swapped: bool, box_edited: bool
+) -> None:
+    stub = library_stub(corpus)
+    client, workbench = make_app(tmp_path, stub)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    width, height = (int(value) for value in corpus.faces.image_sizes[0])
+    assert width != height
+    assert stub.library is not None
+    stub.library.asset_edits[asset] = AssetEdit(angle, *((height, width) if swapped else (width, height)))
+    workbench.refresh()
+    body = client.get(f"/api/assets/{asset}/faces").json()
+    assert (body["edited"], body["edit_angle"]) == (True, angle)
+    assert {face["box_edited"] for face in body["faces"]} == {box_edited}
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_asset_proxy_relays_the_edited_preview_only_when_asked(tmp_path: Path, corpus: Corpus, edited: bool) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    assert stub.library is not None
+    stub.library.asset_edits[asset] = AssetEdit(90, 1, 2)
+    unedited = decode(client.get(f"/img/asset/{asset}").content)
+    response = client.get(f"/img/asset/{asset}", params={"edited": edited} if edited else {})
+    assert response.status_code == 200
+    calls = [dict(request.url.params) for request in stub.requests if request.url.path.endswith("/thumbnail")]
+    assert calls[-1] == {"size": "preview", "edited": "true" if edited else "false"}
+    width, height = unedited.size
+    assert decode(response.content).size == ((height, width) if edited else (width, height))
 
 
 def decode(content: bytes) -> Image.Image:

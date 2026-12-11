@@ -341,6 +341,9 @@ def test_a_faces_rotate_edit_is_read_at_load_and_follows_every_refresh(corpus: C
     assert bench.load().state == "ready"
     generation = bench.status().assignment_generation
     assert bench.face(face_id).edit == edit
+    assert bench.asset_faces(asset_id).edit == edit
+    other = next(asset.id for asset in corpus.faces.assets if asset.id != asset_id)
+    assert bench.asset_faces(other).edit is None
     person = corpus.assignments.face_person[face_id]
     assert person is not None
     rows = bench.person_faces(person, limit=10_000).faces

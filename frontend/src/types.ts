@@ -211,11 +211,14 @@ export interface AssetFace {
   person_id: string | null;
   name: string | null;
   is_hidden: boolean;
+  box_edited: boolean;
 }
 
 export interface AssetFaces {
   asset_id: string;
   photo_date: string;
+  edited: boolean;
+  edit_angle: number;
   faces: AssetFace[];
 }
 

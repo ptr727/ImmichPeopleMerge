@@ -545,8 +545,14 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A square photo, or an asset with no recorded size, is taken as pre-edit too.
   The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
   Only rotate edits are read, so a box detected after a crop edit is cut from the uncropped preview, off the face, tracked in #85.
-  The verify views show the unedited preview, so a box detected after an edit lands off the face there.
-  Showing them upright on a rotate-edited asset is tracked in #84.
+  The verify views, the inspector and the lightbox, follow the same rules, so they show a rotate-edited photo upright.
+  A box lands off its face there in each case above that cuts a crop wrong.
+  `GET /api/assets/{id}/faces` names the asset's angle and each box's space, which the server decides by the crop's own rules.
+  The views then show the edited preview (`edited=true`) of a rotate-edited asset.
+  A box from before the edit is turned clockwise by the edit's angle to lie on that preview.
+  A box detected after the edit is drawn as it is.
+  The edited preview also carries any crop or mirror edit, which is not read.
+  So on an asset with one beside its rotate edit, the views can draw any of its boxes off the face, tracked in #85.
   These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
 - The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
   It sits in a size-bounded disk cache under `/cache/faces`.
@@ -562,7 +568,11 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A hit refreshes an entry's mtime.
   A second request for a face makes no Immich call.
   A face id not in the store answers 404.
-- `GET /img/asset/{assetId}?size=preview|fullsize` is a streamed proxy.
+- `GET /img/asset/{assetId}?size=preview|fullsize&edited=` is a streamed proxy.
+  `edited` defaults to false and asks Immich for the unedited image, and true asks for the image with the asset's edits applied.
+  The frontend's asset URL also carries the edit's angle as `a`, which the server ignores.
+  It makes a changed angle a new URL, since the proxy lets the browser cache an image for a day.
+  A crop or mirror edit changed later keeps the URL, so the browser can show the earlier preview for that day.
   The browser never talks to Immich, so the API key stays on the server.
   An asset not in the store answers 404, so the browser cannot make the server fetch an arbitrary asset.
   Only `image/jpeg`, `image/png`, `image/webp`, `image/avif`, and `image/gif` are relayed, and any other type answers 502.
@@ -585,14 +595,14 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | `GET /api/people/{id}` | One person of the same shape |
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
 | `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`. Each is as in the candidate engine's output with ISO 8601 dates, including `in_cap_distances` and `known_companions`. |
-| `GET /api/assets/{id}/faces` | Every face on the asset with its box, image size, person id, name, and hidden flag |
+| `GET /api/assets/{id}/faces` | `{asset_id, photo_date, edited, edit_angle, faces}`. `edit_angle` is the asset's clockwise rotate edit, 0 for none. `edited` says the verify views show the edited preview, which they do for any rotate edit. Each face has its box, image size, person id, name, hidden flag, and `box_edited`, true for a box in the edited preview's space (Images) |
 | `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request meets a key whose permissions Immich does not report, or an untested Immich version (Compatibility Rules item 6). 403 too when one with faces meets a key lacking `face.update`. 409 while a run is active, and 503 until the store is ready. 502 when a live request finds the key or `IMMICH_URL` unset, or reading the key's permissions fails. |
 | `GET /api/merge/current` | The running run's state document, else 404 |
 | `GET /api/merge/{run_id}` | A run's state document, from memory for a run started since the process began and else from the journal. 404 for an unknown id. |
 | `POST /api/merge/{run_id}/stop` | Body `{}`. Asks the run to stop after its current chunk or face group and answers the state document, which a finished run answers unchanged. 404 for an unknown id. |
 | `GET /api/merges?limit=` | Journal rows newest first as state documents, `limit` 1 to 500 with a default of 50, with no payload |
 | `GET /img/face/{faceId}?s=` | The face crop. `s` is 160 or 320 and any other value answers 422. |
-| `GET /img/asset/{assetId}?size=` | The asset proxy. `size` is `preview` or `fullsize`. |
+| `GET /img/asset/{assetId}?size=&edited=` | The asset proxy. `size` is `preview` or `fullsize`, and `edited` is a bool that defaults to false. |
 
 The merge body and the empty bodies of cancel, refresh, and stop are pydantic models.
 A request whose content type is not JSON is refused with 422 before anything runs.
@@ -882,6 +892,8 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
   Leaving a card cancels a pending dwell and keeps what is shown, so moving to the inspector changes nothing.
   Focus changes clear the preview.
   The source photo's boxes are placed by the rendered size over `image_width` and `image_height`, and EXIF is not applied.
+  On a rotate-edited asset the photo is the edited preview and each box is first mapped into it (Images).
+  The photo waits for the asset's faces, which say which preview to show, and falls back to the unedited one when they fail to load.
   Each box's name label takes the first free spot of: above the box, below it, above right-aligned, below right-aligned, inside its top-left corner.
   All spots are kept inside the photo.
   Labels are placed in the order target face, anchor faces, then left to right.

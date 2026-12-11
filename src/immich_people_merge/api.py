@@ -25,7 +25,14 @@ from immich_people_merge.immich_client import (
     has_permission,
 )
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
-from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face, plan_crop
+from immich_people_merge.media import (
+    CACHE_MAX_BYTES,
+    ImageCache,
+    check_image_size,
+    crop_face,
+    edit_angle,
+    plan_crop,
+)
 from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
@@ -86,8 +93,10 @@ class ImmichApi(SettingsClient, Protocol):
         """Fetch an asset image, the edited one when `edited`."""
         ...
 
-    def stream_asset_image(self, asset_id: str, size: str) -> AbstractContextManager[tuple[str, Iterator[bytes]]]:
-        """Open an asset image as a stream."""
+    def stream_asset_image(
+        self, asset_id: str, size: str, edited: bool = False
+    ) -> AbstractContextManager[tuple[str, Iterator[bytes]]]:
+        """Open an asset image as a stream, the edited one when `edited`."""
         ...
 
     def close(self) -> None:
@@ -629,9 +638,12 @@ def create_app(deps: Dependencies) -> FastAPI:
             result = workbench.asset_faces(asset_id)
         except UnknownIdError as error:
             raise _not_found(error) from error
+        angle = edit_angle(result.edit)
         return {
             "asset_id": result.asset_id,
             "photo_date": result.photo_date.isoformat(),
+            "edited": angle != 0,
+            "edit_angle": angle,
             "faces": [
                 {
                     "id": face.id,
@@ -641,6 +653,7 @@ def create_app(deps: Dependencies) -> FastAPI:
                     "person_id": face.person_id,
                     "name": face.name,
                     "is_hidden": face.is_hidden,
+                    "box_edited": plan_crop((face.image_width, face.image_height), result.edit).edited,
                 }
                 for face in result.faces
             ],
@@ -683,13 +696,13 @@ def create_app(deps: Dependencies) -> FastAPI:
 
     @app.get("/img/asset/{asset_id}")
     def asset_image(  # pyright: ignore[reportUnusedFunction]
-        asset_id: str, size: Literal["preview", "fullsize"] = "preview"
+        asset_id: str, size: Literal["preview", "fullsize"] = "preview", edited: bool = False
     ) -> Response:
         # Only assets the store knows are proxied, so the browser cannot make the server fetch an arbitrary asset.
         if not workbench.has_asset(asset_id):
             raise HTTPException(status_code=404, detail=f"{asset_id} is not in the face store")
         client = immich_client()
-        proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size))
+        proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size, edited))
         try:
             content_type = proxy.open()
             if content_type.split(";")[0].strip().lower() not in DISPLAYABLE_TYPES:
