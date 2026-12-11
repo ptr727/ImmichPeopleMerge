@@ -255,7 +255,7 @@ def test_asset_faces(tmp_path: Path, corpus: Corpus) -> None:
     ("angle", "swapped", "box_edited"),
     [(90, True, False), (90, False, True), (180, False, False), (270, True, False), (270, False, True)],
 )
-def test_asset_faces_names_the_rotate_edit_and_each_boxs_space(
+def test_asset_faces_names_the_rotate_edit_and_the_space_of_each_box(
     tmp_path: Path, corpus: Corpus, angle: int, swapped: bool, box_edited: bool
 ) -> None:
     stub = library_stub(corpus)
