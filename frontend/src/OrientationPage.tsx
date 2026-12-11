@@ -636,6 +636,10 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const onPick = useCallback(
     (suspect: Suspect, angle: 0 | Turn) => {
       if (refusedWhileBusy(suspect)) return;
+      if (angle !== 0 && !canTurn(suspect)) {
+        setNote(`A suspect showing ${statusLabel(suspect.status).toLowerCase()} cannot be turned.`);
+        return;
+      }
       setNote(null);
       setReview((previous) => pick(previous, suspect, angle));
     },

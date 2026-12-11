@@ -501,9 +501,13 @@ describe("OrientationPage", () => {
     render(<Harness />);
     fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
     await waitFor(() => expect(card(2)).toBeTruthy());
-    for (const n of [1, 2]) {
+    for (const [n, shown] of [
+      [1, "fixed"],
+      [2, "partner fixed"],
+    ] as const) {
       press(n, "2");
       expect(card(n).dataset.shownTurn).toBe("0");
+      expect(screen.getByTestId("orientation-note").textContent).toBe(`A suspect showing ${shown} cannot be turned.`);
       press(n, "d");
     }
     expect(server.posts).toEqual([]);
