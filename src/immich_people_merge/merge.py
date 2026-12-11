@@ -185,7 +185,7 @@ class Run(ABC):
     def _run(self) -> None:
         """Take the steps, release what the run held, journal the outcome, and only then free the slot.
 
-        A kind's hook that raises is reported in the error.
+        A kind's hook that raises is reported in the error, after any failure the run had already recorded.
         Where it raised before the outcome was decided, the run ends as `failed`, journaled and freeing the slot.
         The outcome and the freed slot are set together under the lock, so a reader that sees one sees the other.
         """
@@ -193,7 +193,9 @@ class Run(ABC):
             outcome = self._steps()
         except Exception as error:
             outcome = "failed"
-            self._fail(error)
+            with self._lock:
+                cause = f"{type(error).__name__}: {error}"
+                self._error = (f"{self._error}; settling it then failed: {cause}" if self._error else cause)[:500]
         try:
             self._close()
         except Exception as error:
@@ -220,13 +222,10 @@ class Run(ABC):
             self._halted(halt.reason)
             return halt.outcome
         except Exception as error:  # any other failure ends the run with the cause recorded
-            self._fail(error)
+            with self._lock:
+                self._error = f"{type(error).__name__}: {error}"[:500]
             self._crashed(error)
             return "failed"
-
-    def _fail(self, error: Exception) -> None:
-        with self._lock:
-            self._error = f"{type(error).__name__}: {error}"[:500]
 
 
 def _chunk_count(people: int, chunk_size: int) -> int:
