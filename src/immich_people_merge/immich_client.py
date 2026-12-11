@@ -256,7 +256,7 @@ class ImmichClient:
         It needs asset.edit.get, and Immich answers it only for the key owner's own asset.
         """
         path = f"/api/assets/{check_uuid(asset_id, 'asset id')}/edits"
-        return _edit_list(self._object("GET", path), path)
+        return _edit_list(self._get(path), path)
 
     def replace_asset_edits(self, asset_id: str, edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Replace an asset's whole edit list in one write and return the list Immich stored, as asset_edits does.

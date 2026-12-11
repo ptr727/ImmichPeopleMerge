@@ -92,6 +92,9 @@ class StubAsset:
     `refusal` is the reason Immich refuses an edit write to it, as for a video, a live photo, a panorama, a GIF, or
     an SVG.
     An asset that is not `owned` belongs to another user, whom the key's owner shares nothing with.
+    These edits are what Immich's edit routes answer.
+    `Library.asset_edits` is the database's rotate and size, which Immich changes only once its thumbnail job runs.
+    So a write here leaves it, and the images the stub draws, as they were.
     """
 
     edits: list[dict[str, Any]] = field(default_factory=lambda: [])

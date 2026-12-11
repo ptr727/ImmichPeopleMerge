@@ -16,6 +16,10 @@ from immich_people_merge.state import (
 )
 
 
+def columns_of(conn: sqlite3.Connection, table: str) -> list[str]:
+    return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+
+
 def test_migration_is_idempotent(tmp_path: Path) -> None:
     open_state(tmp_path).close()
     conn = open_state(tmp_path)
@@ -34,9 +38,8 @@ def test_migration_is_idempotent(tmp_path: Path) -> None:
 
 
 def test_migration_two_adds_the_journal_columns(tmp_path: Path) -> None:
-    conn = open_state(tmp_path)
-    columns = [row[1] for row in conn.execute("PRAGMA table_info(merge_journal)")]
-    conn.close()
+    with closing(open_state(tmp_path)) as conn:
+        columns = columns_of(conn, "merge_journal")
     assert columns[:8] == [
         "id",
         "created_at",
@@ -105,10 +108,6 @@ def test_interrupt_sweep_lists_the_faces_and_people_never_sent(tmp_path: Path) -
 def test_interrupt_sweep_leaves_a_missing_database_uncreated(tmp_path: Path) -> None:
     assert interrupt_open_merges(tmp_path / "none") == 0
     assert not (tmp_path / "none").exists()
-
-
-def columns_of(conn: sqlite3.Connection, table: str) -> list[str]:
-    return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
 
 
 def test_migration_three_adds_the_orientation_tables_and_the_run_kind(tmp_path: Path) -> None:
