@@ -23,6 +23,15 @@ const keys: [string, string][] = [
   ["?", "Show this help"],
 ];
 
+const orientationKeys: [string, string][] = [
+  ["Arrows", "Move focus between cards"],
+  ["2, 3, 4", "Pick a turn of 90°, 180°, or 270° clockwise"],
+  ["1", "Return the card to its current picture, dropping its pick and any acceptance"],
+  ["Enter", "Accept the picked turn, or un-accept an accepted one"],
+  ["D", "Dismiss the suspect, or restore a dismissed one"],
+  ["?", "Show this help"],
+];
+
 function KeyTable({ title, rows }: { title: string; rows: [string, string][] }) {
   return (
     <table className="w-full text-sm" aria-label={title}>
@@ -40,7 +49,16 @@ function KeyTable({ title, rows }: { title: string; rows: [string, string][] }) 
   );
 }
 
-export default function ShortcutHelp({ onClose, browser = false }: { onClose: () => void; browser?: boolean }) {
+interface Props {
+  onClose: () => void;
+  // The people browser's keys rather than the workbench's.
+  browser?: boolean;
+  // The Orientation tab's keys, which win over `browser`.
+  orientation?: boolean;
+}
+
+export default function ShortcutHelp({ onClose, browser = false, orientation = false }: Props) {
+  const [title, rows] = orientation ? ["Orientation", orientationKeys] : browser ? ["People browser", browserKeys] : ["Workbench", keys];
   const dialog = useRef<HTMLDivElement>(null);
   useFocusTrap(dialog);
   return (
@@ -66,8 +84,9 @@ export default function ShortcutHelp({ onClose, browser = false }: { onClose: ()
             Close
           </button>
         </div>
-        <KeyTable title={browser ? "People browser" : "Workbench"} rows={browser ? browserKeys : keys} />
-        {browser && <p className="mt-3 text-xs text-muted">Change person in the workbench header comes back here, to the same place.</p>}
+        <KeyTable title={title} rows={rows} />
+        {orientation && <p className="mt-3 text-xs text-muted">Turns are accepted one card at a time, so each preview is seen before its turn is sent.</p>}
+        {browser && !orientation && <p className="mt-3 text-xs text-muted">Change person in the workbench header comes back here, to the same place.</p>}
       </div>
     </div>
   );

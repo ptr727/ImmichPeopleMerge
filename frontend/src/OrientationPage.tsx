@@ -4,10 +4,11 @@ import { getJsonDetailed, isAbort, messageOf, postJson, suspectsUrl } from "./ap
 import Busy from "./Busy";
 import { GAP, PAD } from "./CandidateGrid";
 import { Segmented } from "./controls";
-import { useFocusTrap, useSize } from "./hooks";
+import { useSize } from "./hooks";
 import { cardRows, columnsFor, moveFocus, rowIndexOf, stretchedSize, type MoveKey } from "./logic";
 import { plural } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
+import ShortcutHelp from "./ShortcutHelp";
 import SuspectCard, {
   CARD_WIDTH,
   DEFAULT_SUSPECT_QUERY,
@@ -415,55 +416,6 @@ export function OrientationSources({ onChanged }: SourcesProps) {
   );
 }
 
-const keys: [string, string][] = [
-  ["Arrows", "Move focus between cards"],
-  ["2, 3, 4", "Pick a turn of 90°, 180°, or 270° clockwise"],
-  ["1", "Return the card to its current picture, dropping its pick and any acceptance"],
-  ["Enter", "Accept the picked turn, or un-accept an accepted one"],
-  ["D", "Dismiss the suspect, or restore a dismissed one"],
-  ["?", "Show this help"],
-];
-
-function OrientationHelp({ onClose }: { onClose: () => void }) {
-  const dialog = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialog);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6" onClick={onClose}>
-      <div
-        ref={dialog}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="orientation-help-title"
-        tabIndex={-1}
-        onClick={(event) => event.stopPropagation()}
-        className="w-full max-w-lg rounded-lg border border-line bg-panel p-5 shadow-2xl outline-none"
-      >
-        <div className="mb-3 flex items-center justify-between">
-          <h2 id="orientation-help-title" className="text-lg font-semibold">
-            Keyboard shortcuts
-          </h2>
-          <button type="button" onClick={onClose} className={buttonClass}>
-            Close
-          </button>
-        </div>
-        <table className="w-full text-sm" aria-label="Orientation">
-          <tbody>
-            {keys.map(([key, action]) => (
-              <tr key={key} className="border-t border-line">
-                <th scope="row" className="w-28 py-1.5 pr-3 text-left align-top font-medium">
-                  <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs">{key}</kbd>
-                </th>
-                <td className="py-1.5 text-muted">{action}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <p className="mt-3 text-xs text-muted">Turns are accepted one card at a time, so each preview is seen before its turn is sent.</p>
-      </div>
-    </div>
-  );
-}
-
 interface Props {
   session: OrientationSession;
   externalUrl: string | null;
@@ -831,7 +783,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
           </div>
         </div>
       </div>
-      {help && <OrientationHelp onClose={() => setHelp(false)} />}
+      {help && <ShortcutHelp orientation onClose={() => setHelp(false)} />}
     </div>
   );
 }
