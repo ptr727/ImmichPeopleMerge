@@ -48,7 +48,7 @@ export const describeEdits = (edits: readonly AssetEdit[]): string => edits.map(
 export const formatConfidence = (confidence: number | null): string | null => (confidence === null ? null : confidence.toFixed(2));
 
 // A turn can be picked and accepted only on a suspect showing pending.
-// A fixed one offers undo instead, a partner-fixed one is refused by the apply, and a dismissed one is restored first.
+// A fixed one already has its turn, a partner-fixed one is refused by the apply, and a dismissed one is restored first.
 export const canTurn = (suspect: Suspect): boolean => suspect.status === "pending";
 
 // One card's picked turn, and whether it is accepted, with the suspect as the card showed it.

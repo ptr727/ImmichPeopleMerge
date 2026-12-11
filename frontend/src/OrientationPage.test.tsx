@@ -5,7 +5,7 @@ import { DEFAULT_SUSPECT_QUERY, type ReviewEntry } from "./SuspectCard";
 import OrientationPage, { suspectAt, useOrientationSession, useSuspects } from "./OrientationPage";
 import type { Suspect, SuspectSource, SuspectStatus } from "./types";
 
-// Reports a grid wide enough for two cards a row, so the virtualizer renders them in jsdom.
+// Reports a grid wide enough for one card a row, so the virtualizer renders them in jsdom.
 class SizedObserver {
   private readonly callback: ResizeObserverCallback;
   constructor(callback: ResizeObserverCallback) {
