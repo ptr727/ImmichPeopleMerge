@@ -140,7 +140,7 @@ export default function StorePanel({
     );
   }
 
-  const expectedFaces = store.expected_faces ?? null;
+  const expectedFaces = store.expected_faces;
   return (
     <Panel title="Indexing faces" busy>
       <p>

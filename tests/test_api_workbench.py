@@ -11,12 +11,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from stub_immich import STUB_USER_ID, CountThenHold, StubImmich
+from stub_immich import STUB_USER_ID, HeldSource, StubImmich
 from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.api import Dependencies
 from immich_people_merge.candidates import CandidateEngine
-from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, FaceStore, FixtureSource
+from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.synthetic import Corpus
 from immich_people_merge.synthetic_images import identity_look
@@ -735,29 +735,9 @@ def test_people_filters_combine_with_the_query_and_the_total(tmp_path: Path, cor
     assert body["total"] >= len(body["people"])
 
 
-class GatedSource:
-    """Holds the face load until released."""
-
-    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
-        self.inner, self.release = inner, release
-
-    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
-        self.release.wait(5)
-        return self.inner.load_faces(checkpoint, expect)
-
-    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
-        return self.inner.load_faces_by_id(face_ids)
-
-    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
-        return self.inner.load_person_faces(person_ids)
-
-    def load_assignments(self) -> AssignmentSnapshot:
-        return self.inner.load_assignments()
-
-
 def test_store_reports_the_count_the_load_reads_while_loading(tmp_path: Path, corpus: Corpus) -> None:
     release = threading.Event()
-    source = CountThenHold(FixtureSource(corpus.faces, corpus.assignments), release)
+    source = HeldSource(FixtureSource(corpus.faces, corpus.assignments), release, after_count=True)
     bench = Workbench(source)
     client, _ = make_app(tmp_path, library_stub(corpus), bench)
     bench.start()
@@ -772,7 +752,7 @@ def test_store_reports_the_count_the_load_reads_while_loading(tmp_path: Path, co
 
 def test_store_cancel_reports_cancelled_and_refresh_restarts(tmp_path: Path, corpus: Corpus) -> None:
     release = threading.Event()
-    bench = Workbench(GatedSource(FixtureSource(corpus.faces, corpus.assignments), release))
+    bench = Workbench(HeldSource(FixtureSource(corpus.faces, corpus.assignments), release))
     client, _ = make_app(tmp_path, library_stub(corpus), bench)
     bench.start()
     assert client.get("/api/store").json()["state"] == "loading"
@@ -810,7 +790,7 @@ def test_store_cancel_refuses_a_body_a_cross_site_form_could_send(
     tmp_path: Path, corpus: Corpus, kwargs: dict[str, Any], status: int
 ) -> None:
     release = threading.Event()
-    bench = Workbench(GatedSource(FixtureSource(corpus.faces, corpus.assignments), release))
+    bench = Workbench(HeldSource(FixtureSource(corpus.faces, corpus.assignments), release))
     client, _ = make_app(tmp_path, library_stub(corpus), bench)
     bench.start()
     assert client.post("/api/store/cancel", **kwargs).status_code == status

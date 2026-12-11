@@ -166,7 +166,7 @@ describe("Routing", () => {
           json: () =>
             Promise.resolve(
               url === "/api/store"
-                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 }
+                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null }
                 : light,
             ),
         }),
@@ -180,7 +180,7 @@ describe("Routing", () => {
 
   it("follows a popstate that changes the page", async () => {
     window.location.hash = "#/status";
-    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
+    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null };
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) =>

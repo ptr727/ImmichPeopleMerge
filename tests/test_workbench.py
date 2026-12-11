@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
-from stub_immich import CountThenHold
+from stub_immich import HeldSource
 from support import KEY, URL, library_stub
 
 from immich_people_merge.face_store import (
@@ -47,24 +47,6 @@ class FailingSource:
         raise AssertionError("not reached")
 
 
-class SlowSource:
-    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
-        self.inner, self.release = inner, release
-
-    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
-        self.release.wait(5)
-        return self.inner.load_faces(checkpoint, expect)
-
-    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
-        return self.inner.load_faces_by_id(face_ids)
-
-    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
-        return self.inner.load_person_faces(person_ids)
-
-    def load_assignments(self) -> AssignmentSnapshot:
-        return self.inner.load_assignments()
-
-
 def test_unconfigured_has_a_reason_and_refuses_calls() -> None:
     bench = Workbench(None, "no source here")
     status = bench.status()
@@ -97,7 +79,7 @@ def test_every_read_refuses_before_ready() -> None:
 
 def test_loading_then_ready_in_the_background(corpus: Corpus) -> None:
     release = threading.Event()
-    bench = Workbench(SlowSource(FixtureSource(corpus.faces, corpus.assignments), release))
+    bench = Workbench(HeldSource(FixtureSource(corpus.faces, corpus.assignments), release))
     bench.start()
     assert bench.status().state == "loading"
     with pytest.raises(NotReady) as caught:
@@ -579,7 +561,7 @@ def test_cancel_during_a_load_ends_in_the_cancelled_state(corpus: Corpus) -> Non
 
 def test_the_loading_status_carries_the_count_the_source_reads(corpus: Corpus) -> None:
     release = threading.Event()
-    source = CountThenHold(FixtureSource(corpus.faces, corpus.assignments), release)
+    source = HeldSource(FixtureSource(corpus.faces, corpus.assignments), release, after_count=True)
     bench = Workbench(source)
     bench.start()
     assert source.counted.wait(10)

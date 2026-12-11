@@ -149,14 +149,22 @@ class _LibrarySource:
             )
 
 
-class CountThenHold:
-    """A `FaceSource` that reports the inner source's face count, sets `counted`, then holds until `release`."""
+class HeldSource:
+    """A `FaceSource` whose face load waits for `release`, for at most five seconds.
 
-    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
-        self.inner, self.release = inner, release
+    It waits before the load starts, or with `after_count` once the inner source has reported its count, which is
+    when it sets `counted`.
+    """
+
+    def __init__(self, inner: FaceSource, release: threading.Event, *, after_count: bool = False) -> None:
+        self.inner, self.release, self.after_count = inner, release, after_count
         self.counted = threading.Event()
 
     def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        if not self.after_count:
+            self.release.wait(5)
+            return self.inner.load_faces(checkpoint, expect)
+
         def report(count: int) -> None:
             if expect is not None:
                 expect(count)

@@ -172,7 +172,7 @@ describe("usePeople", () => {
   });
 });
 
-const storeBody = (state: string) => ({ state, error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 });
+const storeBody = (state: string) => ({ state, error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null });
 
 describe("useStore cancel and refresh", () => {
   it("posts an empty JSON object to cancel and waits for the store to report cancelled", async () => {
