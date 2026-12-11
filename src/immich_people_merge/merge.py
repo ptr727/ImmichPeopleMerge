@@ -78,6 +78,28 @@ class Halt(Exception):  # noqa: N818 - control flow inside a run, which `Run` ca
         self.error = error
 
 
+def _state_document(
+    journal_id: int,
+    kind: str,
+    mode: str | None,
+    outcome: str | None,
+    fields: dict[str, Any],
+    times: tuple[str | None, str | None],
+) -> dict[str, Any]:
+    """A state document: the fields every kind shares around the kind's own, with its start and finish times."""
+    return {
+        "run_id": str(journal_id),
+        "journal_id": journal_id,
+        "kind": kind,
+        "state": "running" if outcome is None else "done",
+        "mode": mode,
+        "outcome": outcome,
+        **fields,
+        "started_at": times[0],
+        "finished_at": times[1],
+    }
+
+
 class Run(ABC):
     """One run of some kind executing on a background thread, with the machinery every kind shares.
 
@@ -128,17 +150,8 @@ class Run(ABC):
         """The state document: the fields every kind shares around the kind's own."""
         with self._lock:
             outcome, finished = self._outcome, self._finished_at
-        return {
-            "run_id": str(self.journal_id),
-            "journal_id": self.journal_id,
-            "kind": self.kind,
-            "state": "running" if outcome is None else "done",
-            "mode": self._mode,
-            "outcome": outcome,
-            **self._fields(),
-            "started_at": self._started_at,
-            "finished_at": finished,
-        }
+        fields = self._fields()
+        return _state_document(self.journal_id, self.kind, self._mode, outcome, fields, (self._started_at, finished))
 
     @abstractmethod
     def results(self) -> dict[str, Any]:
@@ -638,17 +651,9 @@ class RunManager:
     def _journal_document(self, row: dict[str, Any], *, detail: bool) -> dict[str, Any]:
         """A journal row as a state document; a row of a kind not run here has only the shared fields."""
         kind = self._kinds.get(row["kind"])
-        return {
-            "run_id": str(row["journal_id"]),
-            "journal_id": row["journal_id"],
-            "kind": row["kind"],
-            "state": "done" if row["outcome"] else "running",
-            "mode": row["mode"],
-            "outcome": row["outcome"],
-            **({} if kind is None else kind.document(self._config_dir, row, detail)),
-            "started_at": row["created_at"],
-            "finished_at": row["finished_at"],
-        }
+        fields = {} if kind is None else kind.document(self._config_dir, row, detail)
+        times = (row["created_at"], row["finished_at"])
+        return _state_document(row["journal_id"], row["kind"], row["mode"], row["outcome"], fields, times)
 
 
 def _merge_document(config_dir: Path, row: dict[str, Any], detail: bool) -> dict[str, Any]:
