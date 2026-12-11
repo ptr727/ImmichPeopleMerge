@@ -1,0 +1,254 @@
+"""The `/api/orientation` suspect routes and the asset proxy's queue rule, over HTTP against the stub."""
+
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from stub_immich import STUB_USER_ID, KeyRecord, Library, StubAsset, StubImmich
+from support import KEY, make_env
+from synthetic import Corpus
+from synthetic_images import render_scene
+
+from immich_people_merge import api, orientation
+from immich_people_merge.api import NO_DATABASE_URL, NO_IMMICH_URL, NO_OWNER_KEY, Dependencies, create_app
+from immich_people_merge.api import default_app_dependencies as production
+from immich_people_merge.config import SettingsStore
+from immich_people_merge.immich_client import ImmichClient
+from immich_people_merge.immich_schema import DatabaseStatus
+from immich_people_merge.orientation import NOT_ADMITTED, PostgresSuspectReads
+from immich_people_merge.workbench import Workbench
+
+
+def asset_id(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+A, B, C = asset_id(1), asset_id(2), asset_id(3)
+
+
+def make_stub(corpus: Corpus | None = None) -> StubImmich:
+    stub = StubImmich(library=None if corpus is None else Library.from_corpus(corpus))
+    stub.keys[KEY] = KeyRecord(["all"], admin=False)
+    upright = render_scene(1, 400, 300)
+    stub.assets[A] = StubAsset(size=(300, 400), duplicate_id="g1", picture=upright.rotate(90, expand=True))
+    stub.assets[B] = StubAsset(size=(400, 300), duplicate_id="g1", picture=upright)
+    stub.assets[C] = StubAsset(kind="VIDEO", picture=upright)
+    return stub
+
+
+def make_client(
+    tmp_path: Path, stub: StubImmich, workbench: Workbench | None = None, *, configured: bool = True, **env: Any
+) -> TestClient:
+    environment = make_env(tmp_path, **env)
+    transport = stub.transport()
+
+    def factory(url: str, key: str | None) -> ImmichClient:
+        return ImmichClient(url, key, transport=transport)
+
+    deps = Dependencies(
+        env=environment,
+        settings=SettingsStore(environment.config_dir),
+        client_factory=factory,
+        database_check=lambda _url: DatabaseStatus(reachable=True, schema_ok=True),
+        workbench=workbench or Workbench(None, unconfigured_reason=NO_DATABASE_URL),
+        orientation_reads=stub.suspect_reads() if configured else None,
+    )
+    return TestClient(create_app(deps))
+
+
+def test_the_routes_queue_list_dismiss_and_restore_while_the_store_is_not_ready(tmp_path: Path) -> None:
+    stub = make_stub()
+    client = make_client(tmp_path, stub)
+    scanned = client.post("/api/orientation/scan", json={"source": "duplicates"})
+    assert scanned.status_code == 200
+    assert scanned.json()["added"] == 2
+    listing = client.get("/api/orientation/suspects", params={"source": "duplicates", "status": "pending"}).json()
+    assert listing["total"] == 2
+    assert {(entry["asset_id"], entry["proposed_turn"]) for entry in listing["suspects"]} == {(A, 90), (B, 270)}
+    assert client.post("/api/orientation/dismiss", json={"asset_ids": [A]}).json() == {"changed": [A], "skipped": []}
+    assert client.get("/api/orientation/suspects", params={"status": "dismissed"}).json()["total"] == 1
+    assert client.post("/api/orientation/restore", json={"asset_ids": [A]}).json() == {"changed": [A], "skipped": []}
+    status = client.get("/api/orientation/suspects", params={"status": "partner fixed", "faces": "none"})
+    assert status.json()["total"] == 0
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"status": "fixed-ish"},
+        {"source": "camera"},
+        {"faces": "two"},
+        {"limit": 0},
+        {"limit": 501},
+        {"offset": -1},
+    ],
+)
+def test_the_listing_refuses_an_unknown_filter(tmp_path: Path, params: dict[str, Any]) -> None:
+    assert make_client(tmp_path, make_stub()).get("/api/orientation/suspects", params=params).status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        ("/api/orientation/scan", {"source": "search"}),
+        ("/api/orientation/scan", {}),
+        ("/api/orientation/search", {"prompt": "   ", "limit": 10}),
+        ("/api/orientation/search", {"prompt": "x", "limit": 1001}),
+        ("/api/orientation/search", {"prompt": "x"}),
+        ("/api/orientation/import", {"csv": "x", "extra": 1}),
+        ("/api/orientation/flags", {}),
+        ("/api/orientation/flags", {"asset_id": "not-a-uuid"}),
+        ("/api/orientation/dismiss", {"asset_ids": []}),
+        ("/api/orientation/restore", {"asset_ids": ["nope"]}),
+    ],
+)
+def test_an_invalid_body_is_refused_with_422(tmp_path: Path, route: str, body: dict[str, Any]) -> None:
+    assert make_client(tmp_path, make_stub()).post(route, json=body).status_code == 422
+
+
+@pytest.mark.parametrize("route", ["/api/orientation/scan", "/api/orientation/flags", "/api/orientation/dismiss"])
+def test_a_cross_site_form_post_is_refused(tmp_path: Path, route: str) -> None:
+    response = make_client(tmp_path, make_stub()).post(route, data={"source": "duplicates", "asset_id": A})
+    assert response.status_code == 422
+
+
+def test_a_search_queues_its_results_and_a_refused_search_answers_502(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.smart_results = [B, C]
+    client = make_client(tmp_path, stub)
+    answer = client.post("/api/orientation/search", json={"prompt": " an upside-down photo ", "limit": 5}).json()
+    assert answer == {"results": 2, "rejected": 1, "added": 1, "updated": 0, "kept": 0}
+    stub.smart_search_enabled = False
+    refused = client.post("/api/orientation/search", json={"prompt": "x", "limit": 5})
+    assert refused.status_code == 502
+    assert "Smart search is not enabled" in refused.json()["detail"]
+
+
+def test_an_import_names_each_rejected_row(tmp_path: Path) -> None:
+    client = make_client(tmp_path, make_stub())
+    answer = client.post(
+        "/api/orientation/import", json={"csv": f"asset_id,turn,confidence\n{A},180,0.5\n{C},90,\nnope,90,\n"}
+    ).json()
+    assert answer == {
+        "added": 1,
+        "updated": 0,
+        "kept": 0,
+        "rejected": [
+            {"line": 3, "asset_id": C, "reason": NOT_ADMITTED},
+            {"line": 4, "asset_id": "nope", "reason": "asset_id is not a UUID"},
+        ],
+    }
+    assert client.post("/api/orientation/import", json={"csv": "a,b\n"}).status_code == 422
+
+
+def test_a_flag_answers_422_with_the_reason_for_an_asset_the_read_rejects(tmp_path: Path) -> None:
+    client = make_client(tmp_path, make_stub())
+    assert client.post("/api/orientation/flags", json={"asset_id": A}).json() == {"asset_id": A, "added": True}
+    refused = client.post("/api/orientation/flags", json={"asset_id": C})
+    assert refused.status_code == 422
+    assert refused.json() == {"detail": f"{C} is {NOT_ADMITTED}"}
+
+
+@pytest.mark.parametrize(
+    ("env", "reason"),
+    [
+        ({"database_url": None}, NO_DATABASE_URL),
+        ({"database_url": "postgresql://example.invalid/db", "immich_url": None}, NO_IMMICH_URL),
+        ({"database_url": "postgresql://example.invalid/db", "api_key": None}, NO_OWNER_KEY),
+        (
+            {"database_url": "postgresql://example.invalid/db"},
+            "The Orientation tab's database reads are not configured",
+        ),
+    ],
+)
+def test_an_unconfigured_tab_answers_503_naming_what_is_missing(
+    tmp_path: Path, env: dict[str, Any], reason: str
+) -> None:
+    client = make_client(tmp_path, make_stub(), configured=False, **env)
+    response = client.get("/api/orientation/suspects")
+    assert response.status_code == 503
+    assert response.json() == {"detail": reason}
+
+
+def test_a_failed_database_read_answers_502(tmp_path: Path) -> None:
+    stub = make_stub()
+    stub.reads_fail = "Reading Immich's database failed: OperationalError"
+    response = make_client(tmp_path, stub).get("/api/orientation/suspects")
+    assert response.status_code == 502
+    assert response.json() == {"detail": stub.reads_fail}
+
+
+def test_the_production_wiring_reads_postgres_only_when_configured(tmp_path: Path) -> None:
+    configured = make_env(tmp_path, database_url="postgresql://example.invalid/db")
+    assert isinstance(production(configured).orientation_reads, PostgresSuspectReads)
+    assert production(make_env(tmp_path)).orientation_reads is None
+
+
+def test_the_store_and_the_tab_share_one_owner_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = make_stub()
+    transport = stub.transport()
+    sources: list[Callable[[], str]] = []
+
+    def source(_url: str, owner: Callable[[], str]) -> object:
+        sources.append(owner)
+        return object()
+
+    @contextmanager
+    def connect(_url: str) -> Generator[object]:
+        yield object()
+
+    monkeypatch.setattr(api, "PostgresSource", source)
+    monkeypatch.setattr(orientation, "connect_read_only", connect)
+    deps = production(
+        make_env(tmp_path, database_url="postgresql://example.invalid/db"),
+        lambda url, key: ImmichClient(url, key, transport=transport),
+    )
+    reads = deps.orientation_reads
+    assert reads is not None
+    with reads.open():
+        pass
+    assert sources[0]() == STUB_USER_ID
+    assert [request.url.path for request in stub.requests].count("/api/users/me") == 1
+
+
+def test_the_proxy_serves_a_queued_image_while_the_store_is_not_ready(tmp_path: Path) -> None:
+    stub = make_stub()
+    client = make_client(tmp_path, stub)
+    client.post("/api/orientation/flags", json={"asset_id": A})
+    response = client.get(f"/img/asset/{A}", params={"size": "preview", "edited": "true"})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert client.get(f"/img/asset/{B}").status_code == 503
+
+
+def test_the_proxy_answers_404_for_an_asset_in_neither_the_store_nor_the_queue(tmp_path: Path, corpus: Corpus) -> None:
+    stub = make_stub(corpus)
+    workbench = Workbench(stub.face_source())
+    workbench.load()
+    client = make_client(tmp_path, stub, workbench)
+    client.post("/api/orientation/flags", json={"asset_id": A})
+    assert client.get(f"/img/asset/{A}").status_code == 200
+    assert client.get(f"/img/asset/{corpus.faces.assets[0].id}").status_code == 200
+    missing = client.get(f"/img/asset/{B}")
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": f"{B} is not in the face store or the orientation queue"}
+    stub.assets[A].trashed = True
+    assert client.get(f"/img/asset/{A}").status_code == 404
+
+
+def test_the_proxys_queue_rule_answers_502_when_the_database_cannot_be_read(tmp_path: Path) -> None:
+    stub = make_stub()
+    client = make_client(tmp_path, stub)
+    client.post("/api/orientation/flags", json={"asset_id": A})
+    stub.reads_fail = "Reading Immich's database failed: OperationalError"
+    response = client.get(f"/img/asset/{A}")
+    assert response.status_code == 502
+
+
+def test_without_the_tabs_reads_the_proxy_serves_only_the_store(tmp_path: Path) -> None:
+    client = make_client(tmp_path, make_stub(), configured=False)
+    assert client.get(f"/img/asset/{A}").status_code == 503

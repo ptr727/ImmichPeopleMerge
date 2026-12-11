@@ -2,7 +2,9 @@
 
 import json
 import sqlite3
+from collections.abc import Collection, Mapping
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -259,3 +261,256 @@ def get_merge_people(config_dir: Path, journal_id: int) -> list[dict[str, Any]]:
         return []
     people: list[dict[str, Any]] = json.loads(row[0]).get("people", [])
     return [person_summary(person["id"], person["name"], person["feature_face_id"]) for person in people]
+
+
+LANDED_OUTCOMES = ("verified", "unknown", "interrupted")
+
+
+@dataclass(frozen=True)
+class Suspect:
+    """One stored row of the Orientation tab's queue."""
+
+    asset_id: str
+    source: str
+    pair_asset_id: str | None
+    proposed_turn: int | None
+    confidence: float | None
+    status: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class Proposal:
+    """What a source would add for one asset: its source, and an optional pair link, turn, and confidence."""
+
+    asset_id: str
+    source: str
+    pair_asset_id: str | None = None
+    proposed_turn: int | None = None
+    confidence: float | None = None
+
+
+@dataclass(frozen=True)
+class ChangeMark:
+    """The edit change journal as a source saw it before its first read.
+
+    `last_id` is the newest change's id, 0 for none.
+    `in_flight` holds each asset with a change still `sent`, whose write may land at any moment.
+    """
+
+    last_id: int
+    in_flight: frozenset[str]
+
+
+@dataclass
+class AddCounts:
+    """What a source did to the queue: rows added, rows changed, and rows it left as they were."""
+
+    added: int = 0
+    updated: int = 0
+    kept: int = 0
+
+
+_SUSPECT_COLUMNS = "asset_id, source, pair_asset_id, proposed_turn, confidence, status, created_at, updated_at"
+
+
+def suspects(config_dir: Path) -> list[Suspect]:
+    """Every row of the queue, oldest first."""
+    with closing(open_state(config_dir)) as conn:
+        rows = conn.execute(
+            f"SELECT {_SUSPECT_COLUMNS} FROM orientation_suspects ORDER BY created_at, asset_id"
+        ).fetchall()
+    return [Suspect(*row) for row in rows]
+
+
+def is_queued(config_dir: Path, asset_id: str) -> bool:
+    """Whether the queue holds a row for the asset, whatever its status."""
+    with closing(open_state(config_dir)) as conn:
+        row = conn.execute("SELECT 1 FROM orientation_suspects WHERE asset_id = ?", (asset_id,)).fetchone()
+    return row is not None
+
+
+def change_mark(config_dir: Path) -> ChangeMark:
+    """The edit change journal's mark, taken before a source or a status change reads anything.
+
+    Both reads run in one read transaction, so a change that finishes between them cannot slip past the mark.
+    """
+    with closing(open_state(config_dir)) as conn:
+        conn.isolation_level = None
+        conn.execute("BEGIN")
+        last = conn.execute("SELECT coalesce(max(id), 0) FROM asset_edit_changes").fetchone()
+        sent = conn.execute("SELECT DISTINCT asset_id FROM asset_edit_changes WHERE outcome = 'sent'").fetchall()
+        conn.execute("COMMIT")
+    return ChangeMark(int(last[0]), frozenset(str(row[0]) for row in sent))
+
+
+def landed_applies(config_dir: Path) -> dict[str, list[tuple[int, list[dict[str, Any]]]]]:
+    """Each asset's landed applies, newest first, as the change id and the after list it journaled.
+
+    A change has landed where its outcome is one of `LANDED_OUTCOMES`, since each may have reached Immich.
+
+    An apply is a change that undoes none, so its `undo_of` is null, and an undo names the change it undoes there.
+    The after list is the edit list the apply wrote, in Immich's sequence order, each edit with its action and
+    parameters.
+    So `fingerprint.edits_fingerprint` reads it as it reads the database's edits.
+    """
+    placeholders = ", ".join("?" for _ in LANDED_OUTCOMES)
+    with closing(open_state(config_dir)) as conn:
+        rows = conn.execute(
+            "SELECT id, asset_id, after_json FROM asset_edit_changes "
+            f"WHERE undo_of IS NULL AND outcome IN ({placeholders}) ORDER BY id DESC",
+            LANDED_OUTCOMES,
+        ).fetchall()
+    applies: dict[str, list[tuple[int, list[dict[str, Any]]]]] = {}
+    for change_id, asset_id, after_json in rows:
+        applies.setdefault(str(asset_id), []).append((int(change_id), json.loads(after_json)))
+    return applies
+
+
+def _changed_since(conn: sqlite3.Connection, mark: ChangeMark) -> set[str]:
+    """The assets a change journaled after the mark is for, or one in flight at the mark, a dry run's aside."""
+    rows = conn.execute(
+        "SELECT DISTINCT asset_id FROM asset_edit_changes WHERE id > ? AND coalesce(outcome, '') <> 'simulated'",
+        (mark.last_id,),
+    ).fetchall()
+    return {str(row[0]) for row in rows} | mark.in_flight
+
+
+def _begin(conn: sqlite3.Connection) -> None:
+    """Start a write transaction at once, so no apply can journal a change between its reads and its writes."""
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+
+
+def add_suspects(config_dir: Path, proposals: list[Proposal], fixed: set[str], mark: ChangeMark) -> AddCounts:
+    """Add a source's proposals to the queue, in one transaction, by the queue's rules (section 14, Suspects).
+
+    A row that is `dismissed` is kept as it is, and so is one whose asset is in `fixed`.
+    So is one whose asset a change journaled since `mark` is for.
+    That closes the gap between the source's read of the asset's edits and this write.
+    A `pending` row takes a proposed turn and its confidence only where it has none, and with them the proposal's
+    source.
+    So a row's confidence always comes from its own source.
+    A proposal's pair link replaces the row's.
+    """
+    counts = AddCounts()
+    stamp = now()
+    with closing(open_state(config_dir)) as conn:
+        _begin(conn)
+        try:
+            blocked = fixed | _changed_since(conn, mark)
+            for proposal in proposals:
+                outcome = _add_one(conn, proposal, blocked, stamp)
+                if outcome == "added":
+                    counts.added += 1
+                elif outcome == "updated":
+                    counts.updated += 1
+                else:
+                    counts.kept += 1
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return counts
+
+
+def _add_one(conn: sqlite3.Connection, proposal: Proposal, blocked: set[str], stamp: str) -> str:
+    """Apply one proposal and say whether its row was added, updated, or kept."""
+    if proposal.asset_id in blocked:
+        return "kept"
+    row = conn.execute(
+        f"SELECT {_SUSPECT_COLUMNS} FROM orientation_suspects WHERE asset_id = ?", (proposal.asset_id,)
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            f"INSERT INTO orientation_suspects ({_SUSPECT_COLUMNS}) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+            (
+                proposal.asset_id,
+                proposal.source,
+                proposal.pair_asset_id,
+                proposal.proposed_turn,
+                proposal.confidence,
+                stamp,
+                stamp,
+            ),
+        )
+        return "added"
+    current = Suspect(*row)
+    if current.status != "pending":
+        return "kept"
+    source, turn, confidence = current.source, current.proposed_turn, current.confidence
+    if turn is None and proposal.proposed_turn is not None:
+        source, turn, confidence = proposal.source, proposal.proposed_turn, proposal.confidence
+    pair = current.pair_asset_id if proposal.pair_asset_id is None else proposal.pair_asset_id
+    if (source, turn, confidence, pair) == (
+        current.source,
+        current.proposed_turn,
+        current.confidence,
+        current.pair_asset_id,
+    ):
+        return "kept"
+    conn.execute(
+        "UPDATE orientation_suspects SET source = ?, proposed_turn = ?, confidence = ?, pair_asset_id = ?, "
+        "updated_at = ? WHERE asset_id = ?",
+        (source, turn, confidence, pair, stamp, proposal.asset_id),
+    )
+    return "updated"
+
+
+def flag_suspect(config_dir: Path, asset_id: str, source: str) -> bool:
+    """Put a workbench flag on the queue and return whether it added the row.
+
+    A new row has no proposal. An existing row returns to `pending` and loses its proposal, keeping its source.
+    A flag is the user's own request, so it changes a dismissed row too, and a fix is read live, so it stays one.
+    """
+    stamp = now()
+    with closing(open_state(config_dir)) as conn, conn:
+        cursor = conn.execute(
+            "UPDATE orientation_suspects SET status = 'pending', proposed_turn = NULL, confidence = NULL, "
+            "updated_at = ? WHERE asset_id = ?",
+            (stamp, asset_id),
+        )
+        if cursor.rowcount:
+            return False
+        conn.execute(
+            f"INSERT INTO orientation_suspects ({_SUSPECT_COLUMNS}) VALUES (?, ?, NULL, NULL, NULL, 'pending', ?, ?)",
+            (asset_id, source, stamp, stamp),
+        )
+        return True
+
+
+def set_suspect_status(
+    config_dir: Path,
+    asset_ids: list[str],
+    status: str,
+    blocked: set[str],
+    partners: Mapping[str, Collection[str]],
+    mark: ChangeMark,
+) -> list[str]:
+    """Set the stored status of each queued asset, in one transaction, and return those it changed, in order.
+
+    An asset in `blocked` is left as it is.
+    So is one that a change journaled since `mark` is for, or one of its `partners`, since its status may be read
+    before that change.
+    """
+    changed: list[str] = []
+    stamp = now()
+    with closing(open_state(config_dir)) as conn:
+        _begin(conn)
+        try:
+            moved = _changed_since(conn, mark)
+            for asset_id in asset_ids:
+                if asset_id in blocked or asset_id in moved or not moved.isdisjoint(partners.get(asset_id, ())):
+                    continue
+                cursor = conn.execute(
+                    "UPDATE orientation_suspects SET status = ?, updated_at = ? WHERE asset_id = ? AND status <> ?",
+                    (status, stamp, asset_id, status),
+                )
+                if cursor.rowcount:
+                    changed.append(asset_id)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return changed

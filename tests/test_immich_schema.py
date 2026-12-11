@@ -177,6 +177,7 @@ def test_the_queries_are_collected() -> None:
         "ORIENTATION_ASSETS_SQL",
         "DUPLICATE_IMAGES_SQL",
         "ASSET_EDITS_SQL",
+        "ASSET_FACE_COUNTS_SQL",
     } <= set(queries())
 
 
@@ -197,7 +198,9 @@ def test_the_orientation_tabs_columns_are_required_and_named_when_missing() -> N
     ]
 
 
-@pytest.mark.parametrize("name", ["ORIENTATION_ASSETS_SQL", "DUPLICATE_IMAGES_SQL", "ASSET_EDITS_SQL"])
+@pytest.mark.parametrize(
+    "name", ["ORIENTATION_ASSETS_SQL", "DUPLICATE_IMAGES_SQL", "ASSET_EDITS_SQL", "ASSET_FACE_COUNTS_SQL"]
+)
 def test_each_orientation_query_is_scoped_to_one_owner(name: str) -> None:
     query: str = getattr(immich_schema, name)
     assert query.count('asset."ownerId" = %s') == 1
