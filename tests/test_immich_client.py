@@ -1,6 +1,12 @@
+import json
+import uuid
+from typing import Any
+
 import httpx
 import pytest
+from stub_immich import KeyRecord, StubAsset, StubImmich
 
+from immich_people_merge.fingerprint import edits_fingerprint
 from immich_people_merge.immich_client import ImmichClient, ImmichError
 
 
@@ -119,3 +125,217 @@ def test_writes_get_a_long_read_timeout_and_reads_keep_the_short_one() -> None:
         ("POST", "/api/people/merge"): 300.0,
         ("PUT", f"/api/faces/{person}"): 300.0,
     }
+
+
+ASSET, OTHER, FOREIGN = (str(uuid.UUID(int=n, version=4)) for n in (11, 12, 13))
+EDIT_PERMISSIONS = ["asset.edit.get", "asset.edit.create", "asset.edit.delete", "job.create", "asset.read"]
+CROP = {"action": "crop", "parameters": {"x": 10, "y": 20, "width": 300, "height": 200}}
+ROTATE = {"action": "rotate", "parameters": {"angle": 90}}
+MIRROR = {"action": "mirror", "parameters": {"axis": "horizontal"}}
+
+
+def stub_with_assets(version: tuple[int, int, int], permissions: list[str] | None = None) -> StubImmich:
+    stub = StubImmich(version=version)
+    stub.keys["key-value"] = KeyRecord(EDIT_PERMISSIONS if permissions is None else permissions, admin=False)
+    stub.assets = {ASSET: StubAsset(), OTHER: StubAsset(), FOREIGN: StubAsset(owned=False)}
+    return stub
+
+
+def client_over(stub: StubImmich) -> ImmichClient:
+    return ImmichClient("http://immich-server.example.invalid:2283", "key-value", transport=stub.transport())
+
+
+BOTH_VERSIONS = pytest.mark.parametrize("version", [(3, 4, 2), (4, 0, 0)])
+
+
+@BOTH_VERSIONS
+def test_edits_are_replaced_read_back_and_cleared(version: tuple[int, int, int]) -> None:
+    stub = stub_with_assets(version)
+    client = client_over(stub)
+    assert client.asset_edits(ASSET) == []
+    stored = client.replace_asset_edits(ASSET, [CROP, ROTATE, MIRROR])
+    assert [(edit["action"], edit["parameters"]) for edit in stored] == [
+        (CROP["action"], CROP["parameters"]),
+        (ROTATE["action"], ROTATE["parameters"]),
+        (MIRROR["action"], MIRROR["parameters"]),
+    ]
+    assert len({edit["id"] for edit in stored}) == 3
+    read = client.asset_edits(ASSET)
+    assert read == stored
+    assert edits_fingerprint(read) == edits_fingerprint([CROP, ROTATE, MIRROR])
+    client.delete_asset_edits(ASSET)
+    assert client.asset_edits(ASSET) == []
+    assert stub.assets[OTHER].edits == []
+
+
+def test_a_replace_sends_each_edit_as_its_action_and_parameters_only() -> None:
+    stub = stub_with_assets((3, 4, 2))
+    client = client_over(stub)
+    first = client.replace_asset_edits(ASSET, [ROTATE])
+    client.replace_asset_edits(ASSET, [*first, MIRROR])
+    put = [request for request in stub.requests if request.method == "PUT"][-1]
+    assert json.loads(put.content) == {"edits": [ROTATE, MIRROR]}
+    assert put.extensions["timeout"]["read"] == 300.0
+
+
+def test_an_empty_replace_is_refused_before_anything_is_sent() -> None:
+    stub = stub_with_assets((3, 4, 2))
+    with pytest.raises(ValueError, match="delete_asset_edits"):
+        client_over(stub).replace_asset_edits(ASSET, [])
+    assert stub.requests == []
+
+
+@pytest.mark.parametrize(
+    ("edits", "reason"),
+    [
+        ([ROTATE, CROP], "Crop action must be the first edit action"),
+        ([ROTATE, {"action": "rotate", "parameters": {"angle": 180}}], "Duplicate edit actions are not allowed"),
+        ([MIRROR, MIRROR], "Duplicate edit actions are not allowed"),
+        ([{"action": "rotate", "parameters": {"angle": 45}}], "Validation failed"),
+        ([{"action": "crop", "parameters": {"x": 3900, "y": 0, "width": 200, "height": 10}}], "out of bounds"),
+    ],
+)
+def test_immich_refuses_an_invalid_edit_list(edits: list[dict[str, Any]], reason: str) -> None:
+    stub = stub_with_assets((3, 4, 2))
+    with pytest.raises(ImmichError, match=reason) as caught:
+        client_over(stub).replace_asset_edits(ASSET, edits)
+    assert caught.value.status == 400
+    assert stub.assets[ASSET].edits == []
+
+
+def test_two_mirrors_on_different_axes_are_allowed() -> None:
+    other_axis = {"action": "mirror", "parameters": {"axis": "vertical"}}
+    stored = client_over(stub_with_assets((3, 4, 2))).replace_asset_edits(ASSET, [MIRROR, other_axis])
+    assert [edit["parameters"]["axis"] for edit in stored] == ["horizontal", "vertical"]
+
+
+@pytest.mark.parametrize(
+    ("asset", "reason"),
+    [
+        (StubAsset(refusal="Only images can be edited"), "Only images can be edited"),
+        (StubAsset(size=None), "Asset dimensions are not available for editing"),
+        (StubAsset(owned=False), "no asset.edit.create access"),
+    ],
+)
+def test_immich_refuses_an_edit_to_an_asset_it_cannot_edit(asset: StubAsset, reason: str) -> None:
+    stub = stub_with_assets((3, 4, 2))
+    stub.assets[ASSET] = asset
+    with pytest.raises(ImmichError, match=reason):
+        client_over(stub).replace_asset_edits(ASSET, [ROTATE])
+
+
+def test_another_users_asset_is_refused_on_every_edit_route() -> None:
+    client = client_over(stub_with_assets((3, 4, 2)))
+    with pytest.raises(ImmichError, match=r"no asset\.read access"):
+        client.asset_edits(FOREIGN)
+    with pytest.raises(ImmichError, match=r"no asset\.edit\.delete access"):
+        client.delete_asset_edits(FOREIGN)
+
+
+@pytest.mark.parametrize(
+    ("call", "permission"),
+    [
+        (lambda client: client.asset_edits(ASSET), "asset.edit.get"),
+        (lambda client: client.replace_asset_edits(ASSET, [ROTATE]), "asset.edit.create"),
+        (lambda client: client.delete_asset_edits(ASSET), "asset.edit.delete"),
+        (lambda client: client.refresh_faces([ASSET]), "job.create"),
+        (lambda client: client.smart_search("a sideways photo", 10), "asset.read"),
+    ],
+)
+def test_each_call_needs_its_permission(call: Any, permission: str) -> None:
+    stub = stub_with_assets((3, 4, 2), [item for item in EDIT_PERMISSIONS if item != permission])
+    with pytest.raises(ImmichError, match=f"HTTP 403\\): Missing required permission: {permission}"):
+        call(client_over(stub))
+
+
+def test_an_edit_answer_of_the_wrong_shape_is_refused() -> None:
+    bodies: list[object] = [
+        {"assetId": ASSET},
+        {"edits": [3]},
+        {"edits": [{"id": "e", "action": "rotate"}]},
+        {"edits": [{"id": 1, "action": "rotate", "parameters": {"angle": 90}}]},
+    ]
+    for body in bodies:
+        client = client_for(httpx.MockTransport(lambda _r, body=body: httpx.Response(200, json=body)))
+        with pytest.raises(ImmichError, match="unexpected body"):
+            client.asset_edits(ASSET)
+
+
+def test_an_asset_id_that_is_not_a_uuid_is_refused_before_anything_is_sent() -> None:
+    stub = stub_with_assets((3, 4, 2))
+    client = client_over(stub)
+    for call in (
+        lambda: client.asset_edits("../server/version"),
+        lambda: client.replace_asset_edits("nope", [ROTATE]),
+        lambda: client.delete_asset_edits("nope"),
+        lambda: client.refresh_faces([ASSET, "nope"]),
+    ):
+        with pytest.raises(ValueError, match="asset id is not a UUID"):
+            call()
+    assert stub.requests == []
+
+
+def test_a_delete_that_answers_200_is_not_taken_as_done() -> None:
+    client = client_for(httpx.MockTransport(lambda _r: httpx.Response(200, json={})))
+    with pytest.raises(ImmichError, match="HTTP 200"):
+        client.delete_asset_edits(ASSET)
+
+
+@BOTH_VERSIONS
+def test_refresh_faces_queues_the_detection_job(version: tuple[int, int, int]) -> None:
+    stub = stub_with_assets(version)
+    client_over(stub).refresh_faces([ASSET, OTHER])
+    assert stub.asset_jobs == [{"assetIds": [ASSET, OTHER], "name": "refresh-faces"}]
+
+
+def test_refresh_faces_is_refused_where_any_asset_is_not_the_owners() -> None:
+    stub = stub_with_assets((3, 4, 2))
+    with pytest.raises(ImmichError, match=r"no asset\.update access"):
+        client_over(stub).refresh_faces([ASSET, FOREIGN])
+    assert stub.asset_jobs == []
+
+
+@BOTH_VERSIONS
+def test_smart_search_sends_the_current_shape_and_answers_ids_best_first(version: tuple[int, int, int]) -> None:
+    stub = stub_with_assets(version)
+    stub.smart_results = [OTHER, ASSET, FOREIGN]
+    client = client_over(stub)
+    assert client.smart_search("a sideways photo", 2) == [OTHER, ASSET]
+    assert client.smart_search("a sideways photo", 1000, {"type": {"eq": "IMAGE"}}) == [OTHER, ASSET, FOREIGN]
+    sent = [json.loads(request.content) for request in stub.requests]
+    assert sent == [
+        {"query": "a sideways photo", "size": 2, "filter": {}},
+        {"query": "a sideways photo", "size": 1000, "filter": {"type": {"eq": "IMAGE"}}},
+    ]
+
+
+def test_smart_search_names_immichs_reason_where_it_is_off() -> None:
+    stub = stub_with_assets((3, 4, 2))
+    stub.smart_search_enabled = False
+    with pytest.raises(ImmichError, match="HTTP 400 for /api/search/smart: Smart search is not enabled") as caught:
+        client_over(stub).smart_search("a sideways photo", 10)
+    assert caught.value.status == 400
+
+
+@pytest.mark.parametrize("size", [0, 1001])
+def test_smart_search_refuses_a_size_immich_would_refuse(size: int) -> None:
+    stub = stub_with_assets((3, 4, 2))
+    with pytest.raises(ValueError, match="size must be 1 to 1000"):
+        client_over(stub).smart_search("a sideways photo", size)
+    assert stub.requests == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"albums": {}},
+        {"assets": []},
+        {"assets": {"items": {}}},
+        {"assets": {"items": [3]}},
+        {"assets": {"items": [{"id": 5}]}},
+    ],
+)
+def test_a_smart_search_answer_of_the_wrong_shape_is_refused(body: object) -> None:
+    client = client_for(httpx.MockTransport(lambda _r: httpx.Response(200, json=body)))
+    with pytest.raises(ImmichError, match="unexpected body"):
+        client.smart_search("a sideways photo", 10)

@@ -425,7 +425,7 @@ def test_lookup_admin_lock_and_source_edges(tmp_path: Path) -> None:
 
 
 def test_apply_refuses_the_current_value(tmp_path: Path) -> None:
-    from immich_people_merge.face_settings import fingerprint
+    from immich_people_merge.fingerprint import fingerprint
 
     stub = make_stub()
     client = make_app(tmp_path, stub)[0]

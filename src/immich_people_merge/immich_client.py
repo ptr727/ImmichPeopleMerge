@@ -12,6 +12,8 @@ import httpx
 READ_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 WRITE_TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=300.0)
 IMAGE_SIZES = ("thumbnail", "preview", "fullsize")
+# Immich takes a smart search size of 1 to 1000.
+SMART_SEARCH_MAX = 1000
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 MAX_REDIRECTS = 3
 
@@ -77,13 +79,19 @@ class ImmichClient:
         """Release the connection pool."""
         self._http.close()
 
-    def _request(self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT) -> Any:
+    def _send(
+        self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT, expected: int = 200
+    ) -> httpx.Response:
         try:
             # The httpx library sends no body for json=None.
             response = self._http.request(method, path, json=body, timeout=timeout)
         except httpx.HTTPError as error:
             raise ImmichError(f"Immich is unreachable: {type(error).__name__}") from error
-        _raise_for_status(response, path)
+        _raise_for_status(response, path, expected=expected)
+        return response
+
+    def _request(self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT) -> Any:
+        response = self._send(method, path, body, timeout)
         try:
             return response.json()
         except ValueError as error:
@@ -242,10 +250,84 @@ class ImmichClient:
         """Return each queue's name and statistics; needs queue.read on an admin's key."""
         return self._list("/api/queues")
 
+    def asset_edits(self, asset_id: str) -> list[dict[str, Any]]:
+        """Return an asset's edits, each `{id, action, parameters}`, in Immich's sequence order.
 
-def _raise_for_status(response: httpx.Response, path: str, *, read: bool = False) -> None:
-    """Raise the readable error for any status but 200; a streamed body is read first so its reason is known."""
-    if response.status_code == 200:
+        It needs asset.edit.get, and Immich answers it only for the key owner's own asset.
+        """
+        path = f"/api/assets/{check_uuid(asset_id, 'asset id')}/edits"
+        return _edit_list(self._object("GET", path), path)
+
+    def replace_asset_edits(self, asset_id: str, edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Replace an asset's whole edit list in one write and return the list Immich stored, as asset_edits does.
+
+        Each edit is sent as its action and parameters only, in the order given.
+        Immich refuses an empty list, so clearing every edit is delete_asset_edits.
+        It needs asset.edit.create.
+        """
+        if not edits:
+            raise ValueError("An empty edit list is sent as delete_asset_edits")
+        path = f"/api/assets/{check_uuid(asset_id, 'asset id')}/edits"
+        body = {"edits": [{"action": edit["action"], "parameters": edit["parameters"]} for edit in edits]}
+        return _edit_list(self._object("PUT", path, body, WRITE_TIMEOUT), path)
+
+    def delete_asset_edits(self, asset_id: str) -> None:
+        """Remove every edit of an asset; it needs asset.edit.delete, and Immich answers 204."""
+        self._send("DELETE", f"/api/assets/{check_uuid(asset_id, 'asset id')}/edits", None, WRITE_TIMEOUT, 204)
+
+    def refresh_faces(self, asset_ids: list[str]) -> None:
+        """Queue face detection again for each asset; it needs job.create and asset.update, and Immich answers 204."""
+        body = {"assetIds": [check_uuid(asset_id, "asset id") for asset_id in asset_ids], "name": "refresh-faces"}
+        self._send("POST", "/api/assets/jobs", body, WRITE_TIMEOUT, 204)
+
+    def smart_search(self, query: str, size: int, search_filter: dict[str, Any] | None = None) -> list[str]:
+        """Return the ids of the assets a smart search ranks first, best first, at most `size` of them.
+
+        It sends only the body shape Immich has not deprecated, in one request with no paging.
+        That shape pages on 3.4.2 not at all.
+        It needs asset.read, and Immich answers 400 where smart search or machine learning is off.
+        The answer can hold a partner's assets, so a caller confirms each id it keeps.
+        """
+        if not 1 <= size <= SMART_SEARCH_MAX:
+            raise ValueError(f"size must be 1 to {SMART_SEARCH_MAX}")
+        # A filter, even an empty one, is what selects the shape Immich has not deprecated.
+        body = {"query": query, "size": size, "filter": search_filter or {}}
+        path = "/api/search/smart"
+        # The query's embedding comes from Immich's machine learning service, which can take a while to start.
+        result = self._object("POST", path, body, WRITE_TIMEOUT)
+        assets = result.get("assets")
+        items = cast("dict[str, Any]", assets).get("items") if isinstance(assets, dict) else None
+        if not isinstance(items, list):
+            raise ImmichError(f"Immich returned an unexpected body for {path}")
+        ids: list[str] = []
+        for item in cast("list[object]", items):
+            asset_id = cast("dict[str, Any]", item).get("id") if isinstance(item, dict) else None
+            if not isinstance(asset_id, str):
+                raise ImmichError(f"Immich returned an unexpected body for {path}")
+            ids.append(asset_id)
+        return ids
+
+
+def _edit_list(body: dict[str, Any], path: str) -> list[dict[str, Any]]:
+    """The edits of an edits route answer, in the order Immich gave them, or the unexpected-body error."""
+    raw = body.get("edits")
+    if not isinstance(raw, list):
+        raise ImmichError(f"Immich returned an unexpected body for {path}")
+    edits: list[dict[str, Any]] = []
+    for item in cast("list[object]", raw):
+        if not isinstance(item, dict):
+            raise ImmichError(f"Immich returned an unexpected body for {path}")
+        edit = cast("dict[str, Any]", item)
+        edit_id, action, parameters = edit.get("id"), edit.get("action"), edit.get("parameters")
+        if not isinstance(edit_id, str) or not isinstance(action, str) or not isinstance(parameters, dict):
+            raise ImmichError(f"Immich returned an unexpected body for {path}")
+        edits.append({"id": edit_id, "action": action, "parameters": cast("dict[str, Any]", parameters)})
+    return edits
+
+
+def _raise_for_status(response: httpx.Response, path: str, *, read: bool = False, expected: int = 200) -> None:
+    """Raise the readable error for any status but the expected one; a streamed body is read first for its reason."""
+    if response.status_code == expected:
         return
     if read:
         try:

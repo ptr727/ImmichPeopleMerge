@@ -3,6 +3,7 @@
 The shapes follow Immich's source at v3.4.2 and v4.0.0-rc.0. Admin config routes need an admin key with
 adminConfig.read or adminConfig.update, and PUT takes the full object. 4.0 adds /admin/config/fields and refuses a
 change to a locked field. 3.4.2 refuses every PUT while a config file is in use.
+The asset edit, asset job, and smart search routes follow v3.4.2 and v4.0.0-rc.1, which agree on them.
 """
 
 import copy
@@ -11,6 +12,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -38,6 +40,18 @@ THUMBNAIL_EDGES = {"thumbnail": 250, "preview": 1440}
 IMAGE_TYPE = "image/jpeg"
 _ASSET_ROUTE = re.compile(r"/api/assets/([^/]+)/(thumbnail|original)")
 _FACE_ROUTE = re.compile(r"/api/faces/([^/]+)")
+_EDITS_ROUTE = re.compile(r"/api/assets/([^/]+)/edits")
+_EDIT_PARAMETERS: dict[str, dict[str, Callable[[object], bool]]] = {
+    "crop": {
+        "x": lambda value: _is_int(value) and cast("int", value) >= 0,
+        "y": lambda value: _is_int(value) and cast("int", value) >= 0,
+        "width": lambda value: _is_int(value) and cast("int", value) >= 1,
+        "height": lambda value: _is_int(value) and cast("int", value) >= 1,
+    },
+    "rotate": {"angle": lambda value: _is_int(value) and value in (0, 90, 180, 270)},
+    "mirror": {"axis": lambda value: value in ("horizontal", "vertical")},
+}
+ASSET_JOB_NAMES = ("refresh-faces", "refresh-metadata", "regenerate-thumbnail", "transcode-video")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "machineLearning": {
@@ -68,6 +82,22 @@ class KeyRecord:
     permissions: list[str]
     admin: bool = True
     preferences: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PREFERENCES))
+
+
+@dataclass
+class StubAsset:
+    """One asset behind the edit and asset job routes.
+
+    `size` is its recorded width and height, or None where Immich has not recorded them.
+    `refusal` is the reason Immich refuses an edit write to it, as for a video, a live photo, a panorama, a GIF, or
+    an SVG.
+    An asset that is not `owned` belongs to another user, whom the key's owner shares nothing with.
+    """
+
+    edits: list[dict[str, Any]] = field(default_factory=lambda: [])
+    size: tuple[int, int] | None = (4000, 3000)
+    refusal: str | None = None
+    owned: bool = True
 
 
 @dataclass
@@ -229,6 +259,13 @@ class StubImmich:
     merge_calls: list[tuple[float, float, list[str]]] = field(default_factory=list[tuple[float, float, list[str]]])
     # Asset ids whose image routes answer HTTP 500.
     image_fail_ids: set[str] = field(default_factory=set[str])
+    # The assets behind the edit and asset job routes, by id.
+    assets: dict[str, StubAsset] = field(default_factory=dict[str, StubAsset])
+    # Each asset job request answered, as its body.
+    asset_jobs: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    # Whether smart search is on, and the asset ids a smart search ranks, best first.
+    smart_search_enabled: bool = True
+    smart_results: list[str] = field(default_factory=list[str])
     lock: threading.Lock = field(default_factory=threading.Lock)
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
@@ -279,6 +316,9 @@ class StubImmich:
             )
         if request.url.path in self.fail_routes:
             return _error(500, "Internal server error")
+        asset_response = self._asset_route(request, record)
+        if asset_response is not None:
+            return asset_response
         library_response = self._library_route(request, record)
         if library_response is not None:
             return library_response
@@ -298,6 +338,122 @@ class StubImmich:
         if self.drop_put_answer:
             raise httpx.ReadTimeout("stub dropped the answer", request=request)
         return response
+
+    def _asset_route(self, request: httpx.Request, record: KeyRecord) -> httpx.Response | None:
+        """The edit, asset job, and smart search routes, or None for a request that is not one of them."""
+        path, method = request.url.path, request.method
+        if (method, path) == ("POST", "/api/assets/jobs"):
+            return self._perm(record, "job.create", lambda: self._asset_job(request))
+        if (method, path) == ("POST", "/api/search/smart"):
+            return self._perm(record, "asset.read", lambda: self._smart_search(request))
+        edits_route = _EDITS_ROUTE.fullmatch(path)
+        if edits_route is None:
+            return None
+        asset_id = edits_route[1]
+        if method == "GET":
+            return self._perm(record, "asset.edit.get", lambda: self._get_edits(asset_id))
+        if method == "PUT":
+            return self._perm(record, "asset.edit.create", lambda: self._put_edits(asset_id, request))
+        if method == "DELETE":
+            return self._perm(record, "asset.edit.delete", lambda: self._delete_edits(asset_id))
+        return None
+
+    def _owned_asset(self, asset_id: str) -> StubAsset | None:
+        asset = self.assets.get(asset_id)
+        return asset if asset is not None and asset.owned else None
+
+    def _get_edits(self, asset_id: str) -> httpx.Response:
+        with self.lock:
+            asset = self._owned_asset(asset_id)
+            if asset is None:
+                return _error(400, "Not found or no asset.read access")
+            return _ok({"assetId": asset_id, "edits": asset.edits})
+
+    def _put_edits(self, asset_id: str, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        raw = body.get("edits") if isinstance(body, dict) else None
+        if not isinstance(raw, list) or not raw or not all(_valid_edit(item) for item in cast("list[object]", raw)):
+            return _error(400, "Validation failed")
+        edits = cast("list[dict[str, Any]]", raw)
+        # Two mirrors are allowed only on different axes, and every other action only once.
+        keys = [
+            f"mirror-{edit['parameters']['axis']}" if edit["action"] == "mirror" else edit["action"] for edit in edits
+        ]
+        if len(set(keys)) != len(keys):
+            return _error(400, "Duplicate edit actions are not allowed")
+        with self.lock:
+            asset = self._owned_asset(asset_id)
+            if asset is None:
+                return _error(400, "Not found or no asset.edit.create access")
+            if asset.refusal is not None:
+                return _error(400, asset.refusal)
+            if asset.size is None:
+                return _error(400, "Asset dimensions are not available for editing")
+            crop = next((edit for edit in edits if edit["action"] == "crop"), None)
+            if crop is not None:
+                if edits[0]["action"] != "crop":
+                    return _error(400, "Crop action must be the first edit action")
+                box = crop["parameters"]
+                if box["x"] + box["width"] > asset.size[0] or box["y"] + box["height"] > asset.size[1]:
+                    return _error(400, "Crop parameters are out of bounds")
+            # Immich replaces the whole list in one transaction, so every stored edit gets a new id.
+            # Immich's validation drops a parameter its action does not take.
+            asset.edits = [
+                {
+                    "id": str(uuid.uuid4()),
+                    "action": edit["action"],
+                    "parameters": {key: edit["parameters"][key] for key in _EDIT_PARAMETERS[edit["action"]]},
+                }
+                for edit in edits
+            ]
+            return _ok({"assetId": asset_id, "edits": asset.edits})
+
+    def _delete_edits(self, asset_id: str) -> httpx.Response:
+        with self.lock:
+            asset = self._owned_asset(asset_id)
+            if asset is None:
+                return _error(400, "Not found or no asset.edit.delete access")
+            asset.edits = []
+            return httpx.Response(204)
+
+    def _asset_job(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if not isinstance(body, dict):
+            return _error(400, "Validation failed")
+        job = cast("dict[str, Any]", body)
+        ids, name = job.get("assetIds"), job.get("name")
+        if not isinstance(ids, list) or not all(_is_uuid(item) for item in cast("list[object]", ids)):
+            return _error(400, "Validation failed")
+        if name not in ASSET_JOB_NAMES:
+            return _error(400, "Validation failed")
+        with self.lock:
+            # Immich queues a job only once the key's owner owns every asset, which asset.update access means.
+            if any(self._owned_asset(asset_id) is None for asset_id in cast("list[str]", ids)):
+                return _error(400, "Not found or no asset.update access")
+            self.asset_jobs.append({"assetIds": list(cast("list[str]", ids)), "name": name})
+        return httpx.Response(204)
+
+    def _smart_search(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if not isinstance(body, dict):
+            return _error(400, "Validation failed")
+        search = cast("dict[str, Any]", body)
+        size = search.get("size", 100)
+        if not _is_int(size) or not 1 <= cast("int", size) <= 1000:
+            return _error(400, "Validation failed")
+        if not self.smart_search_enabled:
+            return _error(400, "Smart search is not enabled")
+        items = [{"id": asset_id, "type": "IMAGE"} for asset_id in self.smart_results[: cast("int", size)]]
+        assets: dict[str, Any] = {
+            "total": len(items),
+            "count": len(items),
+            "items": items,
+            "facets": [],
+            "nextPage": None,
+            "nextCursor": None,
+        }
+        albums = {"total": 0, "count": 0, "items": [], "facets": []}
+        return _ok({"albums": albums, "assets": assets})
 
     def _library_route(self, request: httpx.Request, record: KeyRecord) -> httpx.Response | None:
         """The routes over the library, or None for a request that is not one of them."""
@@ -499,6 +655,31 @@ class StubImmich:
         for key, value in _flatten(cast("dict[str, Any]", body)).items():
             _set(record.preferences, key, value)
         return _ok(record.preferences)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_uuid(value: object) -> bool:
+    try:
+        uuid.UUID(cast("str", value))
+    except ValueError, AttributeError, TypeError:
+        return False
+    return True
+
+
+def _valid_edit(item: object) -> bool:
+    """Whether one edit of a PUT body names a known action with exactly that action's valid parameters."""
+    if not isinstance(item, dict):
+        return False
+    edit = cast("dict[str, Any]", item)
+    action, parameters = edit.get("action"), edit.get("parameters")
+    checks = _EDIT_PARAMETERS.get(action) if isinstance(action, str) else None
+    if checks is None or not isinstance(parameters, dict):
+        return False
+    values = cast("dict[str, object]", parameters)
+    return all(key in values and check(values[key]) for key, check in checks.items())
 
 
 def _set(document: dict[str, Any], dotted: str, value: object) -> None:
