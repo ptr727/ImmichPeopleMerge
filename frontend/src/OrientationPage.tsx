@@ -42,7 +42,7 @@ export const SEARCH_LIMIT_MAX = 1000;
 export const SEARCH_LIMIT_DEFAULT = 100;
 
 // Everything the tab remembers lives in the app, so it survives a visit to another tab.
-// The picked and accepted turns are held here and nowhere else, so a reload of the page drops them; nothing was sent.
+// The picked and accepted turns are held here and nowhere else, so a reload of the page drops them, and nothing was sent.
 export interface OrientationSession {
   query: SuspectQuery;
   setQuery: (patch: Partial<SuspectQuery>) => void;
@@ -105,6 +105,8 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
   const inflight = useRef(new Set<number>());
   // Set while every loaded page is read again, when a page read on its own would mix two reads.
   const rereading = useRef(false);
+  // The pages the grid last asked for, so a read again covers the pages near the view rather than every page ever loaded.
+  const asked = useRef<{ low: number; high: number } | null>(null);
   const abort = useRef<AbortController | null>(null);
   const latest = useRef({ key, version, query });
   const loaded = useRef<Listing>(state);
@@ -175,7 +177,12 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
     inflight.current = new Set();
     rereading.current = false;
     const { key: forKey, version: forVersion, query: forQuery } = latest.current;
-    const held = loaded.current.key === forKey ? [...loaded.current.pages.keys()].filter((page) => page > 0) : [];
+    if (loaded.current.key !== forKey) asked.current = null;
+    const near = asked.current;
+    const held =
+      loaded.current.key === forKey
+        ? [...loaded.current.pages.keys()].filter((page) => page > 0 && (near === null || (page >= near.low - 1 && page <= near.high + 1)))
+        : [];
     if (held.length === 0) fetchPage(0, forKey, forVersion, forQuery, controller.signal);
     else readAll([0, ...held.sort((a, b) => a - b)], forKey, forVersion, forQuery, controller.signal);
     return () => controller.abort();
@@ -188,7 +195,9 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
       const controller = abort.current;
       if (total === null || controller === null || rereading.current) return;
       const { key: forKey, version: forVersion, query: forQuery } = latest.current;
-      for (const page of missingPages(pagesForRange(first, last, total, ahead, SUSPECTS_PAGE), pages, inflight.current)) {
+      const wanted = pagesForRange(first, last, total, ahead, SUSPECTS_PAGE);
+      if (wanted.length > 0) asked.current = { low: wanted[0], high: wanted[wanted.length - 1] };
+      for (const page of missingPages(wanted, pages, inflight.current)) {
         fetchPage(page, forKey, forVersion, forQuery, controller.signal);
       }
     },
@@ -223,7 +232,8 @@ export function importNote(result: ImportResult): string {
   return `Import: ${queueChange(result)}, ${plural(result.rejected.length, "row", "rows")} rejected.`;
 }
 
-// Shown rows of an import's rejections; the count above them says how many there are in all.
+// Shown rows of an import's rejections.
+// The count above them says how many there are in all.
 const REJECTED_SHOWN = 200;
 
 type Running = { label: string; controller: AbortController } | null;
@@ -643,14 +653,14 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
         return;
       }
       const id = suspect.asset_id;
-      // The read that refresh() below starts, which shows the answered status.
-      const until = versionRef.current + 1;
       busyRef.current = new Set(busyRef.current).add(id);
       setBusyIds((previous) => new Set(previous).add(id));
       setNote(null);
       postJson<StatusChange>(`/api/orientation/${restoring ? "restore" : "dismiss"}`, { asset_ids: [id] })
         .then(
           (result) => {
+            // The read that refresh() below starts, the first one to show the answered status.
+            const until = versionRef.current + 1;
             if (result.changed.includes(id)) {
               patch(id, restoring ? "pending" : "dismissed");
               setReview((previous) => drop(previous, [id]));
@@ -782,7 +792,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
         )}
         {listing.error !== null && total !== null && (
           <p role="alert" data-testid="suspects-error" className="text-sm text-bad-fg">
-            The suspects could not be read again, so the grid shows the last read: {listing.error}
+            Some suspects could not be read ({listing.error}), so the grid may show an earlier read or empty places. Refresh to try again.
           </p>
         )}
       </div>

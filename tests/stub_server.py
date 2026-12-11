@@ -144,7 +144,8 @@ class OrientationPhoto:
     edits: tuple[dict[str, Any], ...] = ()
     duplicate_id: str | None = None
     kind: str = "IMAGE"
-    # The row the queue holds at startup, as its source, proposed turn, confidence, and pair; None is not queued.
+    # The row the queue holds at startup, as its source, proposed turn, confidence, and pair.
+    # None is not queued.
     queued: tuple[str, int | None, float | None, int | None] | None = None
     dismissed: bool = False
     # A landed fix of `edits`, journaled as an apply would journal it.
@@ -189,7 +190,8 @@ ORIENTATION_PHOTOS = (
     OrientationPhoto(14, 90),
     OrientationPhoto(15, 0, kind="VIDEO"),
 )
-# The ids the stub's smart search ranks, best first; one of them is already queued.
+# The ids the stub's smart search ranks, best first.
+# One of them is already queued.
 ORIENTATION_SMART_RESULTS = (12, 13, 15, 4)
 
 

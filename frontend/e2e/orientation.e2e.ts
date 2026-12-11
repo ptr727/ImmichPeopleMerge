@@ -64,7 +64,8 @@ test.describe("Orientation tab", () => {
     await expect(suspectCard(page, 7)).toBeVisible();
     await expect(suspectCard(page, 7).getByRole("button", { name: "Restore" })).toBeEnabled();
 
-    // Photo 8 has a fix, so it shows fixed, and its pair partner, photo 9, shows partner fixed; neither takes a turn.
+    // Photo 8 has a fix, so it shows fixed, and its pair partner, photo 9, shows partner fixed.
+    // Neither takes a turn.
     await filter(page, "Status", /^Fixed/);
     await expect(suspectCard(page, 8).getByTestId("suspect-status")).toHaveText("Fixed");
     await filter(page, "Status", /^Partner fixed/);

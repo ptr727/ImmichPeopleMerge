@@ -82,7 +82,8 @@ export function pick(review: Review, suspect: Suspect, angle: 0 | Turn): Review 
   return new Map(review).set(suspect.asset_id, { suspect, turn: angle, accepted: false });
 }
 
-// Accepts the picked turn, or un-accepts an accepted one; a card with no turn picked cannot be accepted.
+// Accepts the picked turn, or un-accepts an accepted one.
+// A card with no turn picked cannot be accepted.
 export function toggleAccept(review: Review, suspect: Suspect): Review {
   const entry = review.get(suspect.asset_id);
   if (entry === undefined || !canTurn(suspect)) return review;

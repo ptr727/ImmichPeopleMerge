@@ -71,22 +71,22 @@ function serve(queue: Suspect[]): Server {
     }),
   );
   const answerRead = (parsed: URL) => {
-      if (server.failReads !== null) return Promise.resolve({ ok: false, status: 502, text: () => Promise.resolve(JSON.stringify({ detail: server.failReads })) });
-      const status = parsed.searchParams.get("status");
-      const source = parsed.searchParams.get("source");
-      const chosen = server.queue.filter((item) => (status === null || item.status === status) && (source === null || item.source === source));
-      const offset = Number(parsed.searchParams.get("offset"));
-      const limit = Number(parsed.searchParams.get("limit"));
-      const count = <K extends string>(names: K[], of: (item: Suspect) => K) =>
-        Object.fromEntries(names.map((name) => [name, server.queue.filter((item) => of(item) === name).length]));
-      return answer({
-        total: chosen.length,
-        counts: {
-          source: count<SuspectSource>(["duplicates", "import", "search", "flag"], (item) => item.source),
-          status: count<SuspectStatus>(["pending", "dismissed", "fixed", "partner fixed"], (item) => item.status),
-        },
-        suspects: chosen.slice(offset, offset + limit),
-      });
+    if (server.failReads !== null) return Promise.resolve({ ok: false, status: 502, text: () => Promise.resolve(JSON.stringify({ detail: server.failReads })) });
+    const status = parsed.searchParams.get("status");
+    const source = parsed.searchParams.get("source");
+    const chosen = server.queue.filter((item) => (status === null || item.status === status) && (source === null || item.source === source));
+    const offset = Number(parsed.searchParams.get("offset"));
+    const limit = Number(parsed.searchParams.get("limit"));
+    const count = <K extends string>(names: K[], of: (item: Suspect) => K) =>
+      Object.fromEntries(names.map((name) => [name, server.queue.filter((item) => of(item) === name).length]));
+    return answer({
+      total: chosen.length,
+      counts: {
+        source: count<SuspectSource>(["duplicates", "import", "search", "flag"], (item) => item.source),
+        status: count<SuspectStatus>(["pending", "dismissed", "fixed", "partner fixed"], (item) => item.status),
+      },
+      suspects: chosen.slice(offset, offset + limit),
+    });
   };
   return server;
 }
@@ -172,6 +172,22 @@ describe("useSuspects", () => {
     expect(result.current.total).toBe(149);
     expect(suspectAt(result.current.pages, 99)?.asset_id).toBe(suspect(101).asset_id);
     expect(suspectAt(result.current.pages, 100)?.asset_id).toBe(suspect(102).asset_id);
+  });
+});
+
+describe("useSuspects reading again", () => {
+  it("reads again only the pages near the ones the grid last asked for", async () => {
+    const server = serve(Array.from({ length: 350 }, (_, n) => suspect(n + 1)));
+    const { result, rerender } = renderHook(({ version }) => useSuspects(DEFAULT_SUSPECT_QUERY, version), { initialProps: { version: 0 } });
+    await waitFor(() => expect(result.current.total).toBe(350));
+    act(() => result.current.ensure(0, 349));
+    await waitFor(() => expect(result.current.pages.size).toBe(4));
+    act(() => result.current.ensure(0, 10));
+    server.gets = [];
+    rerender({ version: 1 });
+    await waitFor(() => expect(result.current.readVersion).toBe(1));
+    expect(server.gets.map((url) => url.searchParams.get("offset")).sort()).toEqual(["0", "100"]);
+    expect([...result.current.pages.keys()].sort()).toEqual([0, 1]);
   });
 });
 
@@ -283,7 +299,7 @@ describe("OrientationPage", () => {
     await waitFor(() => expect(card(1)).toBeTruthy());
     server.failReads = "Immich did not answer";
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toBe("The suspects could not be read again, so the grid shows the last read: Immich did not answer"));
+    await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toBe("Some suspects could not be read (Immich did not answer), so the grid may show an earlier read or empty places. Refresh to try again."));
     expect(card(1)).toBeTruthy();
     server.failReads = null;
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));

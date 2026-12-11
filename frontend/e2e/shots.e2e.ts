@@ -307,7 +307,8 @@ for (const size of sizes) {
   }
 }
 
-// The Orientation tab's photos live in the small stub, and the shots still skip with the large corpus, as run.sh's --no-large says.
+// The Orientation tab's photos live in the small stub, but these shots still skip without the large corpus, as run.sh's --no-large says.
+// They run after orientation.e2e.ts, so the grid shows what its source actions queued.
 // They pick and accept turns in the page only, and their one import rejects every row, so the queue is left as it was.
 for (const size of sizes) {
   for (const theme of themes) {
