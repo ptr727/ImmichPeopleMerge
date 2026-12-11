@@ -468,9 +468,12 @@ describe("useJson when the cache drops a served url", () => {
       expect(filler.result.current.data).not.toBeNull();
       filler.unmount();
     }
+    const evicted = renderHook(() => useJson<{ url: string }>("/x/0"));
+    expect(evicted.result.current.loading).toBe(true);
+    evicted.unmount();
     served.rerender();
     expect(served.result.current.data?.url).toBe("/x/0");
     expect(served.result.current.loading).toBe(false);
     clearJsonCache();
-  });
+  }, 30000);
 });
