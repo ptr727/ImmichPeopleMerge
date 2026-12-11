@@ -13,7 +13,7 @@ received: list[int] = []
 
 
 def inside_handler(frame: types.FrameType | None, *handlers: types.CodeType) -> bool:
-    """Whether the frame a signal interrupted runs one of the handlers or this test, so it came with the one handled."""
+    """Whether the frame a signal interrupted runs one of the handlers or this function, so it came with theirs."""
     return frame is not None and (frame.f_code is inside_handler.__code__ or frame.f_code in handlers)
 
 
