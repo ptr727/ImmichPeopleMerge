@@ -41,7 +41,7 @@ export const SEARCH_PRESETS = ["a photo rotated sideways", "an upside-down photo
 export const SEARCH_LIMIT_MAX = 1000;
 export const SEARCH_LIMIT_DEFAULT = 100;
 
-// Everything the tab remembers lives in the app, so it survives a visit to another tab.
+// What the tab keeps across a visit to another tab lives in the app: its filters, its place in the grid, and its turns.
 // The picked and accepted turns are held here and nowhere else, so a reload of the page drops them, and nothing was sent.
 export interface OrientationSession {
   query: SuspectQuery;
@@ -497,7 +497,8 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const busyRef = useRef(busyIds);
   const pendingFocus = useRef<number | null>(null);
   // The cards whose dismiss or restore was answered while they held the focus, by asset, each with its index then,
-  // since several can wait for one read. `last` is the latest of them, the one the focus was on.
+  // since several can wait for one read.
+  // `last` is the latest of them, the one the focus was on.
   // `until` is the version of the read that answers which of them left.
   const refocusAt = useRef<{ cards: Map<string, number>; last: string; until: number } | null>(null);
   // A card stays busy after its dismiss or restore is answered, until the read that shows the new status lands.
