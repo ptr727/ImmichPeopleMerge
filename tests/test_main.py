@@ -3,6 +3,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,42 @@ def test_the_server_records_the_first_signal_it_captures(monkeypatch: pytest.Mon
     server.handle_exit(signal.SIGINT, None)
     server.handle_exit(signal.SIGTERM, None)
     assert received == [signal.SIGINT]
+
+
+def test_a_signal_run_inside_the_first_one_does_not_force_the_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+
+    from immich_people_merge import interrupt
+
+    codes = {entry.RecordingServer.handle_exit.__code__, uvicorn.Server.handle_exit.__code__}
+
+    def run(point: int) -> tuple[entry.RecordingServer, list[int], int]:
+        """Handle SIGINT, running a SIGTERM handler at the point-th profile event of the handler's frames."""
+        server = entry.RecordingServer(uvicorn.Config(FastAPI()))
+        received: list[int] = []
+        monkeypatch.setattr(interrupt, "received", received)
+        events: list[str] = []
+
+        def profile(frame: types.FrameType, event: str, _arg: object) -> None:
+            if frame.f_code in codes and len(events) <= point:
+                events.append(event)
+                if len(events) == point + 1:
+                    server.handle_exit(signal.SIGTERM, frame)
+
+        sys.setprofile(profile)
+        try:
+            server.handle_exit(signal.SIGINT, None)
+        finally:
+            sys.setprofile(None)
+        return server, received, len(events)
+
+    points = run(1_000)[2]
+    assert points >= 4
+    for point in range(points):
+        server, received, _ = run(point)
+        assert received == [signal.SIGINT], point
+        assert server.should_exit, point
+        assert not server.force_exit, point
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM to a process there")

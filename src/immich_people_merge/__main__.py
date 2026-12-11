@@ -28,9 +28,20 @@ class RecordingServer(uvicorn.Server):
     """A server that records the first signal it captures, since uvicorn re-raises the captured ones last first."""
 
     def handle_exit(self, sig: int, frame: types.FrameType | None) -> None:
+        """Pass on each signal but one Python runs inside this handler or the uvicorn one it calls, as on_signal does.
+
+        Such a signal arrived with the first, as when SIGINT and SIGTERM are sent together. Passed on, it reaches
+        uvicorn as a second signal, and uvicorn takes a SIGINT after any signal as a forced exit. That skips the wait
+        for open connections and the lifespan shutdown, whose task is then cancelled with a logged traceback.
+        """
+        if frame is not None and frame.f_code in _HANDLER_CODES:
+            return
         if not interrupt.received:
             interrupt.received.append(sig)
         super().handle_exit(sig, frame)
+
+
+_HANDLER_CODES = (RecordingServer.handle_exit.__code__, uvicorn.Server.handle_exit.__code__)
 
 
 def serve(app: FastAPI, *, host: str, port: int, log_level: str) -> None:
