@@ -626,7 +626,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     return () => window.removeEventListener("keydown", onKey);
   }, [help]);
 
-  // A card whose dismiss or restore is still settling takes no key, and the note says why.
+  // A card whose dismiss or restore is still settling takes no turn, accept, or dismiss key, and the note says why.
   const refusedWhileBusy = useCallback((suspect: Suspect) => {
     if (!busyRef.current.has(suspect.asset_id)) return false;
     setNote("Wait until the dismiss or restore is answered and the queue is read again.");
