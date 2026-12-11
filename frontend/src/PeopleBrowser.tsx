@@ -3,16 +3,16 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { faceUrl } from "./api";
 import { Chip, Segmented } from "./controls";
 import { DENSITIES, GAP, PAD, type Density } from "./CandidateGrid";
-import { useDebounced, usePeople, useSize, type PeopleListing } from "./hooks";
+import { personName, useDebounced, usePeople, useSize, type PeopleListing } from "./hooks";
 import { HiddenIcon } from "./icons";
 import { cardRows, columnsFor, moveFocus, rowIndexOf, stretchedSize, type MoveKey } from "./logic";
+import { plural } from "./merge";
 import { DEFAULT_PEOPLE_QUERY, SEARCH_DEBOUNCE_MS, personAt, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import type { NamedFilter, PeopleQuery, PeopleSort, Person } from "./types";
 
 export const CAPTION_HEIGHT = 44;
 const AHEAD = 60;
-const number = new Intl.NumberFormat("en-US");
 
 interface Controls {
   search: string;
@@ -64,8 +64,7 @@ export function usePeopleBrowser(): BrowserSession {
 }
 
 export function describePerson(person: Person): string {
-  const faces = `${person.face_count} ${person.face_count === 1 ? "face" : "faces"}`;
-  return `${person.name || "Unnamed"}, ${faces}${person.is_hidden ? ", hidden in Immich" : ""}`;
+  return `${personName(person)}, ${plural(person.face_count, "face", "faces")}${person.is_hidden ? ", hidden in Immich" : ""}`;
 }
 
 interface CardProps {
@@ -108,9 +107,9 @@ const PersonCard = memo(function PersonCard({ person, index, size, image, compac
             </span>
           )}
         </span>
-        <span className={`mt-1 block truncate text-xs leading-4 ${named ? "font-medium" : "text-muted italic"}`}>{person.name || "Unnamed"}</span>
+        <span className={`mt-1 block truncate text-xs leading-4 ${named ? "font-medium" : "text-muted italic"}`}>{personName(person)}</span>
         <span className="block text-[11px] leading-4 text-muted tabular-nums">
-          {number.format(person.face_count)} {person.face_count === 1 ? "face" : "faces"}
+          {plural(person.face_count, "face", "faces")}
         </span>
       </button>
       <span className="absolute inset-x-1 flex flex-col gap-1 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100" style={{ bottom: CAPTION_HEIGHT + 4 }}>
@@ -306,7 +305,7 @@ export default function PeopleBrowser({ session, onOpen }: Props) {
           />
           <p className="ml-auto text-sm tabular-nums" aria-live="polite">
             <span data-testid="people-count" className="font-semibold">
-              {total === null ? "Loading people" : `${number.format(total)} ${total === 1 ? "person" : "people"}`}
+              {total === null ? "Loading people" : plural(total, "person", "people")}
             </span>
           </p>
         </div>

@@ -1,10 +1,10 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import type { ApplyResult, ChangeRecord, FaceSetting, FaceSettingsDocument, Preview, Settings, Status } from "./types";
+import type { ApplyResult, ChangeRecord, FaceSetting, FaceSettingsDocument, Preview, Settings } from "./types";
 import { ApiError, messageOf, postJson, putJson } from "./api";
 import { Card, Note, Row } from "./ui";
 import { useChanges, useFaceSettings } from "./useFaceSettings";
-import { usePolled } from "./usePolled";
+import type { StatusState } from "./useStatus";
 
 const focus = "focus:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 const buttonClass = `rounded bg-raised px-3 py-1 text-sm font-medium hover:bg-line disabled:opacity-50 ${focus}`;
@@ -219,8 +219,8 @@ function QueueSection({ doc }: { doc: FaceSettingsDocument }) {
   );
 }
 
-function ToolSettings({ onChanged }: { onChanged: () => void }) {
-  const { data, error, refetch } = usePolled<Status>("/api/status");
+function ToolSettings({ status, onChanged }: { status: StatusState; onChanged: () => void }) {
+  const { data, error, refetch } = status;
   const [busy, setBusy] = useState(false);
   const [putError, setPutError] = useState<string | null>(null);
 
@@ -289,7 +289,7 @@ function RecentChanges({ data, error }: { data: ChangeRecord[] | null; error: st
   );
 }
 
-export default function SettingsPage() {
+export default function SettingsPage({ status }: { status: StatusState }) {
   const { data, error, refetch } = useFaceSettings();
   const changes = useChanges();
 
@@ -342,7 +342,7 @@ export default function SettingsPage() {
           )}
         </>
       )}
-      <ToolSettings onChanged={refetch} />
+      <ToolSettings status={status} onChanged={refetch} />
       <RecentChanges data={changes.data} error={changes.error} />
     </div>
   );

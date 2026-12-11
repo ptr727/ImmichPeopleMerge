@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getJson, messageOf } from "./api";
 
 export const POLL_MS = 10_000;
 
@@ -16,22 +17,14 @@ export function usePolled<T>(url: string): PolledState<T> {
   useEffect(() => {
     let active = true;
     const load = () => {
-      fetch(url)
-        .then((response) => {
-          if (!response.ok) throw new Error(`Request to ${url} failed with HTTP ${response.status}`);
-          return response.json() as Promise<T>;
-        })
-        .then(
-          (data) => {
-            if (active) setState({ data, error: null });
-          },
-          (error: unknown) => {
-            if (active) {
-              const message = error instanceof Error ? error.message : String(error);
-              setState((previous) => ({ data: previous.data, error: message }));
-            }
-          },
-        );
+      getJson<T>(url).then(
+        (data) => {
+          if (active) setState({ data, error: null });
+        },
+        (error: unknown) => {
+          if (active) setState((previous) => ({ data: previous.data, error: messageOf(error) }));
+        },
+      );
     };
     loadRef.current = load;
     load();

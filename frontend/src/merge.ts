@@ -4,8 +4,16 @@ import type { Candidate, MergeRequest, MergeRun, RunPerson, Status } from "./typ
 const number = new Intl.NumberFormat("en-US");
 const SHOWN_ITEMS = 5;
 
-function plural(count: number, one: string, many: string): string {
-  return `${number.format(count)} ${count === 1 ? one : many}`;
+export function formatCount(count: number): string {
+  return number.format(count);
+}
+
+export function plural(count: number, one: string, many: string): string {
+  return `${formatCount(count)} ${count === 1 ? one : many}`;
+}
+
+export function peopleAndFaces(people: number, faces: number): string {
+  return [people > 0 ? plural(people, "person", "people") : null, faces > 0 ? plural(faces, "face", "faces") : null].filter((part) => part !== null).join(" and ");
 }
 
 export interface Chosen {
@@ -84,11 +92,14 @@ export function confirmLabel(mode: MergeModeInfo, chosen: readonly Candidate[]):
   if (mode.dryRun) return "Simulate merge";
   if (mode.blocked !== null) return "Merge";
   const { people, faces } = split(chosen);
-  const sendFaces = mode.canAssignFaces ? faces.length : 0;
-  const what = [people.length > 0 ? plural(people.length, "person", "people") : null, sendFaces > 0 ? plural(sendFaces, "face", "faces") : null]
-    .filter((part) => part !== null)
-    .join(" and ");
+  const what = peopleAndFaces(people.length, mode.canAssignFaces ? faces.length : 0);
   return what === "" ? "Merge" : `Merge ${what}`;
+}
+
+export function mergeLabel(chosen: readonly Candidate[], anchorName: string): string {
+  if (chosen.length === 0) return "Merge selected";
+  const { people, faces } = split(chosen);
+  return `Merge ${peopleAndFaces(people.length, faces.length)} -> ${anchorName}`;
 }
 
 export function buildRequest(anchorId: string, chosen: readonly Candidate[], mode: MergeModeInfo): MergeRequest {
@@ -193,15 +204,21 @@ export function isRunning(run: MergeRun): boolean {
 
 const verb = (run: MergeRun): string => (run.mode === "dry_run" ? "Simulating" : "Merging");
 
+export function runCounts(run: MergeRun, allFaces = false): string {
+  const { done, totals } = run;
+  return [
+    `${formatCount(done.people_merged)} of ${plural(totals.people, "person", "people")}`,
+    allFaces || totals.faces > 0 ? `${formatCount(done.faces_assigned)} of ${plural(totals.faces, "face", "faces")}` : null,
+  ]
+    .filter((part) => part !== null)
+    .join(", ");
+}
+
 // "Merging chunk 2 of 3: 50 of 120 people, 0 of 12 faces".
 export function progressText(run: MergeRun): string {
-  const { chunk, done, totals } = run;
+  const { chunk } = run;
   const where = chunk.count > 0 && chunk.index > 0 ? ` chunk ${chunk.index} of ${chunk.count}` : "";
-  const counts = [
-    `${number.format(done.people_merged)} of ${plural(totals.people, "person", "people")}`,
-    `${number.format(done.faces_assigned)} of ${plural(totals.faces, "face", "faces")}`,
-  ].join(", ");
-  return `${verb(run)}${where}: ${counts}`;
+  return `${verb(run)}${where}: ${runCounts(run, true)}`;
 }
 
 // Settled ids over all ids, so a failed id moves the bar like a merged one.
@@ -231,24 +248,17 @@ export function toneOf(run: MergeRun): Tone {
   return run.outcome === "completed" || run.outcome === "simulated" ? "good" : "attention";
 }
 
-function counts(people: number, faces: number): string {
-  return [people > 0 ? plural(people, "person", "people") : null, faces > 0 ? plural(faces, "face", "faces") : null].filter((part) => part !== null).join(" and ");
-}
-
 // The one line above the grid after a run.
 export function bannerText(run: MergeRun, anchorName: string): string {
-  const { done, totals } = run;
+  const { done } = run;
   const simulated = run.mode === "dry_run";
   if (run.outcome === "completed" || run.outcome === "simulated") {
-    const what = counts(done.people_merged, done.faces_assigned) || "nothing";
+    const what = peopleAndFaces(done.people_merged, done.faces_assigned) || "nothing";
     return simulated ? `Simulated: ${what} would be merged into ${anchorName}` : `Merged ${what} into ${anchorName}`;
   }
-  const progress = [`${number.format(done.people_merged)} of ${plural(totals.people, "person", "people")}`, totals.faces > 0 ? `${number.format(done.faces_assigned)} of ${plural(totals.faces, "face", "faces")}` : null]
-    .filter((part) => part !== null)
-    .join(", ");
   const leads: Record<string, string> = { partial: "Merge finished with problems", stopped: "Merge stopped", interrupted: "Merge interrupted" };
   const lead = leads[run.outcome ?? "failed"] ?? "Merge failed";
-  return `${simulated ? "Simulated: " : ""}${lead}: ${progress} ${simulated ? "simulated" : "merged"}`;
+  return `${simulated ? "Simulated: " : ""}${lead}: ${runCounts(run)} ${simulated ? "simulated" : "merged"}`;
 }
 
 // A live run moved ids, so the merged ones leave the selection.

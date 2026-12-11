@@ -1,10 +1,9 @@
-import { grants, keyUnknown, type MergeModeInfo, mergeMode, untestedReason } from "./merge";
+import { formatCount, grants, keyUnknown, type MergeModeInfo, mergeMode, untestedReason } from "./merge";
 import RecentMerges from "./RecentMerges";
 import type { Status } from "./types";
 import { Badge, Card, Chips, Note, Row } from "./ui";
 import type { StatusState } from "./useStatus";
 
-const number = new Intl.NumberFormat("en-US");
 
 function settingsMode(status: Status): { label: string; text: string; versionGated: boolean } {
   const { modes } = status;
@@ -93,7 +92,7 @@ function DatabaseCard({ status }: { status: Status }) {
       {database.missing.length > 0 && <Chips items={database.missing} />}
       {Object.entries(database.counts).map(([name, count]) => (
         <Row key={name} label={name.replaceAll("_", " ")}>
-          {number.format(count)}
+          {formatCount(count)}
         </Row>
       ))}
       {database.error !== null && <Note>{database.error}</Note>}

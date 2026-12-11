@@ -4,6 +4,7 @@ import { faceUrl } from "./api";
 import CandidateMarks from "./CandidateMarks";
 import { CheckIcon, DismissIcon } from "./icons";
 import { bandLabel, isNamed, rowIndexOf, sortLabel, type Row, type SortKey } from "./logic";
+import { candidateLabel } from "./merge";
 import type { Candidate } from "./types";
 
 export const GAP = 8;
@@ -23,12 +24,7 @@ export interface Reveal {
 }
 
 export function describeCandidate(candidate: Candidate): string {
-  const parts = [
-    candidate.kind === "face" ? "Loose face" : (candidate.name ?? "Unnamed person"),
-    `distance ${candidate.best_distance.toFixed(2)}`,
-    `${candidate.face_count} ${candidate.face_count === 1 ? "face" : "faces"}`,
-  ];
-  if (candidate.kind === "person" && isNamed(candidate)) parts[0] = candidate.name ?? "";
+  const parts = [candidateLabel(candidate), `distance ${candidate.best_distance.toFixed(2)}`, `${candidate.face_count} ${candidate.face_count === 1 ? "face" : "faces"}`];
   if (candidate.is_hidden) parts.push("hidden in Immich");
   if (candidate.co_occurrence > 0) {
     parts.push(`warning: shares ${candidate.co_occurrence} ${candidate.co_occurrence === 1 ? "photo" : "photos"} with the anchor`);

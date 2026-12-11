@@ -9,9 +9,9 @@ import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
 import MergeBanner from "./MergeBanner";
 import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
-import { mergeMode, pruneMerged } from "./merge";
+import { formatCount, mergeLabel, mergeMode, plural, pruneMerged } from "./merge";
 import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
-import { modeFrom, workbenchHash, type OpenMode } from "./people";
+import { modeFrom, presetChips, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
 import { clearJsonCache, personLabel, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
@@ -45,7 +45,6 @@ import type { Candidate, CandidatesResponse, FaceSettingsDocument, MergeRun, Per
 export const HOVER_DWELL_MS = 300;
 const EMPTY_BOUNDS = { min: 0, max: 0.6, initial: 0.4 };
 const EMPTY_BINS = new Array<number>(60).fill(0);
-const number = new Intl.NumberFormat("en-US");
 
 // Everything here belongs to one result, identified by the response object, so a new response starts clean.
 interface Selection {
@@ -132,20 +131,6 @@ export function useRoute(): Route {
   return { ...route, open, close };
 }
 
-function plural(count: number, one: string, many: string): string {
-  return `${number.format(count)} ${count === 1 ? one : many}`;
-}
-
-export function mergeLabel(chosen: readonly Candidate[], anchorName: string): string {
-  const people = chosen.filter((candidate) => candidate.kind === "person").length;
-  const faces = chosen.length - people;
-  if (chosen.length === 0) return "Merge selected";
-  const what = [people > 0 ? plural(people, "person", "people") : null, faces > 0 ? plural(faces, "face", "faces") : null]
-    .filter((part) => part !== null)
-    .join(" and ");
-  return `Merge ${what} -> ${anchorName}`;
-}
-
 interface AnchorViewProps {
   status: Status | null;
   anchorId: string;
@@ -174,10 +159,11 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   // The chips start at the preset the person card chose, and a new anchor or preset starts them again.
   const presetKey = `${anchorId}|${mode}`;
   const [restored] = useState<View | null>(() => (kept?.carry?.anchorId === anchorId ? kept.carry.view : null));
+  const preset = { key: presetKey, kind: "both" as KindFilter, ...presetChips(mode) };
   const [chips, setChips] = useState<{ key: string; kind: KindFilter; unnamedOnly: boolean }>(() =>
-    restored === null ? { key: presetKey, kind: "both", unnamedOnly: mode === "unknown" } : { key: presetKey, kind: restored.kind, unnamedOnly: restored.unnamedOnly },
+    restored === null ? preset : { key: presetKey, kind: restored.kind, unnamedOnly: restored.unnamedOnly },
   );
-  const live = chips.key === presetKey ? chips : { key: presetKey, kind: "both" as KindFilter, unnamedOnly: mode === "unknown" };
+  const live = chips.key === presetKey ? chips : preset;
   const { kind, unnamedOnly } = live;
   const setKind = (value: KindFilter) => setChips({ ...live, kind: value });
   const setUnnamedOnly = (update: (previous: boolean) => boolean) => setChips({ ...live, unnamedOnly: update(live.unnamedOnly) });
@@ -262,13 +248,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     [data, seeded],
   );
 
-  const bandAllSelected = useCallback(
-    (row: Extract<Row, { type: "band" }>) => {
-      const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
-      return ids.length > 0 && ids.every((id) => scoped.selected.has(id));
-    },
-    [visible, scoped.dismissed, scoped.selected],
-  );
+  const bandIds = useCallback((band: { first: number; last: number }) => rangeIds(visible, band.first, band.last, scoped.dismissed), [visible, scoped.dismissed]);
+  const allSelected = useCallback((ids: readonly string[]) => ids.length > 0 && ids.every((id) => scoped.selected.has(id)), [scoped.selected]);
+  const bandAllSelected = useCallback((row: Extract<Row, { type: "band" }>) => allSelected(bandIds(row)), [allSelected, bandIds]);
 
   const cancelDwell = useCallback(() => {
     if (dwell.current !== null) clearTimeout(dwell.current);
@@ -314,11 +296,11 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
 
   const toggleBand = useCallback(
     (row: Extract<Row, { type: "band" }>) => {
-      const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
-      const all = ids.length > 0 && ids.every((id) => scoped.selected.has(id));
+      const ids = bandIds(row);
+      const all = allSelected(ids);
       update((base) => withSelected(base, all ? withoutIds(base.selected, ids) : withIds(base.selected, ids)));
     },
-    [visible, scoped.dismissed, scoped.selected, update],
+    [bandIds, allSelected, update],
   );
 
   const dismiss = useCallback(
@@ -544,11 +526,8 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
         const band = bandRange(rows, focusIndex);
         if (band !== null) {
           event.preventDefault();
-          const row = rows.find((candidate) => candidate.type === "band" && candidate.first === band.first);
-          if (row?.type === "band") {
-            const ids = rangeIds(visible, row.first, row.last, scoped.dismissed);
-            update((base) => withSelected(base, withIds(base.selected, ids)));
-          }
+          const ids = bandIds(band);
+          update((base) => withSelected(base, withIds(base.selected, ids)));
         }
       } else if (key === "x" || key === "X") {
         event.preventDefault();
@@ -557,7 +536,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dialog, help, lightbox, gridEl, visible, sorted, rows, focusIndex, focusHidden, scoped, update, focusCard, dismiss, stepLightbox, closeLightbox, openConfirm, onChangePerson]);
+  }, [dialog, help, lightbox, gridEl, visible, sorted, rows, focusIndex, focusHidden, scoped, update, bandIds, focusCard, dismiss, stepLightbox, closeLightbox, openConfirm, onChangePerson]);
 
   const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -585,7 +564,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
             <span className="max-w-56 truncate text-sm font-medium" title={nameOf(pending)}>
               {nameOf(pending)}
             </span>
-            {pending !== null && <span className="text-xs text-muted tabular-nums">{number.format(pending.face_count)} faces</span>}
+            {pending !== null && <span className="text-xs text-muted tabular-nums">{formatCount(pending.face_count)} faces</span>}
             <button type="button" onClick={onChangePerson} className={`${chip} border-line text-fg hover:bg-raised`}>
               Change person
             </button>
@@ -661,9 +640,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
               {dataReady ? plural(visible.length, "candidate", "candidates") : "No candidates yet"}
             </span>
             <span data-testid="selected-count" className="ml-4 font-semibold">
-              {number.format(counts.visible.length)} selected
+              {formatCount(counts.visible.length)} selected
             </span>
-            {counts.outOfView > 0 && <span className="text-muted">, {number.format(counts.outOfView)} out of view</span>}
+            {counts.outOfView > 0 && <span className="text-muted">, {formatCount(counts.outOfView)} out of view</span>}
           </p>
           <button
             type="button"
@@ -736,7 +715,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
                 <div className="max-w-md space-y-2">
                   <h2 className="text-lg font-semibold">No candidate matches the filters</h2>
                   <p className="text-sm text-muted">
-                    {number.format(data.candidates.length)} candidates lie within {data.cap.toFixed(2)}. Raise the distance, or relax the chips.
+                    {formatCount(data.candidates.length)} candidates lie within {data.cap.toFixed(2)}. Raise the distance, or relax the chips.
                   </p>
                 </div>
               </div>
