@@ -552,7 +552,7 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A box from before the edit is turned clockwise by the edit's angle to lie on that preview.
   A box detected after the edit is drawn as it is.
   The edited preview also carries any crop or mirror edit, which is not read.
-  So on an asset with one beside its rotate edit, the views can draw any of its boxes off the face.
+  So on an asset with one beside its rotate edit, the views can draw any of its boxes off the face, tracked in #85.
   These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
 - The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
   It sits in a size-bounded disk cache under `/cache/faces`.
