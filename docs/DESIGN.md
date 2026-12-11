@@ -7,6 +7,7 @@ Sections 4 to 10 are the specification.
 Section 11 is the phased work order.
 Section 12 lists the facts an implementer must verify before relying on them.
 Section 13 says what the README must cover.
+Section 14 specifies the Orientation tab, which fixes mis-rotated photos before their faces are worked on.
 
 ## 1. Context and Problem
 
@@ -218,9 +219,13 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
   A write needs an admin key with `adminConfig.update`, an in-app toggle that is on, and a config that is not file-managed.
   It also needs an Immich version in the tested range, as every write does.
   Each write is diffed, re-read before the write, verified after (exactly one field changed), and journaled.
-- **Jobs are explained and deep-linked, never started.**
-  The only start endpoint, `PUT /jobs/{name}`, is deprecated.
-  The tool shows which job and mode is needed, shows queue status read-only, and links to Immich's Job Queues page.
+- **A job or a setting Immich lets an API call start or set is offered where it makes sense, and deep-linked otherwise.**
+  This replaced the earlier rule that the tool explains and deep-links jobs but never starts one (decided 2026-12-11, #123).
+  Each such call is a write and is gated like every other write.
+  Its gates are the version gate, dry run where it applies, the key permission it needs, and a journal entry.
+  Where a gate does not hold, the tool shows the deep link instead.
+  The one job the tool starts is face detection again on assets it fixed, through `POST /assets/jobs` (section 14).
+  Library-wide jobs stay deep-linked from the Face Settings explorer, since their "Reset" runs delete people and the deprecated `PUT /jobs/{name}` is their only start endpoint.
 - **Development and first trials run against a disposable copy of a real Immich**, never a live library.
   Real merges are enabled only after a dry-run trial.
 - **The README describes how to configure Immich** for this workflow, including a strict recognition distance (section 13).
@@ -245,10 +250,13 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
    Database access is read-only, writes go only through the Immich API, a dry-run mode exists, and every merge is recorded.
 7. **A Face Settings explorer.**
    It shows every ML face option, explains what each does to existing data, and says what to run after a change (section 6).
+8. **An Orientation tab.**
+   It finds photos stored the wrong way up and fixes them with a gated rotate edit that can be undone exactly.
+   It then detects their faces again (section 14).
 
 ### Non-Goals
 
-- Starting detection or recognition jobs.
+- Starting library-wide detection or recognition jobs (section 3).
 - Merging without a human decision.
 - Mobile or touch layouts.
 - Multi-user and shared-people semantics beyond the key owner's own people.
@@ -281,6 +289,9 @@ One container, one process.
 | `merge` | exists | `MergeExecutor` protocol, which `ImmichClient` satisfies for a live run and `DryRunExecutor` for a dry one. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
+| `orientation` | planned | The Orientation tab's suspect queue and its sources (section 14) |
+| `orientation_runs` | planned | The apply and undo runs over asset edits, and the face phase's detection request (section 14) |
+| `orientation_api` | planned | The `/api/orientation` router, which `api` includes (section 14) |
 
 The synthetic corpus generator and its photo renderer are test code, in `tests/synthetic.py` and `tests/synthetic_images.py`.
 They sit outside the package, so the image never holds them.
@@ -329,6 +340,7 @@ An unreadable file keeps the last good settings.
 `state.db` is SQLite with a `schema_version` table and numbered migrations.
 Each migration runs in one transaction with its version row.
 Migration 1 creates three tables, and migration 2 adds `mode`, `finished_at`, and `results_json` to `merge_journal`.
+Migration 3 adds the Orientation tab's three tables (section 14, State and Routes).
 
 | Table | Columns |
 | --- | --- |
@@ -358,9 +370,12 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
    - asset images (`GET /assets/{id}/thumbnail` with `size` and `edited`, and `GET /assets/{id}/original` where `fullsize` redirects to it),
    - `GET /admin/config`, `PUT /admin/config`, `GET /admin/config/defaults`, and in 4.0 `GET /admin/config/fields`,
    - `GET /users/me/preferences` and `PUT /users/me/preferences`,
-   - `GET /queues`.
+   - `GET /queues`,
+   - `GET /assets/{id}/edits`, `PUT /assets/{id}/edits`, and `DELETE /assets/{id}/edits`,
+   - `POST /assets/jobs` with `refresh-faces` only,
+   - `POST /search/smart`.
 
-   People and faces are listed from the database, not from paginated list endpoints.
+   People, faces, and the Orientation tab's assets are listed from the database, not from paginated list endpoints.
 5. **Only non-deprecated endpoints are used**, always with a JSON content type.
    The one exception is `GET /server/features` on 3.x, called only where `GET /admin/config/fields` is absent.
    It is deprecated since 3.2.0.
@@ -402,7 +417,7 @@ The schema check opens its session through the same read-only helper as the face
 - `face_search("faceId", embedding)`
 - `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "deletedAt", "isVisible", "ownerId")`
 - `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden")`
-- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height)`
+- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height)`, and for the Orientation tab also `type`, `"livePhotoVideoId"`, and `"duplicateId"`
 - `asset_edit("assetId", action, parameters)`
 
 Every table above is identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column.
@@ -581,7 +596,7 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   It makes a changed angle a new URL, since the proxy lets the browser cache an image for a day.
   A crop or mirror edit changed later keeps the URL, so the browser can show the earlier preview for that day.
   The browser never talks to Immich, so the API key stays on the server.
-  An asset not in the store answers 404, so the browser cannot make the server fetch an arbitrary asset.
+  An asset not in the store or the orientation queue answers 404, so the browser cannot make the server fetch an arbitrary asset.
   Only `image/jpeg`, `image/png`, `image/webp`, `image/avif`, and `image/gif` are relayed, and any other type answers 502.
   Every `/img` response carries `X-Content-Type-Options: nosniff`.
   `fullsize` may answer with a redirect to `/assets/{id}/original`, which needs `asset.download`, and the client follows redirects that stay on Immich's origin only.
@@ -610,6 +625,7 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | `GET /api/merges?limit=` | Journal rows newest first as state documents, `limit` 1 to 500 with a default of 50, with no payload |
 | `GET /img/face/{faceId}?s=` | The face crop. `s` is 160 or 320 and any other value answers 422. |
 | `GET /img/asset/{assetId}?size=&edited=` | The asset proxy. `size` is `preview` or `fullsize`, and `edited` is a bool that defaults to false. |
+| `/api/orientation/...` | The Orientation tab's routes (section 14, State and Routes) |
 
 The merge body and the empty bodies of cancel, refresh, and stop are pydantic models.
 A request whose content type is not JSON is refused with 422 before anything runs.
@@ -651,6 +667,11 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
   `userPreference.read` shows the key owner's People preferences, and `userPreference.update` changes them.
   `asset.download` is needed only for original-resolution zoom, because `size=fullsize` may redirect to the `original` route.
   A key with `person.merge` but not `face.update` can merge people while loose faces stay view-only, and the UI says so.
+- **Main key permissions for the Orientation tab:**
+  `asset.edit.get` reads an asset's edits, and `asset.edit.create` writes them.
+  `asset.edit.delete` removes an asset's only edit, which a turn back to 0 or an undo can need.
+  A key without `asset.edit.create` makes every apply a dry run, and the tab says so.
+  `job.create`, with `asset.update`, sends the face detection request, and a key without them gets the link to Immich instead.
 - **Admin key permissions:**
   The key must belong to an admin, since every admin config route and `GET /queues` require one.
   `adminConfig.read` shows live settings.
@@ -664,7 +685,7 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
 ## 6. Face Settings Explorer
 
 The explorer is a Settings page that shows Immich's ML face options, explains them, and optionally changes them.
-It never starts a job.
+It deep-links the follow-up jobs rather than starting them (section 3).
 
 ### Settings Covered
 
@@ -752,7 +773,7 @@ User preferences go through `PUT /users/me/preferences` with the same steps, sen
 The page shows queue status read-only from `GET /queues`, read with the admin key.
 A warning appears while detection or recognition is running, because merging during a recognition run can race.
 The page deep-links to Immich's settings and Job Queues pages using `IMMICH_EXTERNAL_URL`.
-The tool starts no job.
+It starts no job, since every follow-up in the table above is a library-wide run (section 3).
 
 ## 7. User Experience Specification
 
@@ -781,6 +802,7 @@ The tool starts no job.
   The anchor is the `anchor` query of that hash, with the preset in `mode` (see "People Browser").
   Without an anchor the same page shows the people browser.
   Status lives at `#/status` and Settings at `#/settings`.
+  The Orientation tab lives at `#/orientation` (section 14).
   A Settings page holds the Face Settings explorer (section 6) and the tool's own settings.
   A Status page shows the Immich URL and version, key permissions and the derived modes, the schema check result, counts, and the tool version.
 - **Top bar:** the anchor's thumbnail, name, and face count with a "Change person" button, filter chips, and sort.
@@ -1260,6 +1282,13 @@ No other operating system is required.
 | P7 | Beta and first public release, with develop prereleases and develop-tagged images | A beta build is published and its image runs |
 | P8 | Trial on a real library in dry-run, using a disposable copy | The maintainer accepts the workflow on the real library |
 | P9 | Enable merges, first release, README with synthetic screenshots | First real merges verified in Immich |
+| P10 | Orientation foundations: migration 3, the schema columns, and the `immich_client` edit, asset job, and smart search calls with their stub routes | The client calls pass against the stub, and the schema check names the new columns |
+| P11 | Orientation suspects: the `orientation` module and its four sources, the router's suspect routes, and the asset proxy's queue rule | Each source adds only owner-scoped image suspects, the duplicate turn is right on a synthetic rotated pair, and a rejected import row names its reason |
+| P12 | Orientation apply and undo: `orientation_runs` and the router's run routes | A stub apply journals before it sends, verifies by re-reading, skips a changed asset, and undoes exactly, and a dry run sends nothing |
+| P13 | Orientation tab frontend: the page, the review grid, and the apply and undo dialogs | The browser specs pass against the stub, and the screenshots are reviewed in both themes |
+| P14 | The workbench flag: "Photo is sideways" in the inspector and the lightbox | A flag adds the suspect and the tab shows it |
+| P15 | The face phase: readiness, the detection request, its confirmation, and the link fallback | The request is gated and journaled against the stub, and the version warning shows below 4.0.0 |
+| P16 | README: the Orientation tab, its permissions, and the jobs rule | The README covers section 13's Orientation items |
 
 ## 12. Verify Before Relying On
 
@@ -1330,6 +1359,10 @@ No `v4.0.0` tag existed yet.
 - **Box scaling onto real images** in Tier 2, on `preview` and `fullsize`, including rotated and edited assets.
 - **`fullsize` availability** for formats a browser cannot display from `original`.
 - **Immich's known merge race reports** (issues #31871, #29587, #31507) before choosing the chunk size.
+- **The Orientation tab's Immich behavior on a real asset**, in Tier 2.
+  That covers the clockwise rotate angle and the edited-thumbnail job updating `asset.width` and `asset.height`.
+  It also covers `refresh-faces` on a rotate-edited asset at 3.4.2 and 4.0.
+  Also that `POST /assets/jobs` needs no admin key, which the controller states and no test has confirmed.
 
 ## 13. README Requirements
 
@@ -1360,7 +1393,7 @@ The README explains the settings below, what each does to the data, and the reas
 
 - **Requirements:** supported Immich versions (the tested range), the read-only database role with its SQL, and the API key permissions with what each is for.
 - **The Face Settings explorer.**
-  Document what the page shows, that it never starts a job, and how to run the follow-up jobs in Immich.
+  Document what the page shows, that it deep-links its follow-up jobs rather than starting them, and how to run them in Immich.
 - **The gated write toggle.**
   Document that settings writes need the `allow_immich_config_writes` setting on, an admin key with `adminConfig.update`, and a config that is not file-managed.
   Document that they also need an Immich version in the tested range.
@@ -1371,4 +1404,174 @@ The README explains the settings below, what each does to the data, and the reas
 - **Security:** no login of its own, so it belongs on a trusted network behind a reverse proxy.
 - **Safety:** dry-run mode, the merge journal, and that an Immich merge cannot be undone in version 1.
 - **Upgrades:** stop the tool during an Immich major upgrade, and expect merges and settings changes to stay off on an untested version.
+- **The Orientation tab:** what each suspect source finds, and that a fix is a rotate edit Immich can undo.
+  Document the apply and undo gates, the face phase, and its warning below 4.0.0.
+  Document the key permissions it adds, and that the tool starts a face detection job only for assets it fixed.
 - **Screenshots** from the synthetic corpus only.
+
+## 14. Orientation Tab
+
+The Orientation tab finds photos stored the wrong way up and fixes them with a rotate edit in Immich (#123).
+It does so before their faces and people are worked on.
+A face crop shows the wrong way up when its photo is stored that way, with no EXIF orientation and no rotate edit.
+The crop rules in section 5 (Images) draw a face upright only when Immich knows the photo's orientation, so they cannot help such a photo.
+The order that gives correct results is the photo's orientation first, then the face boxes on that photo, then the people those faces belong to.
+Merging people before their photos are upright groups faces from bad crops.
+
+### Immich Facts It Rests On
+
+Read in the server source at v3.4.2 and `v4.0.0-rc.1`, the same at both unless stated.
+
+- **Edits.**
+  `GET /assets/{id}/edits` (`asset.edit.get`) returns `{assetId, edits}`, each edit `{id, action, parameters}` in its `sequence` order.
+  `PUT /assets/{id}/edits` (`asset.edit.create`) takes `{edits}` and replaces the whole list in one transaction, returning the same shape.
+  It refuses an empty list with 400, so clearing every edit is `DELETE /assets/{id}/edits` (`asset.edit.delete`), which answers 204.
+  The actions are `crop` (`{x, y, width, height}`), `rotate` (`{angle}`, one of 0, 90, 180, 270), and `mirror` (`{axis}`, `horizontal` or `vertical`).
+  A crop must come first, and an action may appear once, except two mirrors on different axes.
+  All three routes are owner-only, so a partner's or a shared asset is refused.
+  A write is refused with 400 for a video, a live photo, a panorama, a GIF, an SVG, or an asset without recorded dimensions.
+  A trashed asset is not refused, so the tool never offers one.
+  The rotate angle is applied clockwise by the image library Immich uses, which no Immich document states, so Tier 2 confirms it (#6).
+- **What a write does.**
+  The original file is never rewritten, and no API changes the EXIF orientation.
+  A write queues only Immich's edited-thumbnail job.
+  That job draws the edited preview and only then updates `asset.width` and `asset.height`, so both stay the pre-edit size until it runs.
+  A rotate edit never touches faces.
+  Boxes detected before it stay in the unedited preview's space, and faces the detector missed on the sideways image stay missing.
+- **Detecting faces again** is `POST /assets/jobs` with `{assetIds, name: "refresh-faces"}`.
+  It needs `job.create`, and `asset.update` on each asset, and answers 204.
+  Detection runs on the edited preview where one exists, else on the unedited one.
+  It keeps an existing face, and its person, only where a new box overlaps it with an IoU above 0.5.
+  Every other machine-learning face on the asset is deleted with its person assignment.
+  New faces then go through recognition.
+  On v3.4.2 a new box is stored in the edited preview's space.
+  So it never overlaps a box from before the edit, and every existing machine-learning face on the asset is deleted.
+  Immich's own views also draw the new boxes off their faces.
+  On `v4.0.0-rc.1` a new box is mapped back to the unedited space before it is compared and stored.
+  So faces that still match keep their people (immich-app/immich#33778).
+- **Person thumbnails** ignore edits on v3.4.2 and honor them from v4.0.0 (immich-app/immich#33270).
+- **Smart search** is `POST /search/smart` (`asset.read`), whose `size` is 1 to 1000.
+  It answers 400 where smart search or machine learning is off.
+  Only the non-deprecated body shape (`query`, `size`, `filter`) is used, in one request with no paging, since that shape pages on v3.4.2 not at all.
+- **Duplicates.** `asset."duplicateId"` names an asset's Immich duplicate group at both versions.
+- **Immich has no "probably mis-rotated" signal.**
+
+### Suspects
+
+A suspect is an asset in the tab's queue, with where it came from, an optional proposed turn, and an optional confidence.
+A turn is the clockwise quarter turn, 90, 180, or 270, that makes the photo upright as it appears now, which is its edited preview.
+The queue lives in `state.db` (`orientation_suspects` below), so it survives a restart, and a dismissed asset is not proposed again by the same source.
+Every source only adds suspects that an owner-scoped database read confirms.
+That means the key owner's asset, an image, not a live photo, visible on the timeline, and not trashed.
+Each source has its own action on the tab, and none runs at startup.
+
+- **Duplicates with swapped dimensions.**
+  A database read finds pairs in one duplicate group whose recorded sizes are swapped, neither square nor 0 by 0.
+  Both copies are suspects, linked as a pair, since nothing says which one is wrong.
+  Each copy's proposed turn is the one, 90 or 270, under which its thumbnail best matches the other copy's.
+  Both thumbnails are reduced to small gray squares and compared by mean absolute difference.
+  The confidence is the margin between the better and the worse turn.
+  Accepting a turn for one copy dismisses its partner.
+- **Smart search.**
+  The user enters a prompt, or picks one of the presets "a photo rotated sideways" and "an upside-down photo", with a result limit up to 1000.
+  A result proposes no turn, except that the upside-down preset proposes 180.
+  This source is weak and noisy, but it needs nothing beyond the API.
+- **Imported proposals.**
+  The user pastes or uploads a CSV with the header `asset_id,turn,confidence`, the confidence optional and from 0 to 1.
+  It is sent as a JSON body, like every other request, and holds at most 100,000 rows.
+  The answer counts the rows added and lists each rejected row with its reason.
+  The tab is then the review and apply step for any external detector, such as the CLIP classifier in #125.
+- **Flagged from the workbench.**
+  The inspector and the lightbox offer "Photo is sideways" on the source photo.
+  The asset joins the queue with no proposed turn, and the user picks one on the tab.
+- **Face count filter.**
+  The grid filters suspects by how many store faces their asset holds: none, at most one, or any.
+  A sideways photo often has no detected faces.
+
+### Review
+
+The tab is `#/orientation`, a top-level page beside the workbench.
+It shows the suspects as a virtualized grid, filtered by source, face count, and status.
+Each card shows the asset's edited preview in the four quarter turns, drawn client-side with CSS transforms of one image, with the proposed turn marked.
+The keys 1 to 4 pick a turn (none, 90, 180, 270), Enter accepts it, and D dismisses the suspect.
+"Accept proposals" accepts every proposed turn at or above a chosen confidence in one action.
+A card names the asset's other edits.
+A turn is added to them rather than replacing them, since the new rotate angle is the current one plus the turn.
+The rotate edit stays where it is in the edit list, or is added last.
+Where a mirror edit follows the asset's rotate edit, adding the turn would not give the picture the user chose.
+Such a card offers no turn and links to the photo in Immich instead.
+A turn that brings the angle back to 0 removes the rotate edit, and removing an asset's only edit is a `DELETE`.
+Each card links to the photo in Immich, and the tab shows how many suspects each source and status holds.
+
+### Apply
+
+Applying the accepted turns is a run on a background thread, one at a time, as a merge run is.
+It has progress, a Stop, and a report.
+It is refused before anything is journaled where the Immich version is untested (section 5, Compatibility Rules item 6), with the same reason and override.
+It is a dry run where `dry_run` is true or the key lacks `asset.edit.create`, and the confirmation names which.
+A dry run journals each change as `simulated` and sends nothing.
+The confirmation shows the number of photos, the mode, and a contact sheet, and it warns about assets with other edits.
+Each asset is applied in order:
+
+1. GET its edits, and skip it as `changed` where they differ from the ones the review showed, which the request names by a fingerprint.
+2. Journal the before and after edit lists in `asset_edit_changes`, with outcome `sent`.
+3. PUT the after list, or DELETE where it is empty.
+4. GET the edits again and compare them, action and parameters in order, with the after list.
+5. Record the outcome with the vocabulary of a settings write (section 6, Write Flow): `verified`, `refused` with Immich's reason, `not applied`, `unknown`, or `mismatch`.
+
+A verified suspect is marked fixed.
+
+**Undo** is exact.
+For a verified change, it checks that the asset's edits still equal the change's after list.
+It then writes the before list back, or DELETEs where that was empty.
+It passes the same gates as the apply and is journaled as its own row naming the change it undoes.
+Where the edits have changed since, it refuses that asset as `changed` rather than overwriting them.
+
+### Then Faces
+
+After a fix, the tab lists the fixed assets and their faces, for face detection to run again on the upright preview.
+Each asset shows its store faces and how many sit on named people.
+It also shows whether its boxes predate the fix, by the box-space test in section 5 (Images).
+It is ready only once Immich has drawn its edited preview, since detection on the sideways preview finds the same faces again.
+For a 90 or 270 degree change on a photo that is not square, readiness is visible in the recorded size.
+Ready then means `asset.width` and `asset.height` have taken the orientation the edit implies.
+Otherwise there is no such signal, and the asset is ready from the start.
+"Detect faces again" sends `POST /assets/jobs` with `refresh-faces` for the selected ready assets, in chunks of 100.
+It is refused on an untested Immich version, and is a dry run where `dry_run` is true.
+Where the key lacks `job.create` or `asset.update`, each asset offers its link to Immich instead, where the asset's menu holds the same action.
+Each request is journaled in `immich_job_requests` before it is sent, and its outcome is `sent`, `refused`, or `unknown`.
+The tool does not wait for the job itself, and the store's next assignments read brings the new faces in.
+The confirmation says that faces the new detection does not overlap are deleted with their people, and counts those on named people.
+On a version below 4.0.0 it also says, as a warning and not a refusal, that every existing machine-learning face on these assets is deleted.
+It says that the new boxes are stored in the edited space and show off their faces in Immich's own views.
+The tool's crops still cut those boxes correctly (section 5, Images).
+After this phase, the workbench works on correct crops.
+
+### State and Routes
+
+Migration 3 adds three tables to `state.db`.
+
+| Table | Columns |
+| --- | --- |
+| `orientation_suspects` | `asset_id` (primary key), `source`, `pair_asset_id`, `proposed_turn`, `confidence`, `status` (`pending`, `dismissed`, or `fixed`), `created_at`, `updated_at` |
+| `asset_edit_changes` | `id`, `run_id`, `created_at`, `asset_id`, `mode`, `before_json`, `after_json`, `outcome`, `detail`, `undo_of` |
+| `immich_job_requests` | `id`, `created_at`, `name`, `asset_ids_json`, `mode`, `outcome`, `detail` |
+
+The routes follow the HTTP API rules in section 5, with JSON bodies only.
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/orientation/suspects?source=&status=&faces=&limit=&offset=` | `{total, counts, suspects}`, each suspect with its asset's size, edits, store face count, source, pair, proposed turn, and confidence |
+| `POST /api/orientation/scan` | `{source: "duplicates"}` runs the duplicate scan and answers the counts added |
+| `POST /api/orientation/search` | `{prompt, limit}` runs a smart search and answers the counts added. 400 from Immich answers 502 with its reason |
+| `POST /api/orientation/import` | `{csv}` answers the rows added and the rejected rows with reasons |
+| `POST /api/orientation/flags` | `{asset_id}` adds a workbench flag |
+| `POST /api/orientation/dismiss` | `{asset_ids}` dismisses suspects |
+| `POST /api/orientation/apply` | `{items: [{asset_id, turn, edits_fingerprint}]}` starts a run and answers 202 with its state document. 403 on an untested version, 409 while a run is active |
+| `GET /api/orientation/runs/current`, `GET /api/orientation/runs/{id}`, `POST /api/orientation/runs/{id}/stop` | As the merge run routes |
+| `POST /api/orientation/undo` | `{change_ids}` starts an undo run, with the same answers as apply |
+| `GET /api/orientation/fixed` | The fixed assets with their faces, readiness, and named-face counts |
+| `POST /api/orientation/refresh-faces` | `{asset_ids}` sends the detection request, gated as above, and answers its journal rows |
+
+`GET /img/asset/{assetId}` also serves an asset in the orientation queue, read owner-scoped, and still answers 404 for any other asset.
+The routes live in their own router module, so `api` only includes it.
