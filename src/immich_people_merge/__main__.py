@@ -34,14 +34,11 @@ class RecordingServer(uvicorn.Server):
         uvicorn as a second signal, and uvicorn takes a SIGINT after any signal as a forced exit. That skips the wait
         for open connections and the lifespan shutdown, whose task is then cancelled with a logged traceback.
         """
-        if frame is not None and frame.f_code in _HANDLER_CODES:
+        if interrupt.inside_handler(frame, RecordingServer.handle_exit.__code__, uvicorn.Server.handle_exit.__code__):
             return
         if not interrupt.received:
             interrupt.received.append(sig)
         super().handle_exit(sig, frame)
-
-
-_HANDLER_CODES = (RecordingServer.handle_exit.__code__, uvicorn.Server.handle_exit.__code__)
 
 
 def serve(app: FastAPI, *, host: str, port: int, log_level: str) -> None:

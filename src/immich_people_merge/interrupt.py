@@ -12,13 +12,18 @@ DEFAULT_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 received: list[int] = []
 
 
+def inside_handler(frame: types.FrameType | None, *handlers: types.CodeType) -> bool:
+    """Whether the frame a signal interrupted runs one of the handlers or this test, so it came with the one handled."""
+    return frame is not None and (frame.f_code is inside_handler.__code__ or frame.f_code in handlers)
+
+
 def on_signal(signum: int, frame: types.FrameType | None) -> None:
     """Take SIGINT and SIGTERM on one path: record the first, raise KeyboardInterrupt, and ignore any later one.
 
     A later signal would cut the cleanup short. Python can run it at the first instruction of this handler, before
     the first is recorded, hence the frame test.
     """
-    if received or (frame is not None and frame.f_code is on_signal.__code__):
+    if received or inside_handler(frame, on_signal.__code__):
         return
     received.append(signum)
     raise KeyboardInterrupt

@@ -1,4 +1,5 @@
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -72,7 +73,11 @@ def test_a_signal_run_inside_the_first_one_does_not_force_the_exit(monkeypatch: 
 
     from immich_people_merge import interrupt
 
-    codes = {entry.RecordingServer.handle_exit.__code__, uvicorn.Server.handle_exit.__code__}
+    codes = {
+        entry.RecordingServer.handle_exit.__code__,
+        uvicorn.Server.handle_exit.__code__,
+        interrupt.inside_handler.__code__,
+    }
 
     def run(point: int) -> tuple[entry.RecordingServer, list[int], int]:
         """Handle SIGINT, running a SIGTERM handler at the point-th profile event of the handler's frames."""
@@ -103,6 +108,26 @@ def test_a_signal_run_inside_the_first_one_does_not_force_the_exit(monkeypatch: 
         assert not server.force_exit, point
 
 
+def read_until(process: subprocess.Popen[str], marker: str, timeout: float) -> str:
+    """Read the child's stderr until marker appears, from its descriptor, which communicate goes on reading.
+
+    A later signal waits for the first to be handled. Sent microseconds apart, the two can reach the handlers in either
+    order, and the process then takes the later one first.
+    """
+    assert process.stderr is not None
+    descriptor = process.stderr.fileno()
+    seen = b""
+    deadline = time.monotonic() + timeout
+    while marker.encode() not in seen:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, seen.decode(errors="replace")
+        if select.select([descriptor], [], [], remaining)[0]:
+            chunk = os.read(descriptor, 4096)
+            assert chunk, seen.decode(errors="replace")
+            seen += chunk
+    return seen.decode()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="a test cannot send SIGINT or SIGTERM to a process there")
 @pytest.mark.parametrize("sent", [(signal.SIGINT,), (signal.SIGTERM,), (signal.SIGINT, signal.SIGTERM)])
 def test_a_signal_ends_the_server_by_the_first_signal(sent: tuple[signal.Signals, ...], tmp_path: Path) -> None:
@@ -127,11 +152,15 @@ def test_a_signal_ends_the_server_by_the_first_signal(sent: tuple[signal.Signals
             except OSError:
                 assert time.monotonic() < deadline, "the server never answered"
                 time.sleep(0.2)
-        for number in sent:
+        first, *later = sent
+        process.send_signal(first)
+        shutting_down = read_until(process, "Shutting down", 30) if later else ""
+        for number in later:
             process.send_signal(number)
-        _, errors = process.communicate(timeout=30)
-        assert process.returncode == -sent[0]
-        assert f"interrupted by {sent[0].name}" in errors
+        _, rest = process.communicate(timeout=30)
+        errors = shutting_down + rest
+        assert process.returncode == -first
+        assert f"interrupted by {first.name}" in errors
         assert "Traceback" not in errors
     finally:
         if process.poll() is None:
