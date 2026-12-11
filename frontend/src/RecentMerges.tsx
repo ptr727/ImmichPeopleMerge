@@ -2,21 +2,14 @@ import { useEffect, useState } from "react";
 import { getJson, isAbort, messageOf } from "./api";
 import { usePersonName } from "./hooks";
 import MergeDialog from "./MergeDialog";
-import { outcomeLabel, toneOf } from "./merge";
+import { outcomeLabel, runCounts, toneOf } from "./merge";
 import { Card } from "./ui";
 import type { Candidate, MergeRun } from "./types";
 
-const number = new Intl.NumberFormat("en-US");
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 function Anchor({ id }: { id: string }) {
   return <span title={id}>{usePersonName(id)}</span>;
-}
-
-export function counts(run: MergeRun): string {
-  const { done, totals } = run;
-  const faces = totals.faces > 0 ? `, ${number.format(done.faces_assigned)} of ${number.format(totals.faces)} faces` : "";
-  return `${number.format(done.people_merged)} of ${number.format(totals.people)} people${faces}`;
 }
 
 // The newest journal rows, each opening its report read-only.
@@ -73,7 +66,7 @@ export default function RecentMerges() {
                   </span>
                   <span className="text-muted">{run.mode === "dry_run" ? "Dry run" : run.mode === "live" ? "Live" : "Unknown mode"}</span>
                   <span className={toneOf(run) === "good" ? "text-ok-fg" : "text-warn-fg"}>{outcomeLabel(run)}</span>
-                  <span className="text-muted tabular-nums">{counts(run)}</span>
+                  <span className="text-muted tabular-nums">{runCounts(run)}</span>
                 </button>
               </li>
             ))}

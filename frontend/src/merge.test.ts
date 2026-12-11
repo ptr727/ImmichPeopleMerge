@@ -2,18 +2,24 @@ import { describe, expect, it } from "vitest";
 import {
   bannerText,
   buildRequest,
+  candidateLabel,
   confirmLabel,
+  formatCount,
   headline,
+  mergeLabel,
   mergeMode,
   mergeWarnings,
   untestedReason,
   outcomeLabel,
   progressFraction,
+  peopleAndFaces,
+  plural,
   progressText,
   pruneMerged,
   reasonText,
   reportEntry,
   requestSummary,
+  runCounts,
   toneOf,
 } from "./merge";
 import type { Candidate, MergeRun, Status } from "./types";
@@ -228,6 +234,42 @@ describe("mergeWarnings", () => {
 
   it("has nothing to say for a clean selection", () => {
     expect(mergeWarnings([candidate("a")], [], live)).toEqual([]);
+  });
+});
+
+describe("counts and labels", () => {
+  it("groups counts as en-US writes them and picks the singular only for one", () => {
+    expect(formatCount(1234567)).toBe("1,234,567");
+    expect(plural(1, "face", "faces")).toBe("1 face");
+    expect(plural(0, "face", "faces")).toBe("0 faces");
+    expect(plural(1234, "person", "people")).toBe("1,234 people");
+  });
+
+  it("joins people and faces, leaving out a kind with none", () => {
+    expect(peopleAndFaces(2, 1)).toBe("2 people and 1 face");
+    expect(peopleAndFaces(1, 0)).toBe("1 person");
+    expect(peopleAndFaces(0, 3)).toBe("3 faces");
+    expect(peopleAndFaces(0, 0)).toBe("");
+  });
+
+  it("names every selected candidate and the anchor on the workbench's merge button", () => {
+    expect(mergeLabel([], "Person A")).toBe("Merge selected");
+    expect(mergeLabel([candidate("a")], "Person A")).toBe("Merge 1 person -> Person A");
+    expect(mergeLabel([candidate("a"), candidate("b"), candidate("f", { kind: "face" })], "Person A")).toBe("Merge 2 people and 1 face -> Person A");
+  });
+
+  it("labels a candidate by its kind and name, and an empty name as unnamed", () => {
+    expect(candidateLabel(candidate("a", { name: "Ann" }))).toBe("Ann");
+    expect(candidateLabel(candidate("a"))).toBe("Unnamed person");
+    expect(candidateLabel(candidate("a", { name: "" }))).toBe("Unnamed person");
+    expect(candidateLabel(candidate("f", { kind: "face", name: "Ann" }))).toBe("Loose face");
+  });
+
+  it("counts a run's progress, with the faces only where the run has some unless asked for", () => {
+    const people = run({ totals: { people: 1, faces: 0 }, done: { people_merged: 0, faces_assigned: 0 } });
+    expect(runCounts(people)).toBe("0 of 1 person");
+    expect(runCounts(people, true)).toBe("0 of 1 person, 0 of 0 faces");
+    expect(runCounts(run({ totals: { people: 1200, faces: 1 }, done: { people_merged: 1000, faces_assigned: 1 } }))).toBe("1,000 of 1,200 people, 1 of 1 face");
   });
 });
 

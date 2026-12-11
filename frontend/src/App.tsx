@@ -60,7 +60,7 @@ export default function App() {
         ) : (
           <div className="h-full overflow-y-auto p-6">
             <h2 className="mb-4 text-2xl font-bold">{page === "settings" ? "Settings" : "Status"}</h2>
-            {page === "settings" ? <SettingsPage /> : <StatusPage {...status} />}
+            {page === "settings" ? <SettingsPage status={status} /> : <StatusPage {...status} />}
           </div>
         )}
       </main>
