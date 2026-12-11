@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
+from stub_immich import CountThenHold
 from support import KEY, URL, library_stub
 
 from immich_people_merge.face_store import (
@@ -574,23 +575,6 @@ def test_cancel_during_a_load_ends_in_the_cancelled_state(corpus: Corpus) -> Non
     with pytest.raises(NotReady) as caught:
         bench.people()
     assert caught.value.state == "cancelled"
-
-
-class CountThenHold(StepSource):
-    """Reports the inner source's face count, then holds the face load until released."""
-
-    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
-        super().__init__(inner, release)
-        self.counted = threading.Event()
-
-    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
-        def report(count: int) -> None:
-            if expect is not None:
-                expect(count)
-            self.counted.set()
-            self.release.wait(5)
-
-        return self.inner.load_faces(checkpoint, report)
 
 
 def test_the_loading_status_carries_the_count_the_source_reads(corpus: Corpus) -> None:

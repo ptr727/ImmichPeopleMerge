@@ -20,7 +20,7 @@ const failed: StoreStatus = {
 describe("StorePanel in the error state", () => {
   it("offers a retry and shows why a retry itself failed", () => {
     const retry = vi.fn();
-    render(<StorePanel store={failed} fetchError="Refresh failed with HTTP 503" expectedFaces={null} onRetry={retry} />);
+    render(<StorePanel store={failed} fetchError="Refresh failed with HTTP 503" onRetry={retry} />);
     expect(screen.getByText("RuntimeError: database is gone")).toBeTruthy();
     expect(screen.getByTestId("refresh-error").textContent).toContain("HTTP 503");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -34,7 +34,7 @@ const cancelled: StoreStatus = { ...failed, state: "cancelled", error: null };
 describe("StorePanel while loading", () => {
   it("shows a spinner with a Cancel that cancels the load, and no progress bar", () => {
     const cancel = vi.fn();
-    render(<StorePanel store={loading} fetchError={null} expectedFaces={1000} onRetry={vi.fn()} onCancelLoad={cancel} />);
+    render(<StorePanel store={loading} fetchError={null} onRetry={vi.fn()} onCancelLoad={cancel} />);
     expect(screen.queryByRole("progressbar")).toBeNull();
     expect(screen.getByTestId("busy")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -42,14 +42,14 @@ describe("StorePanel while loading", () => {
   });
 
   it("names the count the load reads, and every face until the load has counted them", () => {
-    const { rerender } = render(<StorePanel store={loading} fetchError={null} expectedFaces={null} onRetry={vi.fn()} />);
+    const { rerender } = render(<StorePanel store={loading} fetchError={null} onRetry={vi.fn()} />);
     expect(screen.getByTestId("store-panel").textContent).toContain("Reading every face into memory.");
-    rerender(<StorePanel store={loading} fetchError={null} expectedFaces={12345} onRetry={vi.fn()} />);
+    rerender(<StorePanel store={{ ...loading, expected_faces: 12345 }} fetchError={null} onRetry={vi.fn()} />);
     expect(screen.getByTestId("store-panel").textContent).toContain("Reading about 12,345 faces into memory.");
   });
 
   it("disables Cancel once it was asked for", () => {
-    render(<StorePanel store={loading} fetchError={null} expectedFaces={null} cancelling onRetry={vi.fn()} />);
+    render(<StorePanel store={loading} fetchError={null} cancelling onRetry={vi.fn()} />);
     expect((screen.getByRole("button", { name: "Cancelling..." }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
@@ -57,7 +57,7 @@ describe("StorePanel while loading", () => {
 describe("StorePanel after a cancel", () => {
   it("says loading was cancelled and offers Load, which restarts it", () => {
     const load = vi.fn();
-    render(<StorePanel store={cancelled} fetchError={null} expectedFaces={null} onRetry={load} />);
+    render(<StorePanel store={cancelled} fetchError={null} onRetry={load} />);
     expect(screen.getByText("Loading was cancelled")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Load" }));
     expect(load).toHaveBeenCalledTimes(1);
@@ -65,7 +65,7 @@ describe("StorePanel after a cancel", () => {
 
   it("shows a refresh in flight as a spinner whose Cancel stops waiting", () => {
     const stop = vi.fn();
-    render(<StorePanel store={cancelled} fetchError={null} expectedFaces={null} refreshing onRetry={vi.fn()} onCancelRefresh={stop} />);
+    render(<StorePanel store={cancelled} fetchError={null} refreshing onRetry={vi.fn()} onCancelRefresh={stop} />);
     expect(screen.queryByText("Loading was cancelled")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(stop).toHaveBeenCalledTimes(1);

@@ -11,7 +11,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -147,6 +147,32 @@ class _LibrarySource:
             return AssignmentSnapshot(
                 people=people, face_person=dict(self._library.face_person), asset_edits=dict(self._library.asset_edits)
             )
+
+
+class CountThenHold:
+    """A `FaceSource` that reports the inner source's face count, sets `counted`, then holds until `release`."""
+
+    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
+        self.inner, self.release = inner, release
+        self.counted = threading.Event()
+
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        def report(count: int) -> None:
+            if expect is not None:
+                expect(count)
+            self.counted.set()
+            self.release.wait(5)
+
+        return self.inner.load_faces(checkpoint, report)
+
+    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
+        return self.inner.load_faces_by_id(face_ids)
+
+    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
+        return self.inner.load_person_faces(person_ids)
+
+    def load_assignments(self) -> AssignmentSnapshot:
+        return self.inner.load_assignments()
 
 
 @dataclass

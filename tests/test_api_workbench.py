@@ -11,7 +11,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from stub_immich import STUB_USER_ID, StubImmich
+from stub_immich import STUB_USER_ID, CountThenHold, StubImmich
 from support import KEY, URL, library_stub, make_app
 
 from immich_people_merge.api import Dependencies
@@ -755,26 +755,9 @@ class GatedSource:
         return self.inner.load_assignments()
 
 
-class CountedSource(GatedSource):
-    """Reports the inner source's face count, then holds the face load until released."""
-
-    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
-        super().__init__(inner, release)
-        self.counted = threading.Event()
-
-    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
-        def report(count: int) -> None:
-            if expect is not None:
-                expect(count)
-            self.counted.set()
-            self.release.wait(5)
-
-        return self.inner.load_faces(checkpoint, report)
-
-
 def test_store_reports_the_count_the_load_reads_while_loading(tmp_path: Path, corpus: Corpus) -> None:
     release = threading.Event()
-    source = CountedSource(FixtureSource(corpus.faces, corpus.assignments), release)
+    source = CountThenHold(FixtureSource(corpus.faces, corpus.assignments), release)
     bench = Workbench(source)
     client, _ = make_app(tmp_path, library_stub(corpus), bench)
     bench.start()

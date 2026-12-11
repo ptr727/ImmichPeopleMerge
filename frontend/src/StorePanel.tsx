@@ -33,7 +33,6 @@ function Elapsed() {
 interface Props {
   store: StoreStatus | null;
   fetchError: string | null;
-  expectedFaces: number | null;
   refreshing?: boolean;
   cancelling?: boolean;
   onRetry: () => void;
@@ -46,7 +45,6 @@ const nothing = () => undefined;
 export default function StorePanel({
   store,
   fetchError,
-  expectedFaces,
   refreshing = false,
   cancelling = false,
   onRetry,
@@ -142,6 +140,7 @@ export default function StorePanel({
     );
   }
 
+  const expectedFaces = store.expected_faces ?? null;
   return (
     <Panel title="Indexing faces" busy>
       <p>
