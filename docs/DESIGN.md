@@ -424,7 +424,7 @@ The error says the key cannot read its user and needs `user.read`.
 A load that gives up ends in the `error` state, and Refresh starts it again.
 Faces are filtered on `asset_face."ownerId"` and people on `person."ownerId"`, and a face's person is the `person` row that matches on both `"personGroupId"` and `"ownerId"`.
 Another owner's faces and people are never read, even where their person shares a `"personGroupId"` with one of the key owner's.
-The workbench is unconfigured only where configuration is missing, meaning no database URL or no API key.
+The workbench is unconfigured only where configuration is missing, meaning no database URL, no Immich URL, or no API key. Each has its own reason, and a missing Immich URL is named before a missing key, since no key can be used without it.
 A failed user lookup is never unconfigured, since Immich may simply be starting.
 
 A face is in the store only if it also has a `face_search` row, which an inner join enforces.

@@ -433,6 +433,24 @@ def test_production_wiring_without_a_key_stays_unconfigured(tmp_path: Path, corp
     assert "No Immich API key" in status.error
 
 
+def test_production_wiring_without_an_immich_url_names_the_url(tmp_path: Path, corpus: Corpus) -> None:
+    deps = production_deps(tmp_path, library_stub(corpus), database_url="postgresql://db.invalid/x", immich_url=None)
+    status = deps.workbench.status()
+    assert status.state == "unconfigured"
+    assert status.error is not None
+    assert "IMMICH_URL" in status.error
+    assert "API key" not in status.error
+
+
+def test_production_wiring_without_a_url_or_a_key_names_the_url_first(tmp_path: Path, corpus: Corpus) -> None:
+    deps = production_deps(
+        tmp_path, library_stub(corpus), database_url="postgresql://db.invalid/x", immich_url=None, api_key=None
+    )
+    status = deps.workbench.status()
+    assert status.error is not None
+    assert "IMMICH_URL" in status.error
+
+
 def test_production_wiring_reads_postgres_for_the_key_owner(
     tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
 ) -> None:
