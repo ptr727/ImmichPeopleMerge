@@ -13,6 +13,7 @@ from psycopg import conninfo, sql
 
 from immich_people_merge import postgres_source
 from immich_people_merge.face_store import AssetEdit, AssignmentSnapshot, FaceStore
+from immich_people_merge.immich_schema import check_database, connect_read_only
 from immich_people_merge.postgres_source import (
     BinaryCopyReader,
     CopyFormatError,
@@ -388,7 +389,14 @@ def test_load_faces_sizes_the_matrix_with_spare_rows_and_checks_the_dimension(sc
 
 @needs_database
 def test_the_session_is_read_only_and_utc(scratch: Scratch) -> None:
-    conn = PostgresSource(scratch.options, MINE)._connect()  # pyright: ignore[reportPrivateUsage]
-    with conn:
+    with connect_read_only(scratch.options) as conn:
         assert conn.execute("SHOW transaction_read_only").fetchone() == ("on",)
         assert conn.execute("SHOW TimeZone").fetchone() == ("UTC",)
+
+
+@needs_database
+def test_the_schema_the_queries_run_on_passes_the_schema_check(scratch: Scratch) -> None:
+    status = check_database(scratch.options)
+    assert status.error is None
+    assert status.missing == []
+    assert status.schema_ok

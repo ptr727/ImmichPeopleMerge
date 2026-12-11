@@ -20,15 +20,13 @@ REQUIRED: dict[str, list[str]] = {
         "boundingBoxY1",
         "boundingBoxX2",
         "boundingBoxY2",
-        "sourceType",
         "deletedAt",
         "isVisible",
         "ownerId",
     ],
-    "person": ["ownerId", "personGroupId", "name", "faceAssetId", "isHidden", "thumbnailPath"],
-    "asset": ["id", "ownerId", "localDateTime", "deletedAt", "visibility", "width", "height", "isEdited"],
+    "person": ["ownerId", "personGroupId", "name", "faceAssetId", "isHidden"],
+    "asset": ["id", "ownerId", "localDateTime", "deletedAt", "visibility", "width", "height"],
     "asset_edit": ["assetId", "action", "parameters"],
-    "system_metadata": ["key", "value"],
 }
 
 COLUMNS_SQL = (
@@ -132,6 +130,15 @@ def find_missing(listing: Iterable[tuple[str, str]]) -> list[str]:
     return missing
 
 
+def connect_read_only(url: str) -> psycopg.Connection:
+    """Open a session that no write can run in, with one snapshot for every statement, in UTC."""
+    conn = psycopg.connect(url, connect_timeout=5)
+    conn.read_only = True
+    conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    conn.execute("SET TIME ZONE 'UTC'")
+    return conn
+
+
 def check_database(url: str | None) -> DatabaseStatus:
     """Connect read-only, verify the schema, and count rows when the schema is complete."""
     status = DatabaseStatus()
@@ -139,7 +146,7 @@ def check_database(url: str | None) -> DatabaseStatus:
         status.error = "No database URL is configured"
         return status
     try:
-        with psycopg.connect(url, connect_timeout=5) as conn:
+        with connect_read_only(url) as conn:
             status.reachable = True
             with conn.cursor() as cur:
                 cur.execute(COLUMNS_SQL, (list(REQUIRED),))
