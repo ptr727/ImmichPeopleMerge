@@ -1,21 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, SMALL } from "./env";
-import { cards, chipState, openBrowser, personAction, personCards, pickAnchor } from "./helpers";
-
-interface Candidate {
-  id: string;
-  kind: string;
-  name: string | null;
-  is_hidden: boolean;
-  face_count: number;
-  best_distance: number;
-  known_companions: number;
-  in_cap_distances: number[];
-}
-
-async function candidatesOf(base: string, anchor: string): Promise<Candidate[]> {
-  return ((await (await fetch(`${base}/api/candidates?anchor=${anchor}`)).json()) as { candidates: Candidate[] }).candidates;
-}
+import { cards, chipState, openBrowser, personAction, personCards, pickAnchor, setSlider, candidatesOf, type CandidateSummary } from "./helpers";
 
 async function searchFor(page: Page, id: string) {
   const search = page.getByLabel("Search");
@@ -33,16 +18,6 @@ async function searchFor(page: Page, id: string) {
 async function findPerson(page: Page, base: string, id: string) {
   await openBrowser(page, base);
   return searchFor(page, id);
-}
-
-async function setSlider(page: Page, fraction: number): Promise<void> {
-  await page.locator("#distance-slider").evaluate((element, f) => {
-    const input = element as HTMLInputElement;
-    const value = (Number(input.min) + (Number(input.max) - Number(input.min)) * f).toFixed(2);
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, fraction);
-  await page.waitForTimeout(200);
 }
 
 const shownIds = (page: Page, limit: number) =>
@@ -166,13 +141,20 @@ test("Change person returns to the browser with its scroll, search, filters, and
   await expect(personCards(page).first()).toBeVisible();
   // Scroll far enough that the first page is gone, then wait for the pages there to load.
   await grid.evaluate((element) => (element.scrollTop = Math.min(element.scrollHeight / 3, 9000)));
-  await page.waitForTimeout(800);
+  const cardInView = () =>
+    grid.evaluate((element) => {
+      const view = element.getBoundingClientRect();
+      const inView = [...element.querySelectorAll<HTMLElement>("[data-person-id]")].find((card) => {
+        const box = card.getBoundingClientRect();
+        return box.top >= view.top && box.bottom <= view.bottom;
+      });
+      return inView?.dataset.personId ?? null;
+    });
+  await expect.poll(cardInView).not.toBeNull();
+  const id = await cardInView();
   const before = await grid.evaluate((element) => element.scrollTop);
   expect(before).toBeGreaterThan(1000);
-  const target = personCards(page).nth(3);
-  const id = await target.getAttribute("data-person-id");
-  expect(id).not.toBeNull();
-  await target.click();
+  await page.locator(`[data-person-id="${id}"]`).click();
   await expect(page).toHaveURL(new RegExp(`anchor=${id}`));
   await cards(page).first().waitFor();
 
@@ -194,7 +176,7 @@ test("Matching faces orders by the faces within the slider and follows it", asyn
   await page.getByLabel("Sort").selectOption("matching");
   const expected = async () => {
     const limit = Number(await page.locator("#distance-slider").inputValue());
-    const count = (c: Candidate) => c.in_cap_distances.filter((d) => d <= limit + 1e-9).length;
+    const count = (c: CandidateSummary) => c.in_cap_distances.filter((d) => d <= limit + 1e-9).length;
     return all
       .filter((c) => c.best_distance <= limit + 1e-9)
       .sort((a, b) => count(b) - count(a) || a.best_distance - b.best_distance || a.id.localeCompare(b.id))
@@ -213,6 +195,7 @@ test("Matching faces orders by the faces within the slider and follows it", asyn
     if (request.url().includes("/api/")) requests.push(request.url());
   });
   await setSlider(page, 0.2);
+  await page.waitForTimeout(50);
   const narrow = await expected();
   expect(await shownIds(page, 24)).toEqual(narrow);
   expect(narrow).not.toEqual(first);

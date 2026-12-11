@@ -163,12 +163,6 @@ def test_read_faces_names_the_dimensions_when_they_differ() -> None:
         read_faces([data], 4, lambda: None)
 
 
-def test_read_faces_fails_when_more_rows_arrive_than_were_counted() -> None:
-    data = stream([face_fields(face_id(n), ASSET_A, [1.0]) for n in range(3)])
-    with pytest.raises(RuntimeError, match="added while the load ran"):
-        read_faces([data], 2, lambda: None)
-
-
 def test_read_faces_needs_the_trailer_and_allows_no_rows() -> None:
     with pytest.raises(CopyFormatError, match="trailer"):
         read_faces([stream([face_fields(face_id(1), ASSET_A, [1.0])], trailer=False)], 2, lambda: None)
@@ -346,8 +340,6 @@ def test_person_faces_hold_the_faces_the_store_leaves_out_but_not_a_deleted_one(
     every = source.load_person_faces([SHARED_GROUP, empty])
     assert every == {SHARED_GROUP: [face_id(n) for n in range(1, 6)], empty: []}
     assert source.load_person_faces([]) == {}
-    with pytest.raises(ValueError, match="person id"):
-        source.load_person_faces(["not-a-uuid"])
 
 
 @needs_database

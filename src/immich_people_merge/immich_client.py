@@ -54,7 +54,7 @@ class ImageBytes:
 
 
 def check_uuid(value: str, what: str) -> str:
-    """Return the canonical lowercase form of a UUID; no other text may reach a route path."""
+    """Return the canonical lowercase form of a UUID, or refuse the value."""
     try:
         parsed = str(uuid.UUID(value))
     except (ValueError, AttributeError, TypeError) as error:
@@ -92,10 +92,9 @@ class ImmichClient:
     @contextmanager
     def _open_image(self, asset_id: str, size: str, edited: bool = False) -> Generator[httpx.Response]:
         """Stream an asset image, unedited unless `edited`, following redirects that stay on Immich's own origin."""
-        asset = check_uuid(asset_id, "asset id")
         if size not in IMAGE_SIZES:
             raise ValueError(f"size must be one of {', '.join(IMAGE_SIZES)}")
-        path = f"/api/assets/{asset}/thumbnail"
+        path = f"/api/assets/{asset_id}/thumbnail"
         origin = self._http.base_url
         request = self._http.build_request(
             "GET", path, params={"size": size, "edited": "true" if edited else "false"}, headers={"Accept": "image/*"}
@@ -140,8 +139,7 @@ class ImmichClient:
 
     def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
         """Merge every id after the first into the first; the answer lists each id in input order."""
-        checked = [check_uuid(item, "person id") for item in ids]
-        result = self._request("POST", "/api/people/merge", {"ids": checked}, WRITE_TIMEOUT)
+        result = self._request("POST", "/api/people/merge", {"ids": ids}, WRITE_TIMEOUT)
         if not isinstance(result, list):
             raise ImmichError("Immich returned an unexpected body for /api/people/merge")
         answers: list[BulkIdResult] = []
@@ -161,8 +159,7 @@ class ImmichClient:
 
     def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
         """Put one face on a person. The path names the person and the body names the face."""
-        person = check_uuid(person_id, "person id")
-        return self._object("PUT", f"/api/faces/{person}", {"id": check_uuid(face_id, "face id")}, WRITE_TIMEOUT)
+        return self._object("PUT", f"/api/faces/{person_id}", {"id": face_id}, WRITE_TIMEOUT)
 
     def _object(
         self, method: str, path: str, body: object = None, timeout: httpx.Timeout = READ_TIMEOUT

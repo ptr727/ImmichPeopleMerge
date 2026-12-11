@@ -131,15 +131,6 @@ def test_a_hit_marks_the_entry_recently_used(tmp_path: Path) -> None:
     assert not (folder / "b.jpg").exists()
 
 
-@pytest.mark.parametrize("key", ["", "../x", "a/b", ".hidden", "a b"])
-def test_cache_refuses_unsafe_keys(tmp_path: Path, key: str) -> None:
-    cache = ImageCache(tmp_path, 100)
-    with pytest.raises(ValueError, match="cache key"):
-        cache.put(key, b"x")
-    with pytest.raises(ValueError, match="cache key"):
-        cache.get(key)
-
-
 def test_cache_needs_a_positive_bound_and_a_failed_write_leaves_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

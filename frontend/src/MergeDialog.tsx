@@ -7,6 +7,7 @@ import { useMergePolling, usePersonName } from "./hooks";
 import {
   buildRequest,
   confirmLabel,
+  formatCount,
   headline,
   isRunning,
   mergeWarnings,
@@ -22,7 +23,6 @@ import {
 import Modal, { buttonClass, primaryClass } from "./Modal";
 import type { Candidate, MergeRun, RunPerson } from "./types";
 
-const number = new Intl.NumberFormat("en-US");
 const ROW = 44;
 
 export interface ConfirmInfo {
@@ -86,7 +86,7 @@ function Confirm({ info, onStarted, onCancel, onNotReady }: { info: ConfirmInfo;
         <div className="min-w-0">
           <p className="text-xs text-muted">Merge into</p>
           <p className="truncate font-semibold">{info.anchorName}</p>
-          {info.anchorFaces !== null && <p className="text-xs text-muted tabular-nums">{number.format(info.anchorFaces)} faces</p>}
+          {info.anchorFaces !== null && <p className="text-xs text-muted tabular-nums">{formatCount(info.anchorFaces)} faces</p>}
         </div>
       </div>
       <p data-testid="merge-summary">
@@ -129,7 +129,7 @@ function Confirm({ info, onStarted, onCancel, onNotReady }: { info: ConfirmInfo;
               </p>
               <p className="mt-1 pl-6 text-xs">
                 {item.items.join(", ")}
-                {item.more > 0 && `, and ${number.format(item.more)} more`}
+                {item.more > 0 && `, and ${formatCount(item.more)} more`}
               </p>
             </li>
           ))}
@@ -229,7 +229,7 @@ function ItemList({ title, items, lookup, recorded, testId }: { title: string; i
   return (
     <section aria-label={title} data-testid={testId} data-count={items.length}>
       <h3 className="mb-1 font-semibold">
-        {title} <span className="font-normal text-muted tabular-nums">({number.format(items.length)})</span>
+        {title} <span className="font-normal text-muted tabular-nums">({formatCount(items.length)})</span>
       </h3>
       {items.length === 0 ? (
         <p className="text-xs text-muted">None</p>

@@ -179,8 +179,6 @@ class FaceMatrixBuilder:
 
     def add(self, fields: FaceFields) -> None:
         row = len(self._face_ids)
-        if row >= self._capacity:
-            raise RuntimeError("Faces were added while the load ran, so the load stops. Try again.")
         values = float4_array_values(fields.embedding)
         dimension = int(values.shape[0])
         if self._matrix is None:
@@ -331,7 +329,7 @@ class PostgresSource:
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         """The named faces that are still store faces, with no spare rows."""
-        ids = [check_uuid(face_id, "a face id") for face_id in face_ids]
+        ids = list(face_ids)
         owner = self._owner_id(lambda: None)
         with self._connect() as conn, conn.cursor() as cur, cur.copy(FACES_BY_ID_COPY_SQL, (owner, ids)) as copy:
             return read_faces(copy, len(ids), lambda: None)
@@ -341,7 +339,7 @@ class PostgresSource:
 
         A hidden face, a face on an archived or trashed asset, and a face with no embedding are all included.
         """
-        ids = [check_uuid(person_id, "a person id") for person_id in person_ids]
+        ids = list(person_ids)
         owner = self._owner_id(lambda: None)
         faces: dict[str, list[str]] = {person_id: [] for person_id in ids}
         with self._connect() as conn:

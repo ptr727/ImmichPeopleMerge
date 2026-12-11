@@ -3,7 +3,8 @@ import { assetUrl } from "./api";
 import { CheckIcon } from "./icons";
 import { useFocusTrap, useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
-import { boxRect, fitRect, isNamed, zoomTransform } from "./logic";
+import { boxRect, fitRect, zoomTransform } from "./logic";
+import { candidateLabel } from "./merge";
 import type { AssetFaces, Candidate } from "./types";
 
 interface Props {
@@ -32,7 +33,7 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
 
   useFocusTrap(dialog);
 
-  const name = candidate.kind === "face" ? "Loose face" : isNamed(candidate) ? (candidate.name ?? "") : "Unnamed person";
+  const name = candidateLabel(candidate);
   const button =
     "rounded bg-white/15 px-3 py-1.5 text-sm font-medium text-white hover:bg-white/25 focus-visible:ring-2 focus-visible:ring-white focus-visible:outline-none";
 

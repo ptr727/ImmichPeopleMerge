@@ -267,7 +267,7 @@ One container, one process.
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
 | `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. |
-| `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Every id put in a path is checked as a UUID first. |
+| `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Each id it puts in a path is checked where it enters. `merge` checks a merge's ids as UUIDs, and an asset route serves only a face store asset. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today). The matrix is indexed by face id, with per-face asset id, person id, and box alongside. A `FaceSource` protocol has a `FixtureSource` for tests and the Postgres source below, so most tests need no database. The store adopts a float32 C-contiguous matrix as it is, with spare rows after the used ones. New faces are appended into the spare rows, and vanished faces are swap-removed. The last used row moves into the gap across every per-row array. |
@@ -424,7 +424,7 @@ The error says the key cannot read its user and needs `user.read`.
 A load that gives up ends in the `error` state, and Refresh starts it again.
 Faces are filtered on `asset_face."ownerId"` and people on `person."ownerId"`, and a face's person is the `person` row that matches on both `"personGroupId"` and `"ownerId"`.
 Another owner's faces and people are never read, even where their person shares a `"personGroupId"` with one of the key owner's.
-The workbench is unconfigured only where configuration is missing, meaning no database URL or no API key.
+The workbench is unconfigured only where configuration is missing, meaning no database URL, no Immich URL, or no API key. Each has its own reason, and a missing Immich URL is named before a missing key, since no key can be used without it.
 A failed user lookup is never unconfigured, since Immich may simply be starting.
 
 A face is in the store only if it also has a `face_search` row, which an inner join enforces.
@@ -582,7 +582,7 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
 | `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`. Each is as in the candidate engine's output with ISO 8601 dates, including `in_cap_distances` and `known_companions`. |
 | `GET /api/assets/{id}/faces` | Every face on the asset with its box, image size, person id, name, and hidden flag |
-| `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request meets an untested Immich version (Compatibility Rules item 6), or one with faces meets a key lacking `face.update`. 409 while a run is active, 502 when the key's permissions cannot be read, and 503 until the store is ready. |
+| `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request meets a key whose permissions Immich does not report, or an untested Immich version (Compatibility Rules item 6). 403 too when one with faces meets a key lacking `face.update`. 409 while a run is active, and 503 until the store is ready. 502 when a live request finds the key or `IMMICH_URL` unset, or reading the key's permissions fails. |
 | `GET /api/merge/current` | The running run's state document, else 404 |
 | `GET /api/merge/{run_id}` | A run's state document, from memory for a run started since the process began and else from the journal. 404 for an unknown id. |
 | `POST /api/merge/{run_id}/stop` | Body `{}`. Asks the run to stop after its current chunk or face group and answers the state document, which a finished run answers unchanged. 404 for an unknown id. |
@@ -623,6 +623,8 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
   It returns the key's permissions as a flat list of strings such as `person.merge`, and a full-access key reads `["all"]`.
   A key without `person.merge` forces dry-run mode, and the UI says so.
   The `dry_run` setting forces it regardless.
+  A key whose permissions Immich does not report forces nothing, since whether it holds `person.merge` is unknown.
+  With `dry_run` off, merging is refused until that is resolved, by the UI and at run start alike.
 - **Main key permissions needed:**
   `user.read`, `person.read`, `person.merge`, `face.read`, `face.update` (to put a loose face on a person), `asset.read`, and `asset.view`.
   `userPreference.read` shows the key owner's People preferences, and `userPreference.update` changes them.
@@ -949,7 +951,9 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
 2. **The mode is decided when the run starts.**
    With `dry_run` set the run is a dry run and Immich is not asked anything.
    Otherwise the key's permissions are read from Immich at that moment.
-   A key lacking `person.merge` makes the run a dry run.
+   A key whose permissions Immich does not report is refused with 403 before anything is journaled, since whether it holds `person.merge` is unknown.
+   The refusal's detail is the reason the confirmation dialog gives for the same state.
+   A key whose permissions were read and lack `person.merge` makes the run a dry run.
    A request with loose faces against a key lacking `face.update` is refused with 403 before anything is journaled.
    A live run then reads the server version.
    A version outside the tested range, or one that cannot be read, is refused with 403 before anything is journaled unless `PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true`.

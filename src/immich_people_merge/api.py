@@ -42,6 +42,7 @@ from immich_people_merge.workbench import (
 )
 
 NO_DATABASE_URL = "No database URL is configured, so there is no face source"
+NO_IMMICH_URL = "No Immich URL is configured (IMMICH_URL), so the owner of the faces cannot be resolved"
 NO_OWNER_KEY = "No Immich API key is configured, so the owner of the faces cannot be resolved"
 KEY_CANNOT_READ_USER = (
     "The API key cannot read its user, so the owner of the faces is unknown (the key needs user.read)"
@@ -748,7 +749,9 @@ def default_app_dependencies(env: Environment, client_factory: ClientFactory = _
 def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workbench:
     if env.database_url is None:
         return Workbench(None, unconfigured_reason=NO_DATABASE_URL)
-    if env.api_key is None or env.immich_url is None:
+    if env.immich_url is None:
+        return Workbench(None, unconfigured_reason=NO_IMMICH_URL)
+    if env.api_key is None:
         return Workbench(None, unconfigured_reason=NO_OWNER_KEY)
     return Workbench(PostgresSource(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory)))
 

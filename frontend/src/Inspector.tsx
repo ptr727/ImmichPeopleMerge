@@ -3,11 +3,10 @@ import { assetUrl, faceUrl, immichLink } from "./api";
 import { WarnIcon } from "./icons";
 import { useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
-import { fitRect, isNamed, matchingCount } from "./logic";
+import { fitRect, matchingCount } from "./logic";
+import { candidateLabel, plural } from "./merge";
 import type { AssetFaces, Candidate, Person, PersonFaces } from "./types";
 
-const number = new Intl.NumberFormat("en-US");
-const plural = (count: number) => `${number.format(count)} ${count === 1 ? "face" : "faces"}`;
 const dateFormat = new Intl.DateTimeFormat("en-US", { dateStyle: "medium" });
 
 function Label({ children }: { children: string }) {
@@ -110,7 +109,7 @@ export default function Inspector({ candidate, anchor, anchorId, externalUrl, ma
   const personLink = candidate.person_id ? immichLink(externalUrl, `/people/${candidate.person_id}`) : null;
   const photoLink = immichLink(externalUrl, `/photos/${candidate.best_face.asset_id}`);
   const anchorLink = immichLink(externalUrl, `/people/${anchorId}`);
-  const name = candidate.kind === "face" ? "Loose face" : isNamed(candidate) ? (candidate.name ?? "") : "Unnamed person";
+  const name = candidateLabel(candidate);
 
   return (
     <div className="space-y-4 p-4" data-testid="inspector" data-candidate={candidate.id}>
@@ -123,7 +122,7 @@ export default function Inspector({ candidate, anchor, anchorId, externalUrl, ma
             <span className="text-3xl font-semibold tabular-nums" data-testid="inspector-distance">
               {candidate.best_distance.toFixed(2)}
             </span>
-            <span className="text-xs text-muted">cosine distance, best of {plural(matchingCount(candidate, maxDistance))} in range</span>
+            <span className="text-xs text-muted">cosine distance, best of {plural(matchingCount(candidate, maxDistance), "face", "faces")} in range</span>
           </p>
         </div>
         {candidate.co_occurrence > 0 && (

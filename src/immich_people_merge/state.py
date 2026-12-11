@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 MIGRATIONS: list[str] = [
     """
@@ -161,8 +161,8 @@ def interrupt_open_merges(config_dir: Path) -> int:
         ).fetchall()
         now = _now()
         for journal_id, payload_json, results_json in open_rows:
-            results: dict[str, Any] = json.loads(results_json) if results_json else {}
-            results["unsent"] = _unsent_ids(json.loads(payload_json) if payload_json else {}, results)
+            results: dict[str, Any] = json.loads(results_json)
+            results["unsent"] = _unsent_ids(json.loads(payload_json), results)
             conn.execute(
                 "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ?, results_json = ? WHERE id = ?",
                 (now, json.dumps(results), journal_id),
@@ -181,7 +181,7 @@ def _merge_row(row: tuple[Any, ...]) -> dict[str, Any]:
         "anchor_id": row[3],
         "mode": row[4],
         "outcome": row[5],
-        "results": json.loads(row[6]) if row[6] else {},
+        "results": json.loads(row[6]),
     }
 
 
@@ -205,26 +205,14 @@ def get_merge(config_dir: Path, journal_id: int) -> dict[str, Any] | None:
 def get_merge_people(config_dir: Path, journal_id: int) -> list[dict[str, Any]]:
     """Return the name and feature face id each person had when the run was confirmed, from the journal payload.
 
-    An absent row, a payload that is not JSON, or a payload with no people list answers an empty list.
+    An absent row, or a payload with no people list, answers an empty list.
     """
     with closing(open_state(config_dir)) as conn:
         row = conn.execute("SELECT payload_json FROM merge_journal WHERE id = ?", (journal_id,)).fetchone()
-    if row is None or not row[0]:
+    if row is None:
         return []
-    try:
-        payload: Any = json.loads(row[0])
-    except ValueError:
-        return []
-    listed: Any = cast("dict[str, Any]", payload).get("people") if isinstance(payload, dict) else None
-    if not isinstance(listed, list):
-        return []
-    found: list[dict[str, Any]] = []
-    for entry in listed:  # pyright: ignore[reportUnknownVariableType]
-        if not isinstance(entry, dict):
-            continue
-        item = cast("dict[str, Any]", entry)
-        if isinstance(item.get("id"), str):
-            found.append(
-                {"id": item["id"], "name": item.get("name") or None, "feature_face_id": item.get("feature_face_id")}
-            )
-    return found
+    people: list[dict[str, Any]] = json.loads(row[0]).get("people", [])
+    return [
+        {"id": person["id"], "name": person["name"] or None, "feature_face_id": person["feature_face_id"]}
+        for person in people
+    ]
