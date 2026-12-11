@@ -430,24 +430,17 @@ def test_assigning_faces_without_face_update_is_refused_before_the_journal(tmp_p
 
 def test_unknown_key_permissions_refuse_a_live_run_before_the_face_store(live: Live) -> None:
     live.stub.report_permissions = False
-    reads: list[int] = []
-    real = live.workbench.merge_view
-
-    def watching(people: list[str], faces: list[str], every_face_of: Sequence[str] = ()):  # type: ignore[no-untyped-def]
-        reads.append(1)
-        return real(people, faces, every_face_of=every_face_of)
-
-    live.workbench.merge_view = watching  # type: ignore[method-assign]
     response = live.start(live.sources[:2])
     assert response.status_code == 403
     assert "whether it holds person.merge is unknown" in response.json()["detail"]
-    assert not reads
     assert not live.writes()
     assert list_merges(live.tmp_path / "cfg") == []
+    absent = {"anchor_id": str(uuid.uuid4()), "person_ids": live.sources[:2]}
+    assert live.client.post("/api/merge", json=absent).status_code == 403
     assert live.client.put("/api/settings", json={"dry_run": True}).status_code == 200
+    assert live.client.post("/api/merge", json=absent).status_code == 404
     document = live.run(live.sources[:2])
     assert (document["mode"], document["outcome"]) == ("dry_run", "simulated")
-    assert reads
 
 
 def test_a_failed_permission_read_is_refused_with_502(live: Live) -> None:
