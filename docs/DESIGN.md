@@ -1280,6 +1280,9 @@ No other operating system is required.
 - **"Also close to" warning.**
   Show when a candidate is nearly as close to another named person.
 - **Login through Immich** and multi-user support.
+- **Bulk accept on the Orientation tab** (#131).
+  Accept the proposed turns of many suspects in one action, for a detector proposing thousands of turns.
+  #131 lists what its design must settle, from the review of section 14.
 
 ## 11. Implementation Phases
 
@@ -1543,6 +1546,7 @@ A card with no turn picked cannot be accepted, and the apply route takes only 90
 Turns are accepted one card at a time, so the user sees each preview before its turn is sent.
 The grid sorts by confidence within a source, and a suspect with no confidence sorts last.
 No action accepts proposals in bulk in this version, since sources score confidence on different scales.
+Bulk accept is planned in #131 (section 10).
 A card names the asset's other edits, which the suspects route reads from `asset_edit` in `sequence` order.
 A turn is added to them rather than replacing them:
 
