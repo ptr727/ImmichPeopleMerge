@@ -2,7 +2,6 @@
 
 import io
 import os
-import re
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -19,7 +18,6 @@ CROP_PADDING = 1.4
 NEUTRAL_GRAY = (128, 128, 128)
 JPEG_QUALITY = 85
 EVICT_TO_FRACTION = 0.9
-_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # Raised whenever the crop rules change, so no cached crop or browser revalidation outlives the rules that made it.
 CROP_RULES_VERSION = 1
 # The transpose that turns an image clockwise by each quarter turn, as Immich turns a rotate edit.
@@ -141,14 +139,9 @@ class ImageCache:
         with self._lock:
             return self._total
 
-    def _path(self, key: str) -> Path:
-        if not _KEY.fullmatch(key):
-            raise ValueError("cache key has characters outside letters, digits, underscore, dot, and dash")
-        return self._directory / key
-
     def get(self, key: str) -> bytes | None:
         """Return the entry and mark it recently used, or None when absent."""
-        path = self._path(key)
+        path = self._directory / key
         try:
             data = path.read_bytes()
             os.utime(path)
@@ -158,7 +151,7 @@ class ImageCache:
 
     def put(self, key: str, data: bytes) -> None:
         """Store an entry, then evict the oldest entries when the cache is over its bound."""
-        path = self._path(key)
+        path = self._directory / key
         fd, temp_name = tempfile.mkstemp(dir=self._directory, suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as handle:

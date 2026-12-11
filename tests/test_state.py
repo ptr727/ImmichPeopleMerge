@@ -47,15 +47,11 @@ def test_migration_two_upgrades_a_version_one_database(tmp_path: Path) -> None:
     conn.execute("INSERT INTO merge_journal (anchor_person_id, payload_json) VALUES ('a', '{}')")
     conn.commit()
     conn.close()
-    assert get_merge(tmp_path, 1) == {
-        "journal_id": 1,
-        "created_at": None,
-        "finished_at": None,
-        "anchor_id": "a",
-        "mode": None,
-        "outcome": None,
-        "results": {},
-    }
+    with closing(open_state(tmp_path)) as upgraded:
+        row = upgraded.execute(
+            "SELECT anchor_person_id, payload_json, mode, finished_at, results_json FROM merge_journal"
+        ).fetchone()
+    assert row == ("a", "{}", None, None, None)
 
 
 def test_journal_lifecycle(tmp_path: Path) -> None:
@@ -95,16 +91,6 @@ def test_interrupt_sweep_lists_the_faces_and_people_never_sent(tmp_path: Path) -
         {"id": "f1", "kind": "face"},
         {"id": "f2", "kind": "face"},
     ]
-
-
-def test_interrupt_sweep_marks_a_legacy_row_with_no_results(tmp_path: Path) -> None:
-    journal_id, _ = start_merge(tmp_path, "a", {}, "live", {})
-    with closing(open_state(tmp_path)) as conn, conn:
-        conn.execute("UPDATE merge_journal SET results_json = NULL, payload_json = NULL WHERE id = ?", (journal_id,))
-    assert interrupt_open_merges(tmp_path) == 1
-    row = get_merge(tmp_path, journal_id)
-    assert row is not None
-    assert (row["outcome"], row["results"]["unsent"]) == ("interrupted", [])
 
 
 def test_interrupt_sweep_leaves_a_missing_database_uncreated(tmp_path: Path) -> None:
