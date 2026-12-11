@@ -685,7 +685,7 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
   `asset.edit.get` reads an asset's edits, and `asset.edit.create` writes them.
   `asset.edit.delete` removes an asset's only edit, which a turn back to 0 or an undo can need.
   A key without `asset.edit.get`, `asset.edit.create`, or `asset.edit.delete` makes every apply a dry run, and the tab says so.
-  `job.create`, with `asset.update`, sends the face detection request, and a key without them gets the link to Immich instead.
+  `job.create` sends the face detection request, and a key without it gets the link to Immich instead.
 - **Admin key permissions:**
   The key must belong to an admin, since every admin config route and `GET /queues` require one.
   `adminConfig.read` shows live settings.
@@ -1459,7 +1459,8 @@ Read in the server source at v3.4.2 and `v4.0.0-rc.1`, the same at both unless s
   A rotate edit never touches faces.
   Boxes detected before it stay in the unedited preview's space, and faces the detector missed on the sideways image stay missing.
 - **Detecting faces again** is `POST /assets/jobs` with `{assetIds, name: "refresh-faces"}`.
-  It needs `job.create`, and `asset.update` on each asset, and answers 204.
+  It needs `job.create`, and Immich refuses the whole request unless the key's owner owns every asset.
+  That check is ownership alone, never the key's `asset.update` permission, and the request answers 204.
   Detection runs on the edited preview where one exists, else on the unedited one.
   It keeps an existing face, and its person, only where a new box overlaps it with an IoU above 0.5.
   Every other machine-learning face on the asset is deleted with its person assignment.
@@ -1667,7 +1668,7 @@ The server sends it only for fixed assets whose current change is ready, and ref
 It also refuses with 409 while a merge or orientation run is active, since the detection deletes faces a merge may be moving.
 A live request is refused with 403 on an untested Immich version, read at each request, and a dry run is still allowed.
 It is a dry run where `dry_run` is true.
-A live request is refused with 403 where the key lacks `job.create` or `asset.update`, and each asset offers its link to Immich instead.
+A live request is refused with 403 where the key lacks `job.create`, and each asset offers its link to Immich instead.
 The asset's menu in Immich holds the same action.
 Where Immich does not report the key's permissions, a live request is refused with 403 until that is resolved, as a live merge is.
 The request takes the run manager's slot while it sends its chunks, so no run starts until every chunk has an outcome.
