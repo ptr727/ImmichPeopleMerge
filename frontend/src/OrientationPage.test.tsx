@@ -405,6 +405,31 @@ describe("OrientationPage", () => {
     await waitFor(() => expect(document.activeElement).toBe(card(3)));
   });
 
+  it("fills only the place of a card that left when a refused dismiss and a changed one share a read", async () => {
+    const server = serve([suspect(1), suspect(2), suspect(3)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(3)).toBeTruthy());
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    server.refuse = true;
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toMatch(/^Not changed/));
+    server.refuse = false;
+    act(() => card(2).focus());
+    press(2, "d");
+    await waitFor(() => expect(card(2).dataset.status).toBe("dismissed"));
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    await waitFor(() => expect(document.activeElement).toBe(card(3)));
+  });
+
   it("leaves no focus request behind when a dismiss empties the grid", async () => {
     const server = serve([suspect(1)]);
     render(<Harness />);

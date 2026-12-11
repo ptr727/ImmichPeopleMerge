@@ -493,7 +493,8 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const pendingFocus = useRef<number | null>(null);
   // The card index a dismiss or restore was made from, while the read after it may take that card away.
   // `until` is the version of the read that answers whether the card left.
-  const refocusAt = useRef<{ id: string; index: number; until: number } | null>(null);
+  // Each card the focus left from, by asset, with its index when its answer came, since several can wait for one read.
+  const refocusAt = useRef<{ cards: Map<string, number>; until: number } | null>(null);
   // A card stays busy after its dismiss or restore is answered, until the read that shows the new status lands.
   const holds = useRef(new Map<string, number>());
   const versionRef = useRef(version);
@@ -559,10 +560,12 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
       return;
     }
     refocusAt.current = null;
-    const listed = [...pages.values()].some((held) => held.some((suspect) => suspect.asset_id === target.id));
-    if (!lost || listed || count === 0) return;
+    const listed = new Set([...pages.values()].flatMap((held) => held.map((suspect) => suspect.asset_id)));
+    // The place to fill is the earliest of the cards that left. A card the read still lists keeps its place.
+    const left = [...target.cards].filter(([id]) => !listed.has(id)).map(([, index]) => index);
+    if (!lost || left.length === 0 || count === 0) return;
     // Only a card already drawn takes the focus, so no request is left pending to take it later from another control.
-    const next = Math.min(target.index, count - 1);
+    const next = Math.min(Math.min(...left), count - 1);
     if (scrollEl.querySelector(`[data-index="${next}"]`)) pendingFocus.current = next;
   });
 
@@ -670,10 +673,10 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
             // The card is found by its asset, since a read that landed while the request was out can have moved it.
             const drawn = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
             if (drawn?.contains(document.activeElement)) {
-              // A second dismiss answered before the first one's read lands supersedes it, and both cards leave in one read,
-              // so the place to fill is the earlier of the two.
-              const index = Math.min(Number(drawn.dataset.index), refocusAt.current?.index ?? Number.MAX_SAFE_INTEGER);
-              refocusAt.current = { id, index, until };
+              // A second dismiss answered before the first one's read lands joins it, and the later read decides both.
+              const cards = new Map(refocusAt.current?.cards ?? []);
+              cards.set(id, Number(drawn.dataset.index));
+              refocusAt.current = { cards, until };
             }
             if (result.changed.includes(id)) {
               patch(id, restoring ? "pending" : "dismissed");
