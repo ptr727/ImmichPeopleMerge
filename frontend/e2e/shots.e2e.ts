@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT, SMALL } from "./env";
-import { candidatesOf, cards, openBrowser, personCards, pickAnchor, revealAndSelect, setSlider, useTheme } from "./helpers";
+import { candidatesOf, cards, openBrowser, openOrientation, orientationAsset, personCards, pickAnchor, revealAndSelect, setSlider, suspectCard, useTheme } from "./helpers";
 
 const sizes = [
   { name: "1280x720", width: 1280, height: 720 },
@@ -34,29 +34,32 @@ async function settle(page: Page, problems: string[]): Promise<void> {
 const shot = async (page: Page, size: string, theme: string, state: string) =>
   page.screenshot({ path: `${OUT}/${size}/${theme}/${state}.png`, fullPage: false });
 
-test.beforeEach(() => {
-  test.skip(LARGE === "", "the screenshots need the large corpus");
-});
+// Watches the images a page loads, and records each that fails.
+function watchImages(page: Page): string[] {
+  const problems: string[] = [];
+  page.on("response", (response) => {
+    if (response.status() >= 400 && (response.url().includes("/img/") || response.request().resourceType() === "image")) {
+      problems.push(`${response.status()} ${response.url()}`);
+    }
+  });
+  page.on("requestfailed", (request) => {
+    const reason = request.failure()?.errorText ?? "failed";
+    if (reason !== "net::ERR_ABORTED" && (request.url().includes("/img/") || request.resourceType() === "image")) {
+      problems.push(`${reason} ${request.url()}`);
+    }
+  });
+  return problems;
+}
 
 for (const size of sizes) {
   for (const theme of themes) {
     test(`screenshots ${size.name} ${theme}`, async ({ page }) => {
+      test.skip(LARGE === "", "the screenshots need the large corpus");
       test.setTimeout(600_000);
       await page.setViewportSize({ width: size.width, height: size.height });
       const appMode = { live: false };
       await useTheme(page, theme, appMode);
-      const problems: string[] = [];
-      page.on("response", (response) => {
-        if (response.status() >= 400 && (response.url().includes("/img/") || response.request().resourceType() === "image")) {
-          problems.push(`${response.status()} ${response.url()}`);
-        }
-      });
-      page.on("requestfailed", (request) => {
-        const reason = request.failure()?.errorText ?? "failed";
-        if (reason !== "net::ERR_ABORTED" && (request.url().includes("/img/") || request.resourceType() === "image")) {
-          problems.push(`${reason} ${request.url()}`);
-        }
-      });
+      const problems = watchImages(page);
       const take = (state: string) => shot(page, size.name, theme, state);
 
       // Startup states come from interception, because the stub is ready before a page can load.
@@ -299,6 +302,72 @@ for (const size of sizes) {
       await page.getByRole("heading", { name: "Queue status" }).waitFor();
       await settle(page, problems);
       await take("17-settings");
+      expect(problems, "image problems during the run").toEqual([]);
+    });
+  }
+}
+
+// The Orientation tab's photos live in the small stub, so these shots need no large corpus.
+// They pick and accept turns in the page only, and their one import rejects every row, so the queue is left as it was.
+for (const size of sizes) {
+  for (const theme of themes) {
+    test(`orientation screenshots ${size.name} ${theme}`, async ({ page }) => {
+      test.setTimeout(300_000);
+      await page.setViewportSize({ width: size.width, height: size.height });
+      await useTheme(page, theme);
+      const problems = watchImages(page);
+      const take = (state: string) => shot(page, size.name, theme, state);
+
+      await openOrientation(page, SMALL);
+      await suspectCard(page, 1).focus();
+      await page.keyboard.press("2");
+      await page.keyboard.press("Enter");
+      await suspectCard(page, 2).focus();
+      await page.keyboard.press("3");
+      await suspectCard(page, 3).focus();
+      await settle(page, problems);
+      await take("27-orientation-grid");
+
+      await page.getByRole("radiogroup", { name: "Status" }).getByRole("radio", { name: /^All/ }).click();
+      await suspectCard(page, 8).waitFor();
+      await settle(page, problems);
+      await take("28-orientation-all-statuses");
+      await page.getByRole("radiogroup", { name: "Status" }).getByRole("radio", { name: /^Pending/ }).click();
+
+      await page.getByRole("button", { name: "Smart search" }).click();
+      await page.getByRole("dialog", { name: "Smart search" }).waitFor();
+      await take("29-orientation-search");
+      await page.keyboard.press("Escape");
+
+      await page.getByRole("button", { name: "Import CSV" }).click();
+      const importer = page.getByRole("dialog", { name: "Import proposals" });
+      await importer.getByRole("textbox", { name: "CSV" }).fill(["asset_id,turn,confidence", "not-an-id,90,", `${orientationAsset(15)},90,0.5`].join("\n"));
+      await importer.getByRole("button", { name: "Import" }).click();
+      await importer.getByTestId("import-summary").waitFor();
+      await take("30-orientation-import-result");
+      await importer.getByRole("button", { name: "Close" }).click();
+
+      await suspectCard(page, 1).focus();
+      await page.keyboard.press("?");
+      await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
+      await take("31-orientation-shortcut-help");
+      await page.keyboard.press("Escape");
+
+      await page.route("**/api/orientation/suspects?**", (route) =>
+        route.fulfill({ json: { total: 0, counts: { source: { duplicates: 0, import: 0, search: 0, flag: 0 }, status: { pending: 0, dismissed: 0, fixed: 0, "partner fixed": 0 } }, suspects: [] } }),
+      );
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.getByTestId("suspects-empty").waitFor();
+      await take("32-orientation-empty");
+      await page.unroute("**/api/orientation/suspects?**");
+
+      await page.route("**/api/orientation/suspects?**", (route) => route.fulfill({ status: 503, json: { detail: "PEOPLEMERGE_DATABASE_URL is not set" } }));
+      await page.goto(`${SMALL}/#/status`);
+      await page.goto(`${SMALL}/#/orientation`);
+      await page.reload();
+      await page.getByTestId("suspects-error").waitFor();
+      await take("33-orientation-unconfigured");
+      await page.unroute("**/api/orientation/suspects?**");
       expect(problems, "image problems during the run").toEqual([]);
     });
   }

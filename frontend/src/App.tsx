@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import { useLocationChange } from "./hooks";
+import OrientationPage, { useOrientationSession } from "./OrientationPage";
 import SettingsPage from "./SettingsPage";
 import StatusPage from "./StatusPage";
 import Workbench from "./Workbench";
 import { useStatus } from "./useStatus";
 
-type Page = "workbench" | "status" | "settings";
+type Page = "workbench" | "orientation" | "status" | "settings";
 
 export function pageFromHash(hash: string): Page {
   const path = hash.split("?")[0];
+  if (path === "#/orientation") return "orientation";
   if (path === "#/status") return "status";
   if (path === "#/settings") return "settings";
   return "workbench";
@@ -16,6 +18,7 @@ export function pageFromHash(hash: string): Page {
 
 const links: { page: Page; label: string; hash: string }[] = [
   { page: "workbench", label: "Workbench", hash: "#/" },
+  { page: "orientation", label: "Orientation", hash: "#/orientation" },
   { page: "status", label: "Status", hash: "#/status" },
   { page: "settings", label: "Settings", hash: "#/settings" },
 ];
@@ -24,6 +27,8 @@ export default function App() {
   const [page, setPage] = useState<Page>(() => pageFromHash(window.location.hash));
   const onLocationChange = useCallback(() => setPage(pageFromHash(window.location.hash)), []);
   const status = useStatus();
+  // The tab's filters and its picked and accepted turns outlive a visit to another page.
+  const orientation = useOrientationSession();
   const theme = status.data?.settings.theme ?? "dark";
 
   useLocationChange(onLocationChange);
@@ -57,6 +62,8 @@ export default function App() {
       <main className="min-h-0 flex-1">
         {page === "workbench" ? (
           <Workbench status={status.data} />
+        ) : page === "orientation" ? (
+          <OrientationPage session={orientation} externalUrl={status.data?.immich.external_url ?? null} />
         ) : (
           <div className="h-full overflow-y-auto p-6">
             <h2 className="mb-4 text-2xl font-bold">{page === "settings" ? "Settings" : "Status"}</h2>

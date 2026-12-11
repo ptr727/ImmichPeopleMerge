@@ -261,3 +261,73 @@ export interface MergeRun {
   started_at: string;
   finished_at: string | null;
 }
+
+// The Orientation tab (docs/DESIGN.md section 14).
+export type SuspectSource = "duplicates" | "import" | "search" | "flag";
+export type SuspectStatus = "pending" | "dismissed" | "fixed" | "partner fixed";
+export type FaceFilter = "any" | "at-most-one" | "none";
+// A clockwise quarter turn that makes the photo upright as its edited preview shows it.
+export type Turn = 90 | 180 | 270;
+
+// One edit as Immich's `asset_edit` holds it, in `sequence` order.
+export interface AssetEdit {
+  action: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface Suspect {
+  asset_id: string;
+  width: number;
+  height: number;
+  edits: AssetEdit[];
+  edits_fingerprint: string;
+  face_count: number;
+  source: SuspectSource;
+  pair_asset_id: string | null;
+  proposed_turn: Turn | null;
+  confidence: number | null;
+  status: SuspectStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SuspectsPage {
+  total: number;
+  counts: { source: Record<SuspectSource, number>; status: Record<SuspectStatus, number> };
+  suspects: Suspect[];
+}
+
+export interface SuspectQuery {
+  source: SuspectSource | null;
+  status: SuspectStatus | null;
+  faces: FaceFilter;
+}
+
+export interface ScanResult {
+  pairs: number;
+  added: number;
+  updated: number;
+  kept: number;
+  unscored: number;
+  error: string | null;
+}
+
+export interface SearchResult {
+  results: number;
+  rejected: number;
+  added: number;
+  updated: number;
+  kept: number;
+}
+
+export interface ImportResult {
+  added: number;
+  updated: number;
+  kept: number;
+  rejected: { line: number; asset_id: string; reason: string }[];
+}
+
+export interface StatusChange {
+  changed: string[];
+  skipped: { asset_id: string; status: SuspectStatus | null }[];
+}

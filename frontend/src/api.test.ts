@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, FACE_CROP_VERSION, detailText, faceUrl, postJson, putJson } from "./api";
+import { ApiError, FACE_CROP_VERSION, detailText, faceUrl, getJsonDetailed, postJson, putJson, suspectImageUrl, suspectsUrl } from "./api";
 
 describe("detailText", () => {
   it("reads a string detail", () => {
@@ -49,5 +49,32 @@ describe("postJson and putJson", () => {
     const error: unknown = await postJson("/api/x", {}).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ApiError);
     expect((error as ApiError).message).toBe("The server answered HTTP 502");
+  });
+});
+
+describe("getJsonDetailed", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends a plain GET and throws the server's detail", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 503, text: () => Promise.resolve('{"detail":"PEOPLEMERGE_DATABASE_URL is not set"}') });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getJsonDetailed("/api/orientation/suspects")).rejects.toMatchObject({ status: 503, message: "PEOPLEMERGE_DATABASE_URL is not set" });
+    expect(fetchMock.mock.calls[0][1]).toEqual({ signal: undefined });
+  });
+});
+
+describe("orientation URLs", () => {
+  it("leaves out an unset source and status", () => {
+    expect(suspectsUrl({ source: null, status: null, faces: "any" }, 0, 100)).toBe("/api/orientation/suspects?faces=any&limit=100&offset=0");
+    expect(suspectsUrl({ source: "import", status: "partner fixed", faces: "none" }, 200, 50)).toBe(
+      "/api/orientation/suspects?faces=none&limit=50&offset=200&source=import&status=partner+fixed",
+    );
+  });
+
+  it("asks for the edited preview only where the asset has edits, keyed by the fingerprint", () => {
+    expect(suspectImageUrl({ asset_id: "a/1", edits: [], edits_fingerprint: "f0" })).toBe("/img/asset/a%2F1?size=preview&f=f0");
+    expect(suspectImageUrl({ asset_id: "a", edits: [{ action: "rotate", parameters: { angle: 90 } }], edits_fingerprint: "f1" })).toBe(
+      "/img/asset/a?size=preview&edited=true&f=f1",
+    );
   });
 });

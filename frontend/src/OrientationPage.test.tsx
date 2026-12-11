@@ -1,0 +1,242 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ReviewEntry } from "./SuspectCard";
+import OrientationPage, { useOrientationSession } from "./OrientationPage";
+import type { Suspect, SuspectSource, SuspectStatus } from "./types";
+
+// Reports a grid wide enough for two cards a row, so the virtualizer renders them in jsdom.
+class SizedObserver {
+  private readonly callback: ResizeObserverCallback;
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+  }
+  observe(): void {
+    this.callback([{ contentRect: { width: 600, height: 900 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+  }
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
+  return {
+    asset_id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+    width: 400,
+    height: 300,
+    edits: [],
+    edits_fingerprint: `fp-${n}`,
+    face_count: 1,
+    source: "import",
+    pair_asset_id: null,
+    proposed_turn: 90,
+    confidence: 0.9 - n / 100,
+    status: "pending",
+    created_at: "2026-01-01T00:00:00+00:00",
+    updated_at: "2026-01-01T00:00:00+00:00",
+    ...patch,
+  };
+}
+
+interface Server {
+  queue: Suspect[];
+  gets: URL[];
+  posts: { url: string; body: unknown }[];
+}
+
+function serve(queue: Suspect[]): Server {
+  const server: Server = { queue, gets: [], posts: [] };
+  const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      const parsed = new URL(url, "http://app.example.invalid");
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { asset_ids: string[] };
+        server.posts.push({ url: parsed.pathname, body });
+        const target: SuspectStatus = parsed.pathname.endsWith("/dismiss") ? "dismissed" : "pending";
+        const changed = body.asset_ids.filter((id) => server.queue.some((item) => item.asset_id === id));
+        server.queue = server.queue.map((item) => (changed.includes(item.asset_id) ? { ...item, status: target } : item));
+        return answer({ changed, skipped: [] });
+      }
+      server.gets.push(parsed);
+      const status = parsed.searchParams.get("status");
+      const source = parsed.searchParams.get("source");
+      const chosen = server.queue.filter((item) => (status === null || item.status === status) && (source === null || item.source === source));
+      const offset = Number(parsed.searchParams.get("offset"));
+      const limit = Number(parsed.searchParams.get("limit"));
+      const count = <K extends string>(names: K[], of: (item: Suspect) => K) =>
+        Object.fromEntries(names.map((name) => [name, server.queue.filter((item) => of(item) === name).length]));
+      return answer({
+        total: chosen.length,
+        counts: {
+          source: count<SuspectSource>(["duplicates", "import", "search", "flag"], (item) => item.source),
+          status: count<SuspectStatus>(["pending", "dismissed", "fixed", "partner fixed"], (item) => item.status),
+        },
+        suspects: chosen.slice(offset, offset + limit),
+      });
+    }),
+  );
+  return server;
+}
+
+function Harness({ onApply, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; shown?: boolean }) {
+  const session = useOrientationSession();
+  return shown ? <OrientationPage session={session} externalUrl="http://immich.example.invalid" onApply={onApply} /> : <p>elsewhere</p>;
+}
+
+function Toggle() {
+  const [shown, setShown] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setShown((previous) => !previous)}>
+        toggle
+      </button>
+      <Harness shown={shown} />
+    </>
+  );
+}
+
+const card = (n: number) => document.querySelector<HTMLElement>(`[data-asset-id="${suspect(n).asset_id}"]`)!;
+const press = (n: number, key: string) => fireEvent.keyDown(card(n), { key });
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", SizedObserver);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("OrientationPage", () => {
+  it("shows the pending suspects with their counts and the proposed turn marked", async () => {
+    const server = serve([suspect(1), suspect(2, { source: "search", proposed_turn: null, confidence: null }), suspect(3, { status: "dismissed" })]);
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    expect(server.gets[0].searchParams.get("status")).toBe("pending");
+    expect(screen.getByRole("radio", { name: "Imported 2" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Dismissed 1" })).toBeTruthy();
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    expect(within(card(1)).getAllByTestId("proposed-mark")).toHaveLength(1);
+    expect(within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }).contains(within(card(1)).getByTestId("proposed-mark"))).toBe(true);
+    expect(within(card(2)).queryByTestId("proposed-mark")).toBeNull();
+    expect(within(card(1)).getByRole("link", { name: "Open in Immich" }).getAttribute("href")).toBe(`http://immich.example.invalid/photos/${suspect(1).asset_id}`);
+  });
+
+  it("picks a turn with 2 to 4, resets with 1, and accepts and un-accepts with Enter", async () => {
+    serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "Enter");
+    expect(screen.getByTestId("orientation-note").textContent).toBe("Pick a turn first, with 2, 3, or 4.");
+    expect(card(1).dataset.accepted).toBe("false");
+
+    press(1, "3");
+    expect(card(1).dataset.shownTurn).toBe("180");
+    press(1, "Enter");
+    expect(card(1).dataset.accepted).toBe("true");
+    expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted");
+    press(1, "Enter");
+    expect(card(1).dataset.accepted).toBe("false");
+    press(1, "Enter");
+    press(1, "4");
+    expect(card(1).dataset.shownTurn).toBe("270");
+    expect(card(1).dataset.accepted).toBe("false");
+    press(1, "1");
+    expect(card(1).dataset.shownTurn).toBe("0");
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+  });
+
+  it("dismisses with D, dropping the card's acceptance, and restores from the dismissed filter", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "2");
+    press(1, "Enter");
+    expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted");
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    expect(server.posts).toEqual([{ url: "/api/orientation/dismiss", body: { asset_ids: [suspect(1).asset_id] } }]);
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+
+    fireEvent.click(screen.getByRole("radio", { name: "Dismissed 1" }));
+    await waitFor(() => expect(card(1)?.dataset.status).toBe("dismissed"));
+    press(1, "2");
+    expect(card(1).dataset.shownTurn).toBe("0");
+    press(1, "D");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("0 suspects"));
+    expect(server.posts[1]).toEqual({ url: "/api/orientation/restore", body: { asset_ids: [suspect(1).asset_id] } });
+  });
+
+  it("leaves a fixed or partner-fixed card unturnable and undismissable", async () => {
+    const server = serve([suspect(1, { status: "fixed" }), suspect(2, { status: "partner fixed" })]);
+    render(<Harness />);
+    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    for (const n of [1, 2]) {
+      press(n, "2");
+      expect(card(n).dataset.shownTurn).toBe("0");
+      press(n, "d");
+    }
+    expect(server.posts).toEqual([]);
+    expect(screen.getByTestId("orientation-note").textContent).toBe("A suspect showing partner fixed cannot be dismissed.");
+    expect(within(card(1)).getByTestId("suspect-status").textContent).toBe("Fixed");
+  });
+
+  it("keeps the apply action disabled with its reason until an apply is wired in, then hands it the accepted turns", async () => {
+    serve([suspect(1), suspect(2)]);
+    const { unmount } = render(<Harness />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    const apply = () => screen.getByRole("button", { name: /^Apply/ });
+    expect((apply() as HTMLButtonElement).disabled).toBe(true);
+    expect(apply().getAttribute("aria-describedby")).toBe("apply-unavailable");
+    unmount();
+
+    const onApply = vi.fn();
+    render(<Harness onApply={onApply} />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    press(2, "4");
+    press(2, "Enter");
+    press(1, "2");
+    press(1, "Enter");
+    fireEvent.click(apply());
+    const entries = onApply.mock.calls[0][0] as ReviewEntry[];
+    expect(entries.map((entry) => [entry.suspect.asset_id, entry.turn])).toEqual([
+      [suspect(2).asset_id, 270],
+      [suspect(1).asset_id, 90],
+    ]);
+  });
+
+  it("keeps the picked and accepted turns while another page is shown", async () => {
+    serve([suspect(1)]);
+    render(<Toggle />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "3");
+    press(1, "Enter");
+    fireEvent.click(screen.getByRole("button", { name: "toggle" }));
+    expect(screen.getByText("elsewhere")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "toggle" }));
+    await waitFor(() => expect(card(1)?.dataset.accepted).toBe("true"));
+    expect(card(1).dataset.shownTurn).toBe("180");
+  });
+
+  it("drops a pick when a fresh read shows the suspect's edits changed", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "2");
+    press(1, "Enter");
+    server.queue = [suspect(1, { edits_fingerprint: "changed" })];
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted"));
+    expect(card(1).dataset.shownTurn).toBe("0");
+  });
+});

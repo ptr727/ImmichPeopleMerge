@@ -1,0 +1,321 @@
+// A suspect's card, and the review model its keys and controls change: the picked and accepted turns.
+import { memo } from "react";
+import { immichLink, suspectImageUrl } from "./api";
+import { CheckIcon } from "./icons";
+import type { AssetEdit, FaceFilter, Suspect, SuspectQuery, SuspectSource, SuspectStatus, Turn } from "./types";
+
+export const SUSPECTS_PAGE = 100;
+export const TURNS: readonly Turn[] = [90, 180, 270];
+// The angles a card draws its preview in, the current picture first, in the order of the keys 1 to 4.
+export const ANGLES: readonly (0 | Turn)[] = [0, ...TURNS];
+export const DEFAULT_SUSPECT_QUERY: SuspectQuery = { source: null, status: "pending", faces: "any" };
+
+export const SOURCES: readonly SuspectSource[] = ["duplicates", "import", "search", "flag"];
+export const STATUSES: readonly SuspectStatus[] = ["pending", "dismissed", "fixed", "partner fixed"];
+
+const sourceLabels: Record<SuspectSource, string> = { duplicates: "Duplicates", import: "Imported", search: "Search", flag: "Flagged" };
+const statusLabels: Record<SuspectStatus, string> = { pending: "Pending", dismissed: "Dismissed", fixed: "Fixed", "partner fixed": "Partner fixed" };
+export const FACE_FILTERS: { value: FaceFilter; label: string }[] = [
+  { value: "any", label: "Any" },
+  { value: "at-most-one", label: "At most one" },
+  { value: "none", label: "None" },
+];
+
+export const sourceLabel = (source: SuspectSource): string => sourceLabels[source];
+export const statusLabel = (status: SuspectStatus): string => statusLabels[status];
+
+// The key that picks an angle: 1 is the current picture, and 2 to 4 the turns.
+export function angleForKey(key: string): 0 | Turn | null {
+  const index = ["1", "2", "3", "4"].indexOf(key);
+  return index < 0 ? null : ANGLES[index];
+}
+
+export const keyForAngle = (angle: 0 | Turn): string => String(ANGLES.indexOf(angle) + 1);
+
+export function queryKey(query: SuspectQuery): string {
+  return JSON.stringify([query.source, query.status, query.faces]);
+}
+
+export function describeEdit(edit: AssetEdit): string {
+  const { action, parameters } = edit;
+  if (action === "rotate" && typeof parameters.angle === "number") return `rotate ${parameters.angle}°`;
+  if (action === "mirror" && typeof parameters.axis === "string") return `mirror ${parameters.axis}`;
+  return action;
+}
+
+export const describeEdits = (edits: readonly AssetEdit[]): string => edits.map(describeEdit).join(", ");
+
+export const formatConfidence = (confidence: number | null): string | null => (confidence === null ? null : confidence.toFixed(2));
+
+// A turn can be picked and accepted only on a suspect showing pending.
+// A fixed one offers undo instead, a partner-fixed one is refused by the apply, and a dismissed one is restored first.
+export const canTurn = (suspect: Suspect): boolean => suspect.status === "pending";
+
+// One card's picked turn, and whether it is accepted, with the suspect as the card showed it.
+// An accepted turn is always the one the card shows, since a new pick or a reset drops the acceptance.
+export interface ReviewEntry {
+  suspect: Suspect;
+  turn: Turn;
+  accepted: boolean;
+}
+
+// The picked turns by asset, in the order they were picked or accepted, the newest acceptance last.
+export type Review = ReadonlyMap<string, ReviewEntry>;
+
+export const EMPTY_REVIEW: Review = new Map();
+
+// The angle a card shows: its picked turn, else its current picture.
+export const shownAngle = (review: Review, assetId: string): 0 | Turn => review.get(assetId)?.turn ?? 0;
+
+// Picks a turn, or with 0 returns the card to its current picture, dropping any acceptance either way.
+// Picking the turn a card already shows changes nothing, so an accepted card stays accepted.
+export function pick(review: Review, suspect: Suspect, angle: 0 | Turn): Review {
+  if (!canTurn(suspect)) return review;
+  const entry = review.get(suspect.asset_id);
+  if (angle === 0) {
+    if (entry === undefined) return review;
+    const next = new Map(review);
+    next.delete(suspect.asset_id);
+    return next;
+  }
+  if (entry?.turn === angle) return review;
+  return new Map(review).set(suspect.asset_id, { suspect, turn: angle, accepted: false });
+}
+
+// Accepts the picked turn, or un-accepts an accepted one; a card with no turn picked cannot be accepted.
+export function toggleAccept(review: Review, suspect: Suspect): Review {
+  const entry = review.get(suspect.asset_id);
+  if (entry === undefined || !canTurn(suspect)) return review;
+  const next = new Map(review);
+  // Accepting moves the entry last, so the accepted turns keep the order they were accepted in.
+  next.delete(suspect.asset_id);
+  next.set(suspect.asset_id, { ...entry, suspect, accepted: !entry.accepted });
+  return next;
+}
+
+export function drop(review: Review, assetIds: readonly string[]): Review {
+  if (!assetIds.some((id) => review.has(id))) return review;
+  const next = new Map(review);
+  for (const id of assetIds) next.delete(id);
+  return next;
+}
+
+export function clearAccepted(review: Review): Review {
+  return new Map([...review].filter(([, entry]) => !entry.accepted));
+}
+
+// Brings the picks in line with a fresh read of the queue.
+// A suspect that no longer shows pending, or whose edits changed, loses its pick, since a turn is relative to the edits
+// it was picked against.
+export function reconcile(review: Review, suspects: readonly Suspect[]): Review {
+  let next: Map<string, ReviewEntry> | null = null;
+  for (const suspect of suspects) {
+    const entry = review.get(suspect.asset_id);
+    if (entry === undefined || entry.suspect === suspect) continue;
+    next ??= new Map(review);
+    if (!canTurn(suspect) || suspect.edits_fingerprint !== entry.suspect.edits_fingerprint) next.delete(suspect.asset_id);
+    else next.set(suspect.asset_id, { ...entry, suspect });
+  }
+  return next ?? review;
+}
+
+export const acceptedEntries = (review: Review): ReviewEntry[] => [...review.values()].filter((entry) => entry.accepted);
+
+// One item of the apply route's body, `{items: [{asset_id, turn, edits_fingerprint}]}`.
+export interface ApplyItem {
+  asset_id: string;
+  turn: Turn;
+  edits_fingerprint: string;
+}
+
+export const applyItems = (review: Review): ApplyItem[] =>
+  acceptedEntries(review).map(({ suspect, turn }) => ({ asset_id: suspect.asset_id, turn, edits_fingerprint: suspect.edits_fingerprint }));
+
+export function describeSuspect(suspect: Suspect, entry: ReviewEntry | undefined): string {
+  const parts = [`Photo ${suspect.asset_id.slice(0, 8)}`, `from ${sourceLabel(suspect.source).toLowerCase()}`];
+  const confidence = formatConfidence(suspect.confidence);
+  if (confidence !== null) parts.push(`confidence ${confidence}`);
+  parts.push(suspect.proposed_turn === null ? "no proposed turn" : `proposed turn ${suspect.proposed_turn}°`);
+  if (entry !== undefined) parts.push(`${entry.accepted ? "accepted" : "picked"} turn ${entry.turn}°`);
+  parts.push(`${suspect.face_count} ${suspect.face_count === 1 ? "face" : "faces"}`);
+  if (suspect.edits.length > 0) parts.push(`edits: ${describeEdits(suspect.edits)}`);
+  if (suspect.status !== "pending") parts.push(statusLabel(suspect.status).toLowerCase());
+  return parts.join(", ");
+}
+
+// The CSS rotation that draws the edited preview turned clockwise by `angle`.
+export const rotation = (angle: 0 | Turn): string => `rotate(${angle}deg)`;
+
+export const CARD_WIDTH = 296;
+export const CARD_PAD = 6;
+export const TILE_GAP = 4;
+export const CAPTION_HEIGHT = 92;
+
+export const tileSize = (cardWidth: number): number => Math.floor((cardWidth - CARD_PAD * 2 - TILE_GAP) / 2);
+export const cardHeight = (cardWidth: number): number => CARD_PAD * 2 + tileSize(cardWidth) * 2 + TILE_GAP + CAPTION_HEIGHT;
+
+const small =
+  "rounded px-2 py-0.5 text-xs font-medium whitespace-nowrap focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50";
+
+interface Props {
+  suspect: Suspect;
+  index: number;
+  width: number;
+  entry: ReviewEntry | undefined;
+  focused: boolean;
+  busy: boolean;
+  externalUrl: string | null;
+  onPick: (suspect: Suspect, angle: 0 | Turn) => void;
+  onAccept: (suspect: Suspect) => void;
+  onDismiss: (suspect: Suspect) => void;
+  onFocus: (index: number) => void;
+  onKey: (event: React.KeyboardEvent, index: number, suspect: Suspect) => void;
+}
+
+// Moves focus back to the card after a click on one of its controls, so its keys keep working.
+function refocus(event: React.MouseEvent<HTMLElement>): void {
+  event.currentTarget.closest<HTMLElement>("[data-asset-id]")?.focus({ preventScroll: true });
+}
+
+const SuspectCard = memo(function SuspectCard(props: Props) {
+  const { suspect, index, width, entry, focused, busy, externalUrl } = props;
+  const tile = tileSize(width);
+  const shown = entry?.turn ?? 0;
+  const turnable = canTurn(suspect);
+  const accepted = entry?.accepted === true;
+  const confidence = formatConfidence(suspect.confidence);
+  const link = immichLink(externalUrl, `/photos/${suspect.asset_id}`);
+  const image = suspectImageUrl(suspect);
+  const restorable = suspect.status === "dismissed";
+  const dismissable = suspect.status === "pending" || restorable;
+  return (
+    <div
+      role="gridcell"
+      tabIndex={focused ? 0 : -1}
+      data-index={index}
+      data-asset-id={suspect.asset_id}
+      data-status={suspect.status}
+      data-shown-turn={shown}
+      data-accepted={accepted}
+      aria-label={describeSuspect(suspect, entry)}
+      aria-keyshortcuts="1 2 3 4 Enter D"
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) props.onFocus(index);
+      }}
+      onKeyDown={(event) => props.onKey(event, index, suspect)}
+      className={`shrink-0 rounded-lg bg-panel outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface ${
+        accepted ? "ring-[3px] ring-accent" : "ring-1 ring-line"
+      }`}
+      style={{ width, height: cardHeight(width), padding: CARD_PAD }}
+    >
+      <div className="grid grid-cols-2" style={{ gap: TILE_GAP }}>
+        {ANGLES.map((angle) => {
+          const current = angle === shown;
+          const proposed = angle !== 0 && angle === suspect.proposed_turn;
+          return (
+            <button
+              key={angle}
+              type="button"
+              tabIndex={-1}
+              disabled={!turnable && angle !== 0}
+              aria-pressed={current}
+              aria-label={angle === 0 ? "Current picture (key 1)" : `Turn ${angle}° clockwise (key ${keyForAngle(angle)})`}
+              title={angle === 0 ? "1: the current picture" : `${keyForAngle(angle)}: turn ${angle}° clockwise`}
+              onClick={(event) => {
+                props.onPick(suspect, angle);
+                refocus(event);
+              }}
+              className={`relative block overflow-hidden rounded bg-raised focus-visible:outline-none disabled:cursor-default disabled:opacity-50 ${
+                current ? "ring-[3px] ring-accent ring-inset" : turnable ? "hover:ring-2 hover:ring-line hover:ring-inset" : ""
+              }`}
+              style={{ width: tile, height: tile }}
+            >
+              <img
+                src={image}
+                alt=""
+                decoding="async"
+                draggable={false}
+                className="pointer-events-none block h-full w-full object-contain"
+                style={{ transform: rotation(angle) }}
+              />
+              <span className="absolute top-1 left-1 rounded bg-black/75 px-1.5 py-px text-[11px] leading-4 font-semibold text-white tabular-nums">
+                {keyForAngle(angle)}
+                <span className="font-normal"> {angle === 0 ? "as is" : `${angle}°`}</span>
+              </span>
+              {proposed && (
+                <span data-testid="proposed-mark" className="absolute right-1 bottom-1 rounded bg-accent px-1.5 py-px text-[11px] leading-4 font-semibold text-on-accent">
+                  Proposed
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div className="mt-1.5 flex flex-col gap-1 text-xs leading-4" style={{ height: CAPTION_HEIGHT - 6 }}>
+        <div className="flex items-center justify-between gap-2">
+          <span className="truncate">
+            <span className="font-semibold">{sourceLabel(suspect.source)}</span>
+            {confidence !== null && <span className="text-muted tabular-nums"> {confidence}</span>}
+            {suspect.pair_asset_id !== null && <span className="text-muted"> pair</span>}
+          </span>
+          <span className="shrink-0 text-muted tabular-nums">
+            {suspect.face_count} {suspect.face_count === 1 ? "face" : "faces"}
+          </span>
+        </div>
+        <div className="flex items-center gap-2 truncate text-muted">
+          {suspect.status !== "pending" && (
+            <span data-testid="suspect-status" className="shrink-0 rounded bg-warn-bg px-1.5 font-medium text-warn-fg">
+              {statusLabel(suspect.status)}
+            </span>
+          )}
+          <span className="truncate" title={suspect.edits.length > 0 ? describeEdits(suspect.edits) : undefined}>
+            {suspect.edits.length > 0 ? `Edits: ${describeEdits(suspect.edits)}` : "No edits"}
+          </span>
+        </div>
+        <div className="mt-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-pressed={accepted}
+            disabled={!turnable || entry === undefined}
+            title={entry === undefined ? "Pick a turn first, with 2, 3, or 4" : accepted ? "Enter: un-accept this turn" : "Enter: accept this turn"}
+            onClick={(event) => {
+              props.onAccept(suspect);
+              refocus(event);
+            }}
+            className={`${small} inline-flex items-center gap-1 ${accepted ? "bg-accent text-on-accent" : "bg-raised text-fg hover:bg-line"}`}
+          >
+            {accepted && <CheckIcon />}
+            {accepted ? `Accepted ${entry.turn}°` : entry === undefined ? "Accept" : `Accept ${entry.turn}°`}
+          </button>
+          <button
+            type="button"
+            tabIndex={-1}
+            disabled={!dismissable || busy}
+            title={restorable ? "D: return to pending" : "D: dismiss this suspect"}
+            onClick={(event) => {
+              props.onDismiss(suspect);
+              refocus(event);
+            }}
+            className={`${small} bg-raised text-fg hover:bg-line`}
+          >
+            {restorable ? "Restore" : "Dismiss"}
+          </button>
+          {link !== null && (
+            <a
+              href={link}
+              target="_blank"
+              rel="noreferrer"
+              tabIndex={-1}
+              className="ml-auto rounded px-1 text-xs font-medium whitespace-nowrap text-accent hover:underline focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              Open in Immich
+            </a>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export default SuspectCard;

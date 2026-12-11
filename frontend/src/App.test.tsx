@@ -1,6 +1,7 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App, { pageFromHash } from "./App";
+import { IdleObserver } from "./testStubs";
 import type { Status } from "./types";
 
 const status: Status = {
@@ -153,6 +154,25 @@ describe("Routing", () => {
     expect(pageFromHash("#/?anchor=abc")).toBe("workbench");
     expect(pageFromHash("#/status")).toBe("status");
     expect(pageFromHash("#/settings")).toBe("settings");
+    expect(pageFromHash("#/orientation")).toBe("orientation");
+  });
+
+  it("shows the Orientation tab, with the setting an unconfigured queue names", async () => {
+    window.location.hash = "#/orientation";
+    vi.stubGlobal("ResizeObserver", IdleObserver);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url.startsWith("/api/orientation/")
+            ? { ok: false, status: 503, text: () => Promise.resolve('{"detail":"PEOPLEMERGE_DATABASE_URL is not set"}') }
+            : { ok: true, status: 200, json: () => Promise.resolve(status) },
+        ),
+      ),
+    );
+    render(<App />);
+    expect(screen.getByRole("link", { name: "Orientation" }).getAttribute("aria-current")).toBe("page");
+    await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toContain("PEOPLEMERGE_DATABASE_URL is not set"));
   });
 
   it("shows the workbench at the root and applies the theme from the settings", async () => {
