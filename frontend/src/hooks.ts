@@ -177,7 +177,7 @@ export interface JsonState<T> {
 }
 
 const cache = new Map<string, unknown>();
-const CACHE_LIMIT = 400;
+export const CACHE_LIMIT = 400;
 let epoch = 0;
 const listeners = new Set<() => void>();
 const subscribe = (listener: () => void) => {
