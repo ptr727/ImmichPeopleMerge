@@ -33,7 +33,7 @@ from immich_people_merge.media import (
     edit_angle,
     plan_crop,
 )
-from immich_people_merge.merge import MergeEnvironment, MergeManager, MergeRefused
+from immich_people_merge.merge import MERGE, MergeEnvironment, MergeManager, RunManager, RunRefused
 from immich_people_merge.orientation import Orientation, PostgresSuspectReads, ReadFailedError, SuspectReads
 from immich_people_merge.orientation_api import build_router
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
@@ -451,12 +451,13 @@ def create_app(deps: Dependencies) -> FastAPI:
         try:
             return _read_key_info(immich_client()).permissions
         except ImmichError as error:
-            raise MergeRefused(502, f"Reading the API key's permissions: {error}") from error
+            raise RunRefused(502, f"Reading the API key's permissions: {error}") from error
 
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
         return current.dry_run, current.merge_chunk_size
 
+    runs = RunManager(deps.env.config_dir, [MERGE])
     merges = MergeManager(
         workbench,
         MergeEnvironment(
@@ -467,6 +468,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             lambda: _server_version_or_none(deps),
             deps.env.allow_untested_version,
         ),
+        runs,
     )
 
     queue = (
@@ -548,33 +550,37 @@ def create_app(deps: Dependencies) -> FastAPI:
     def start_merge(body: MergeBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         try:
             return merges.start(body.anchor_id, body.person_ids, body.face_ids)
-        except MergeRefused as error:
+        except RunRefused as error:
             raise HTTPException(status_code=error.status, detail=error.detail) from error
 
     @app.get("/api/merge/current")
     def current_merge() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        document = merges.current()
+        document = runs.current()
         if document is None:
-            raise HTTPException(status_code=404, detail="No merge is running")
+            raise HTTPException(status_code=404, detail="No run is active")
         return document
 
     @app.get("/api/merge/{run_id}")
     def get_merge_run(run_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        document = merges.get(run_id)
+        document = runs.get(run_id)
         if document is None:
-            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a run")
         return document
 
     @app.post("/api/merge/{run_id}/stop")
     def stop_merge_run(run_id: str, _body: EmptyBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        document = merges.stop(run_id)
+        document = runs.stop(run_id)
         if document is None:
-            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a run")
         return document
 
     @app.get("/api/merges")
-    def list_merges(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
-        return merges.history(limit)
+    def list_merges(  # pyright: ignore[reportUnusedFunction]
+        limit: int = Query(50, ge=1, le=500), kind: str = "merge"
+    ) -> list[dict[str, Any]]:
+        if not runs.knows(kind):
+            raise HTTPException(status_code=422, detail=f"{kind} is not a run kind")
+        return runs.history(limit, kind)
 
     @app.get("/api/people")
     def list_people(  # pyright: ignore[reportUnusedFunction]

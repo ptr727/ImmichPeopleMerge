@@ -20,7 +20,19 @@ from synthetic import Corpus
 
 from immich_people_merge import state
 from immich_people_merge.immich_client import ImmichClient, ImmichError
-from immich_people_merge.merge import DryRunExecutor, MergeRun, _initial_results, _unmerged
+from immich_people_merge.merge import (
+    MERGE,
+    DryRunExecutor,
+    MergeEnvironment,
+    MergeManager,
+    MergeRun,
+    Run,
+    RunKind,
+    RunManager,
+    RunRefused,
+    _initial_results,
+    _unmerged,
+)
 from immich_people_merge.state import (
     finish_merge,
     get_merge,
@@ -1032,3 +1044,199 @@ def test_an_unreadable_key_refuses_a_live_run_with_a_bad_gateway(live: Live) -> 
     assert response.status_code == 502
     assert response.json()["detail"].startswith("Reading the API key's permissions: ")
     assert list_merges(live.tmp_path / "cfg") == []
+
+
+class ProbeRun(Run):
+    """A run of another kind, which holds until released so a test can act while it is active."""
+
+    kind = "probe"
+
+    def __init__(self, journal_id: int, started_at: str, config_dir: Path) -> None:
+        super().__init__(journal_id=journal_id, started_at=started_at, mode="dry_run", config_dir=config_dir)
+        self.release = threading.Event()
+
+    def results(self) -> dict[str, Any]:
+        with self._lock:
+            return {"error": self._error}
+
+    def _fields(self) -> dict[str, Any]:
+        return {"probe": True, **self.results()}
+
+    def _execute(self) -> None:
+        assert self.release.wait(20)
+        self.check_stop()
+
+    def _ended(self) -> str:
+        return "completed"
+
+    def _halted(self, reason: str) -> None:
+        return None
+
+    def _crashed(self, error: Exception) -> None:
+        return None
+
+    def _close(self) -> None:
+        return None
+
+
+def probe_document(_config_dir: Path, row: dict[str, Any], detail: bool) -> dict[str, Any]:
+    return {"probe": True, "detail": detail, **row["results"]}
+
+
+def probe_sweep(
+    _conn: sqlite3.Connection, _journal_id: int, _payload: dict[str, Any], results: dict[str, Any]
+) -> dict[str, Any]:
+    return {**results, "swept": True}
+
+
+PROBE = RunKind("probe", probe_document, probe_sweep)
+
+
+def begin_probe(config_dir: Path, runs: list[ProbeRun]) -> ProbeRun:
+    journal_id, created = start_merge(config_dir, None, {}, "dry_run", {"error": None}, kind="probe")
+    run = ProbeRun(journal_id, created, config_dir)
+    runs.append(run)
+    return run
+
+
+class Kinds:
+    """A merge manager and a probe kind sharing one run manager, over a stub whose merges are live."""
+
+    def __init__(self, tmp_path: Path, corpus: Corpus) -> None:
+        self.config = tmp_path / "cfg"
+        self.stub = library_stub(corpus)
+        transport = self.stub.transport()
+        workbench = Workbench(self.stub.face_source())
+        workbench.load()
+        self.runs = RunManager(self.config, [MERGE, PROBE])
+        self.merges = MergeManager(
+            workbench,
+            MergeEnvironment(
+                self.config,
+                lambda: (False, 50),
+                lambda: ["person.merge", "face.update"],
+                lambda: ImmichClient(URL, KEY, transport=transport),
+                lambda: None,
+                allow_untested_version=True,
+            ),
+            self.runs,
+        )
+        people = [person.id for person in corpus.assignments.people]
+        self.anchor, self.sources = people[0], people[1:]
+        self.probes: list[ProbeRun] = []
+
+    def probe(self) -> dict[str, Any]:
+        return self.runs.launch(lambda: begin_probe(self.config, self.probes))
+
+    def finished(self, run_id: str) -> dict[str, Any]:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            document = self.runs.get(run_id)
+            assert document is not None
+            if document["state"] == "done":
+                return document
+            time.sleep(0.02)
+        raise AssertionError("the run never finished")
+
+
+def test_a_run_of_another_kind_refuses_a_merge_with_409(tmp_path: Path, corpus: Corpus) -> None:
+    kinds = Kinds(tmp_path, corpus)
+    probe = kinds.probe()
+    assert (probe["kind"], probe["state"]) == ("probe", "running")
+    try:
+        with pytest.raises(RunRefused) as refused:
+            kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
+        assert (refused.value.status, refused.value.detail) == (409, "A probe run is active")
+        current = kinds.runs.current()
+        assert current is not None
+        assert (current["run_id"], current["kind"]) == (probe["run_id"], "probe")
+    finally:
+        kinds.probes[0].release.set()
+    assert kinds.finished(probe["run_id"])["outcome"] == "completed"
+    assert kinds.stub.merge_calls == []
+    assert list_merges(kinds.config) == []
+    merge = kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
+    assert kinds.finished(merge["run_id"])["outcome"] == "completed"
+
+
+def test_a_merge_refuses_a_run_of_another_kind_with_409(tmp_path: Path, corpus: Corpus) -> None:
+    kinds = Kinds(tmp_path, corpus)
+    pause = Pause(kinds.stub)
+    merge = kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
+    try:
+        assert pause.reached.wait(20)
+        with pytest.raises(RunRefused) as refused:
+            kinds.probe()
+        assert (refused.value.status, refused.value.detail) == (409, "A merge run is active")
+        assert kinds.probes == []
+        assert list_merges(kinds.config, kind="probe") == []
+    finally:
+        pause.release.set()
+    assert kinds.finished(merge["run_id"])["outcome"] == "completed"
+    assert kinds.merges.get(merge["run_id"]) == kinds.runs.get(merge["run_id"])
+    probe = kinds.probe()
+    kinds.probes[0].release.set()
+    assert kinds.finished(probe["run_id"])["outcome"] == "completed"
+
+
+def test_a_run_of_another_kind_is_stopped_and_read_through_the_run_reads(tmp_path: Path, corpus: Corpus) -> None:
+    kinds = Kinds(tmp_path, corpus)
+    probe = kinds.probe()
+    stopping = kinds.runs.stop(probe["run_id"])
+    assert stopping is not None
+    assert stopping["kind"] == "probe"
+    kinds.probes[0].release.set()
+    document = kinds.finished(probe["run_id"])
+    assert (document["kind"], document["outcome"], document["probe"]) == ("probe", "stopped", True)
+    again = RunManager(kinds.config, [MERGE, PROBE])
+    stored = again.get(probe["run_id"])
+    assert stored is not None
+    assert (stored["kind"], stored["outcome"], stored["detail"]) == ("probe", "stopped", True)
+    listed = again.history(10, "probe")
+    assert [(row["run_id"], row["detail"]) for row in listed] == [(probe["run_id"], False)]
+    assert again.history(10) == []
+
+
+def test_the_startup_sweep_closes_open_rows_of_every_kind(tmp_path: Path, corpus: Corpus) -> None:
+    config = tmp_path / "cfg"
+    person = {"id": "p1", "name": "", "feature_face_id": None, "face_ids": []}
+    merge_id, _ = start_merge(config, "a" * 8, {"people": [person]}, "live", {})
+    probe_id, _ = start_merge(config, None, {}, "live", {"error": None}, kind="probe")
+    unknown_id, _ = start_merge(config, None, {}, "live", {"done": 1}, kind="unknown")
+    runs = RunManager(config, [MERGE, PROBE])
+    merge, probe, unknown = (runs.get(str(item)) for item in (merge_id, probe_id, unknown_id))
+    assert merge is not None and probe is not None and unknown is not None
+    assert [document["outcome"] for document in (merge, probe, unknown)] == ["interrupted"] * 3
+    assert merge["unsent"] == [{"id": "p1", "kind": "person"}]
+    assert (probe["kind"], probe["swept"]) == ("probe", True)
+    assert unknown == {
+        "run_id": str(unknown_id),
+        "journal_id": unknown_id,
+        "kind": "unknown",
+        "state": "done",
+        "mode": "live",
+        "outcome": "interrupted",
+        "started_at": unknown["started_at"],
+        "finished_at": unknown["finished_at"],
+    }
+    assert runs.current() is None
+
+
+def test_each_state_document_carries_its_kind(live: Live) -> None:
+    document = live.run(live.sources[:2])
+    assert document["kind"] == "merge"
+    assert live.client.get(f"/api/merge/{document['run_id']}").json()["kind"] == "merge"
+    assert [row["kind"] for row in live.client.get("/api/merges").json()] == ["merge"]
+
+
+def test_the_merge_history_lists_merges_only_unless_kind_names_another(live: Live) -> None:
+    config = live.tmp_path / "cfg"
+    document = live.run(live.sources[:2])
+    other_id, _ = start_merge(config, None, {}, "dry_run", {}, kind="probe")
+    finish_merge(config, other_id, "completed", {})
+    assert [row["run_id"] for row in live.client.get("/api/merges").json()] == [document["run_id"]]
+    assert [row["run_id"] for row in live.client.get("/api/merges?kind=merge").json()] == [document["run_id"]]
+    refused = live.client.get("/api/merges?kind=probe")
+    assert (refused.status_code, refused.json()["detail"]) == (422, "probe is not a run kind")
+    other = live.client.get(f"/api/merge/{other_id}").json()
+    assert (other["kind"], other["outcome"], "anchor_id" in other) == ("probe", "completed", False)
