@@ -173,7 +173,7 @@ test.describe("Orientation tab", () => {
     await search.getByRole("button", { name: "Search" }).click();
     await expect(search).toHaveCount(0);
     // The stub ranks four results, one of them a video the tab cannot turn.
-    await expect(page.getByTestId("source-note")).toHaveText(/^Smart search: 4 results, .*, 1 not an image the tab can turn\.$/);
+    await expect(page.getByTestId("source-note")).toHaveText(/^Smart search: 4 results, .*, 1 is not an image the tab can turn\.$/);
     await filter(page, "Source", /^Search/);
     await expect(suspectCard(page, 12)).toBeVisible();
     await expect(suspectCard(page, 13)).toBeVisible();

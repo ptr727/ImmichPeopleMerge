@@ -183,7 +183,8 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
       loaded.current.key === forKey
         ? [...loaded.current.pages.keys()].filter((page) => page > 0 && (near === null || (page >= near.low - 1 && page <= near.high + 1)))
         : [];
-    if (held.length === 0) fetchPage(0, forKey, forVersion, forQuery, controller.signal);
+    // A read again goes through readAll even for page 0 alone, since it also drops the far pages it does not read.
+    if (loaded.current.key !== forKey || loaded.current.pages.size === 0) fetchPage(0, forKey, forVersion, forQuery, controller.signal);
     else readAll([0, ...held.sort((a, b) => a - b)], forKey, forVersion, forQuery, controller.signal);
     return () => controller.abort();
   }, [key, version, fetchPage, readAll]);
@@ -225,7 +226,7 @@ export function scanNote(result: ScanResult): string {
 }
 
 export function searchNote(result: SearchResult): string {
-  return `Smart search: ${plural(result.results, "result", "results")}, ${queueChange(result)}, ${result.rejected} not an image the tab can turn.`;
+  return `Smart search: ${plural(result.results, "result", "results")}, ${queueChange(result)}, ${result.rejected} ${result.rejected === 1 ? "is not an image" : "are not images"} the tab can turn.`;
 }
 
 export function importNote(result: ImportResult): string {

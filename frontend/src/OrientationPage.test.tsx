@@ -45,10 +45,12 @@ interface Server {
   failReads: string | null;
   // A listing read waits for this before it answers, while it is set.
   gate: Promise<void> | null;
+  // A dismiss or restore waits for this before it answers, while it is set.
+  postGate: Promise<void> | null;
 }
 
 function serve(queue: Suspect[]): Server {
-  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null };
+  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null };
   const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
   vi.stubGlobal(
     "fetch",
@@ -57,10 +59,13 @@ function serve(queue: Suspect[]): Server {
       if (init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { asset_ids: string[] };
         server.posts.push({ url: parsed.pathname, body });
-        const target: SuspectStatus = parsed.pathname.endsWith("/dismiss") ? "dismissed" : "pending";
-        const changed = body.asset_ids.filter((id) => server.queue.some((item) => item.asset_id === id));
-        server.queue = server.queue.map((item) => (changed.includes(item.asset_id) ? { ...item, status: target } : item));
-        return answer({ changed, skipped: [] });
+        const answerPost = () => {
+          const target: SuspectStatus = parsed.pathname.endsWith("/dismiss") ? "dismissed" : "pending";
+          const changed = body.asset_ids.filter((id) => server.queue.some((item) => item.asset_id === id));
+          server.queue = server.queue.map((item) => (changed.includes(item.asset_id) ? { ...item, status: target } : item));
+          return answer({ changed, skipped: [] });
+        };
+        return server.postGate === null ? answerPost() : server.postGate.then(answerPost);
       }
       server.gets.push(parsed);
       if (server.gate !== null) {
@@ -189,6 +194,20 @@ describe("useSuspects reading again", () => {
     expect(server.gets.map((url) => url.searchParams.get("offset")).sort()).toEqual(["0", "100"]);
     expect([...result.current.pages.keys()].sort()).toEqual([0, 1]);
   });
+
+  it("drops a far page on a read again even when no page near the view but the first is loaded", async () => {
+    const server = serve(Array.from({ length: 350 }, (_, n) => suspect(n + 1)));
+    const { result, rerender } = renderHook(({ version }) => useSuspects(DEFAULT_SUSPECT_QUERY, version), { initialProps: { version: 0 } });
+    await waitFor(() => expect(result.current.total).toBe(350));
+    act(() => result.current.ensure(300, 349));
+    await waitFor(() => expect(result.current.pages.has(3)).toBe(true));
+    act(() => result.current.ensure(0, 10));
+    server.queue = server.queue.slice(1);
+    rerender({ version: 1 });
+    await waitFor(() => expect(result.current.readVersion).toBe(1));
+    expect([...result.current.pages.keys()]).toEqual([0]);
+    expect(result.current.total).toBe(349);
+  });
 });
 
 describe("OrientationPage", () => {
@@ -291,6 +310,43 @@ describe("OrientationPage", () => {
     press(2, "2");
     expect(card(2).dataset.shownTurn).toBe("90");
     expect(screen.queryByTestId("orientation-note")).toBeNull();
+  });
+
+  it("waits for the read a dismiss's answer starts, not one started while it was sent, to move the focus on", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    let answerPost = () => {};
+    server.postGate = new Promise<void>((resolve) => {
+      answerPost = resolve;
+    });
+    act(() => card(1).focus());
+    press(1, "d");
+    const before = server.gets.length;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(server.gets.length).toBeGreaterThan(before));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    server.postGate = null;
+    await act(async () => {
+      answerPost();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    press(1, "D");
+    expect(server.posts).toHaveLength(1);
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    await waitFor(() => expect(document.activeElement).toBe(card(2)));
   });
 
   it("says a failed read again over the grid it keeps showing", async () => {

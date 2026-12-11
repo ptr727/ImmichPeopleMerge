@@ -51,7 +51,7 @@ describe("OrientationSources", () => {
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(posts[0].body).toEqual({ prompt: "an upside-down photo", limit: 25 });
-    expect(screen.getByTestId("source-note").textContent).toBe("Smart search: 3 results, 2 added, 0 updated, 0 kept, 1 not an image the tab can turn.");
+    expect(screen.getByTestId("source-note").textContent).toBe("Smart search: 3 results, 2 added, 0 updated, 0 kept, 1 is not an image the tab can turn.");
   });
 
   it("refuses a search limit outside 1 to 1000 before sending it", () => {
