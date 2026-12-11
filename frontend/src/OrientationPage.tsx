@@ -59,11 +59,16 @@ export function useOrientationSession(): OrientationSession {
   const [review, setReview] = useState<Review>(EMPTY_REVIEW);
   const [focusIndex, setFocusIndex] = useState(0);
   const scroll = useRef(0);
+  const queryRef = useRef(query);
   const setQuery = useCallback((patch: Partial<SuspectQuery>) => {
+    const next = { ...queryRef.current, ...patch };
+    // A click on the option already checked changes nothing, so the place in the grid is kept.
+    if (queryKey(next) === queryKey(queryRef.current)) return;
+    queryRef.current = next;
     // A different listing starts at its top.
     scroll.current = 0;
     setFocusIndex(0);
-    setQueryState((previous) => ({ ...previous, ...patch }));
+    setQueryState(next);
   }, []);
   return { query, setQuery, review, setReview, focusIndex, setFocusIndex, scroll };
 }

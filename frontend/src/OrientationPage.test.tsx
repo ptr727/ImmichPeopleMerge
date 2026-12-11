@@ -216,6 +216,21 @@ describe("useSuspects reading again", () => {
   });
 });
 
+describe("useOrientationSession", () => {
+  it("keeps the place in the grid when a filter is set to the value it already has", () => {
+    const { result } = renderHook(() => useOrientationSession());
+    act(() => result.current.setFocusIndex(3));
+    result.current.scroll.current = 200;
+    act(() => result.current.setQuery({ status: "pending" }));
+    expect(result.current.focusIndex).toBe(3);
+    expect(result.current.scroll.current).toBe(200);
+    act(() => result.current.setQuery({ status: null }));
+    expect(result.current.query.status).toBeNull();
+    expect(result.current.focusIndex).toBe(0);
+    expect(result.current.scroll.current).toBe(0);
+  });
+});
+
 describe("OrientationPage", () => {
   it("shows the pending suspects with their counts and the proposed turn marked", async () => {
     const server = serve([suspect(1), suspect(2, { source: "search", proposed_turn: null, confidence: null }), suspect(3, { status: "dismissed" })]);
