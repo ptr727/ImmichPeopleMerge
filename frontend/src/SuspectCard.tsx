@@ -171,7 +171,8 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
   const { suspect, index, width, entry, focused, busy, externalUrl } = props;
   const tile = tileSize(width);
   const shown = shownAngle(entry);
-  const turnable = canTurn(suspect);
+  // A card whose dismiss or restore is still settling takes no turn.
+  const turnable = canTurn(suspect) && !busy;
   const accepted = entry?.accepted === true;
   const confidence = formatConfidence(suspect.confidence);
   const link = immichLink(externalUrl, `/photos/${suspect.asset_id}`);
@@ -207,7 +208,7 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
               key={angle}
               type="button"
               tabIndex={-1}
-              disabled={!turnable && angle !== 0}
+              disabled={busy || (!turnable && angle !== 0)}
               aria-pressed={current}
               aria-label={angle === 0 ? "Current picture (key 1)" : `Turn ${angle}° clockwise (key ${keyForAngle(angle)})`}
               title={angle === 0 ? "1: the current picture" : `${keyForAngle(angle)}: turn ${angle}° clockwise`}

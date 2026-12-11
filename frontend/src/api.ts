@@ -10,7 +10,8 @@ export const faceUrl = (faceId: string, size: 160 | 320): string =>
 export const assetUrl = (assetId: string, edit?: Pick<AssetFaces, "edited" | "edit_angle">): string =>
   `/img/asset/${encodeURIComponent(assetId)}?size=preview${edit?.edited ? `&edited=true&a=${edit.edit_angle}` : ""}`;
 
-// A suspect's edited preview, keyed by its edit fingerprint, so a fix or an undo is never served from the old picture.
+// A suspect's edited preview, keyed by its edit fingerprint, so a change to the edits asks for a new URL.
+// Immich redraws the edited preview after an edit, so a URL read before that redraw can still hold the old picture.
 // An asset with no edits has no edited preview of its own, so it asks for the unedited one.
 export const suspectImageUrl = (suspect: Pick<Suspect, "asset_id" | "edits" | "edits_fingerprint">): string =>
   `/img/asset/${encodeURIComponent(suspect.asset_id)}?size=preview${suspect.edits.length > 0 ? "&edited=true" : ""}&f=${encodeURIComponent(suspect.edits_fingerprint)}`;

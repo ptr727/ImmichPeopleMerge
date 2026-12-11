@@ -70,19 +70,23 @@ export function useOrientationSession(): OrientationSession {
 
 interface Listing {
   key: string;
+  // The version of the last read that ended, answered or failed, and -1 before the first.
+  version: number;
   total: number | null;
   counts: SuspectsPage["counts"] | null;
   pages: Map<number, Suspect[]>;
   error: string | null;
 }
 
-const emptyListing = (key: string): Listing => ({ key, total: null, counts: null, pages: new Map(), error: null });
+const emptyListing = (key: string): Listing => ({ key, version: -1, total: null, counts: null, pages: new Map(), error: null });
 
 export interface SuspectListing {
   total: number | null;
   counts: SuspectsPage["counts"] | null;
   pages: ReadonlyMap<number, readonly Suspect[]>;
   error: string | null;
+  // The version of the last read that ended, so a caller can wait for the read its change asked for.
+  readVersion: number;
   ensure: (first: number, last: number, ahead?: number) => void;
   // Shows a status the server has already answered with, until the read after it lands.
   patch: (assetId: string, status: SuspectStatus) => void;
@@ -93,12 +97,14 @@ export function suspectAt(pages: ReadonlyMap<number, readonly Suspect[]>, index:
 }
 
 // The queue for one filter, loaded page by page.
-// A new `version` reads every loaded page again and keeps showing the old ones until their answers arrive,
-// so a dismiss or a source's answer never blanks the grid.
+// A new `version` reads every loaded page again and keeps showing the old ones until all their answers arrive,
+// so a dismiss or a source's answer never blanks the grid, and no card shows from two reads at once.
 export function useSuspects(query: SuspectQuery, version: number): SuspectListing {
   const key = queryKey(query);
   const [state, setState] = useState<Listing>(() => emptyListing(""));
   const inflight = useRef(new Set<number>());
+  // Set while every loaded page is read again, when a page read on its own would mix two reads.
+  const rereading = useRef(false);
   const abort = useRef<AbortController | null>(null);
   const latest = useRef({ key, version, query });
   const loaded = useRef<Listing>(state);
@@ -107,44 +113,80 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
     loaded.current = state;
   });
 
-  const fetchPage = useCallback((page: number, forKey: string, forVersion: number, forQuery: SuspectQuery, signal: AbortSignal) => {
-    inflight.current.add(page);
-    getJsonDetailed<SuspectsPage>(suspectsUrl(forQuery, page * SUSPECTS_PAGE, SUSPECTS_PAGE), signal)
-      .then(
-        (data) =>
-          setState((previous) => {
-            // An answer for a filter or a version that is no longer current belongs to nothing.
-            if (forKey !== latest.current.key || forVersion !== latest.current.version) return previous;
-            const pages = new Map(previous.key === forKey ? previous.pages : []);
-            pages.set(page, data.suspects);
-            for (const held of [...pages.keys()]) if (held * SUSPECTS_PAGE >= Math.max(data.total, 1)) pages.delete(held);
-            return { key: forKey, total: data.total, counts: data.counts, pages, error: null };
-          }),
-        (error: unknown) => {
-          if (isAbort(error) || forKey !== latest.current.key || forVersion !== latest.current.version) return;
-          setState((previous) => ({ ...(previous.key === forKey ? previous : emptyListing(forKey)), error: messageOf(error) }));
-        },
-      )
-      .finally(() => inflight.current.delete(page));
+  const isCurrent = (forKey: string, forVersion: number) => forKey === latest.current.key && forVersion === latest.current.version;
+  const readPage = (page: number, forQuery: SuspectQuery, signal: AbortSignal) =>
+    getJsonDetailed<SuspectsPage>(suspectsUrl(forQuery, page * SUSPECTS_PAGE, SUSPECTS_PAGE), signal);
+
+  const fail = useCallback((error: unknown, forKey: string, forVersion: number) => {
+    if (isAbort(error) || !isCurrent(forKey, forVersion)) return;
+    setState((previous) => ({ ...(previous.key === forKey ? previous : emptyListing(forKey)), version: forVersion, error: messageOf(error) }));
   }, []);
+
+  const fetchPage = useCallback(
+    (page: number, forKey: string, forVersion: number, forQuery: SuspectQuery, signal: AbortSignal) => {
+      inflight.current.add(page);
+      readPage(page, forQuery, signal)
+        .then(
+          (data) =>
+            setState((previous) => {
+              // An answer for a filter or a version that is no longer current belongs to nothing.
+              if (!isCurrent(forKey, forVersion)) return previous;
+              const pages = new Map(previous.key === forKey ? previous.pages : []);
+              pages.set(page, data.suspects);
+              for (const held of [...pages.keys()]) if (held * SUSPECTS_PAGE >= Math.max(data.total, 1)) pages.delete(held);
+              return { key: forKey, version: forVersion, total: data.total, counts: data.counts, pages, error: null };
+            }),
+          (error: unknown) => fail(error, forKey, forVersion),
+        )
+        .finally(() => inflight.current.delete(page));
+    },
+    [fail],
+  );
+
+  const readAll = useCallback(
+    (held: number[], forKey: string, forVersion: number, forQuery: SuspectQuery, signal: AbortSignal) => {
+      rereading.current = true;
+      for (const page of held) inflight.current.add(page);
+      Promise.all(held.map((page) => readPage(page, forQuery, signal).then((data) => [page, data] as const)))
+        .then(
+          (answers) =>
+            setState((previous) => {
+              if (!isCurrent(forKey, forVersion)) return previous;
+              const first = answers[0][1];
+              const pages = new Map<number, Suspect[]>();
+              for (const [page, data] of answers) if (page * SUSPECTS_PAGE < Math.max(first.total, 1)) pages.set(page, data.suspects);
+              return { key: forKey, version: forVersion, total: first.total, counts: first.counts, pages, error: null };
+            }),
+          (error: unknown) => fail(error, forKey, forVersion),
+        )
+        .finally(() => {
+          if (signal.aborted) return;
+          rereading.current = false;
+          for (const page of held) inflight.current.delete(page);
+        });
+    },
+    [fail],
+  );
 
   useEffect(() => {
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
     inflight.current = new Set();
+    rereading.current = false;
     const { key: forKey, version: forVersion, query: forQuery } = latest.current;
-    const held = loaded.current.key === forKey ? [...loaded.current.pages.keys()] : [];
-    for (const page of new Set([0, ...held])) fetchPage(page, forKey, forVersion, forQuery, controller.signal);
+    const held = loaded.current.key === forKey ? [...loaded.current.pages.keys()].filter((page) => page > 0) : [];
+    if (held.length === 0) fetchPage(0, forKey, forVersion, forQuery, controller.signal);
+    else readAll([0, ...held.sort((a, b) => a - b)], forKey, forVersion, forQuery, controller.signal);
     return () => controller.abort();
-  }, [key, version, fetchPage]);
+  }, [key, version, fetchPage, readAll]);
 
   const current = state.key === key ? state : emptyListing(key);
   const { total, pages } = current;
   const ensure = useCallback(
     (first: number, last: number, ahead = 0) => {
       const controller = abort.current;
-      if (total === null || controller === null) return;
+      if (total === null || controller === null || rereading.current) return;
       const { key: forKey, version: forVersion, query: forQuery } = latest.current;
       for (const page of missingPages(pagesForRange(first, last, total, ahead, SUSPECTS_PAGE), pages, inflight.current)) {
         fetchPage(page, forKey, forVersion, forQuery, controller.signal);
@@ -158,7 +200,7 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
       return { ...previous, pages };
     });
   }, []);
-  return { total, counts: current.counts, pages, error: current.error, ensure, patch };
+  return { total, counts: current.counts, pages, error: current.error, readVersion: current.version, ensure, patch };
 }
 
 // What a source did to the queue, in the words of its answer.
@@ -429,7 +471,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const [version, setVersion] = useState(0);
   const refresh = useCallback(() => setVersion((previous) => previous + 1), []);
   const listing = useSuspects(query, version);
-  const { total, counts, pages, ensure, patch } = listing;
+  const { total, counts, pages, ensure, patch, readVersion } = listing;
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const [help, setHelp] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -438,13 +480,18 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const busyRef = useRef(busyIds);
   const pendingFocus = useRef<number | null>(null);
   // The card index a dismiss or restore was made from, while the read after it may take that card away.
-  const refocusAt = useRef<number | null>(null);
+  // `until` is the version of the read that answers whether the card left.
+  const refocusAt = useRef<{ index: number; until: number } | null>(null);
+  // A card stays busy after its dismiss or restore is answered, until the read that shows the new status lands.
+  const holds = useRef(new Map<string, number>());
+  const versionRef = useRef(version);
   const restored = useRef(false);
   // The callbacks read the review through this, so a pick does not hand every card new ones.
   const reviewRef = useRef(review);
   useEffect(() => {
     reviewRef.current = review;
     busyRef.current = busyIds;
+    versionRef.current = version;
   });
 
   // A fresh read drops the picks of suspects that no longer show pending or whose edits changed.
@@ -489,12 +536,36 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
 
   // A card that a filter no longer lists leaves the grid with the focus, which goes to the card now in its place.
   useEffect(() => {
-    if (refocusAt.current === null || scrollEl === null) return;
+    const target = refocusAt.current;
+    if (target === null || scrollEl === null) return;
     const active = document.activeElement;
-    if (active !== null && active !== document.body && scrollEl.contains(active)) return;
-    if (active === null || active === document.body) pendingFocus.current = Math.min(refocusAt.current, Math.max(0, count - 1));
-    refocusAt.current = null;
+    if (active === null || active === document.body) {
+      pendingFocus.current = Math.min(target.index, Math.max(0, count - 1));
+      refocusAt.current = null;
+    } else if (!scrollEl.contains(active) || readVersion >= target.until) {
+      // The focus moved on by itself, or the read came back and kept the card, failed reads included.
+      refocusAt.current = null;
+    }
   });
+
+  const release = useCallback((id: string) => {
+    const next = new Set(busyRef.current);
+    next.delete(id);
+    busyRef.current = next;
+    setBusyIds((previous) => {
+      const left = new Set(previous);
+      left.delete(id);
+      return left;
+    });
+  }, []);
+
+  useEffect(() => {
+    for (const [id, until] of [...holds.current]) {
+      if (readVersion < until) continue;
+      holds.current.delete(id);
+      release(id);
+    }
+  }, [readVersion, release]);
 
   // Runs after every render because the card to focus may only exist once its page has loaded.
   useEffect(() => {
@@ -530,14 +601,22 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
 
   const onPick = useCallback(
     (suspect: Suspect, angle: 0 | Turn) => {
-      if (!busyRef.current.has(suspect.asset_id)) setReview((previous) => pick(previous, suspect, angle));
+      if (busyRef.current.has(suspect.asset_id)) {
+        setNote("Wait until the dismiss or restore is answered and the queue is read again.");
+        return;
+      }
+      setNote(null);
+      setReview((previous) => pick(previous, suspect, angle));
     },
     [setReview],
   );
 
   const onAccept = useCallback(
     (suspect: Suspect) => {
-      if (busyRef.current.has(suspect.asset_id)) return;
+      if (busyRef.current.has(suspect.asset_id)) {
+        setNote("Wait until the dismiss or restore is answered and the queue is read again.");
+        return;
+      }
       if (!canTurn(suspect)) {
         setNote(`A suspect showing ${statusLabel(suspect.status).toLowerCase()} cannot be accepted.`);
         return;
@@ -546,6 +625,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
         setNote("Pick a turn first, with 2, 3, or 4.");
         return;
       }
+      setNote(null);
       setReview((previous) => toggleAccept(previous, suspect));
     },
     [setReview],
@@ -553,13 +633,18 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
 
   const onDismiss = useCallback(
     (suspect: Suspect, index: number) => {
-      if (busyRef.current.has(suspect.asset_id)) return;
+      if (busyRef.current.has(suspect.asset_id)) {
+        setNote("Wait until the dismiss or restore is answered and the queue is read again.");
+        return;
+      }
       const restoring = suspect.status === "dismissed";
       if (!restoring && suspect.status !== "pending") {
         setNote(`A suspect showing ${statusLabel(suspect.status).toLowerCase()} cannot be dismissed.`);
         return;
       }
       const id = suspect.asset_id;
+      // The read that refresh() below starts, which shows the answered status.
+      const until = versionRef.current + 1;
       busyRef.current = new Set(busyRef.current).add(id);
       setBusyIds((previous) => new Set(previous).add(id));
       setNote(null);
@@ -571,7 +656,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
               setReview((previous) => drop(previous, [id]));
               // Any status filter stops listing the card once it reads again, since its status is no longer the one filtered on.
               const leaves = query.status !== null;
-              if (leaves && scrollEl?.querySelector(`[data-index="${index}"]`)?.contains(document.activeElement)) refocusAt.current = index;
+              if (leaves && scrollEl?.querySelector(`[data-index="${index}"]`)?.contains(document.activeElement)) refocusAt.current = { index, until };
               setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
             } else {
               const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
@@ -579,22 +664,16 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
                 shown === null ? "Not changed: the photo is no longer in the queue." : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
               );
             }
+            holds.current.set(id, until);
             refresh();
           },
           (error: unknown) => setNote(`${restoring ? "Restore" : "Dismiss"} failed: ${messageOf(error)}`),
         )
         .finally(() => {
-          const next = new Set(busyRef.current);
-          next.delete(id);
-          busyRef.current = next;
-          setBusyIds((previous) => {
-            const left = new Set(previous);
-            left.delete(id);
-            return left;
-          });
+          if (!holds.current.has(id)) release(id);
         });
     },
-    [setReview, refresh, patch, scrollEl, query.status],
+    [setReview, refresh, patch, release, scrollEl, query.status],
   );
 
   const moveTo = useCallback(

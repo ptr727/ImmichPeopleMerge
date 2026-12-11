@@ -1,8 +1,8 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ReviewEntry } from "./SuspectCard";
-import OrientationPage, { useOrientationSession } from "./OrientationPage";
+import { DEFAULT_SUSPECT_QUERY, type ReviewEntry } from "./SuspectCard";
+import OrientationPage, { suspectAt, useOrientationSession, useSuspects } from "./OrientationPage";
 import type { Suspect, SuspectSource, SuspectStatus } from "./types";
 
 // Reports a grid wide enough for two cards a row, so the virtualizer renders them in jsdom.
@@ -43,10 +43,12 @@ interface Server {
   posts: { url: string; body: unknown }[];
   // A listing read answers 502 with this detail while it is set.
   failReads: string | null;
+  // A listing read waits for this before it answers, while it is set.
+  gate: Promise<void> | null;
 }
 
 function serve(queue: Suspect[]): Server {
-  const server: Server = { queue, gets: [], posts: [], failReads: null };
+  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null };
   const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
   vi.stubGlobal(
     "fetch",
@@ -61,6 +63,14 @@ function serve(queue: Suspect[]): Server {
         return answer({ changed, skipped: [] });
       }
       server.gets.push(parsed);
+      if (server.gate !== null) {
+        const held = server.gate;
+        return held.then(() => answerRead(parsed));
+      }
+      return answerRead(parsed);
+    }),
+  );
+  const answerRead = (parsed: URL) => {
       if (server.failReads !== null) return Promise.resolve({ ok: false, status: 502, text: () => Promise.resolve(JSON.stringify({ detail: server.failReads })) });
       const status = parsed.searchParams.get("status");
       const source = parsed.searchParams.get("source");
@@ -77,8 +87,7 @@ function serve(queue: Suspect[]): Server {
         },
         suspects: chosen.slice(offset, offset + limit),
       });
-    }),
-  );
+  };
   return server;
 }
 
@@ -114,6 +123,56 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("useSuspects", () => {
+  it("swaps every loaded page at once when it reads them again, so no card shows from two reads", async () => {
+    const server = serve(Array.from({ length: 150 }, (_, n) => suspect(n + 1)));
+    const { result, rerender } = renderHook(({ version }) => useSuspects(DEFAULT_SUSPECT_QUERY, version), { initialProps: { version: 0 } });
+    await waitFor(() => expect(result.current.total).toBe(150));
+    act(() => result.current.ensure(0, 149));
+    await waitFor(() => expect(result.current.pages.size).toBe(2));
+    expect(result.current.readVersion).toBe(0);
+
+    server.queue = server.queue.slice(1);
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let first = true;
+    server.gate = gate;
+    const realFetch = globalThis.fetch;
+    // Page 0 answers at once, page 1 waits, which is the order that once showed one suspect at two places.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const offset = new URL(url, "http://app.example.invalid").searchParams.get("offset");
+        if (offset === "0" && first) {
+          first = false;
+          server.gate = null;
+          const answered = realFetch(url, init);
+          server.gate = gate;
+          return answered;
+        }
+        return realFetch(url, init);
+      }),
+    );
+    rerender({ version: 1 });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(suspectAt(result.current.pages, 99)?.asset_id).toBe(suspect(100).asset_id);
+    expect(suspectAt(result.current.pages, 100)?.asset_id).toBe(suspect(101).asset_id);
+    expect(result.current.readVersion).toBe(0);
+    await act(async () => {
+      open();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.readVersion).toBe(1));
+    expect(result.current.total).toBe(149);
+    expect(suspectAt(result.current.pages, 99)?.asset_id).toBe(suspect(101).asset_id);
+    expect(suspectAt(result.current.pages, 100)?.asset_id).toBe(suspect(102).asset_id);
+  });
 });
 
 describe("OrientationPage", () => {
@@ -189,6 +248,33 @@ describe("OrientationPage", () => {
     expect(server.posts).toHaveLength(1);
     expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
     await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("keeps a card busy after its dismiss is answered until the read that shows it lands", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    let open = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    press(1, "d");
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    press(1, "D");
+    press(1, "2");
+    expect(server.posts).toHaveLength(1);
+    expect(card(1).dataset.shownTurn).toBe("0");
+    expect(screen.getByTestId("orientation-note").textContent).toBe("Wait until the dismiss or restore is answered and the queue is read again.");
+    expect((within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }) as HTMLButtonElement).disabled).toBe(true);
+    server.gate = null;
+    await act(async () => {
+      open();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    press(2, "2");
+    expect(card(2).dataset.shownTurn).toBe("90");
+    expect(screen.queryByTestId("orientation-note")).toBeNull();
   });
 
   it("says a failed read again over the grid it keeps showing", async () => {
