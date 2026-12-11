@@ -10,7 +10,8 @@ Its every write is preceded by a journal row and followed by a re-read of Immich
 
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
@@ -179,7 +180,7 @@ class Run(ABC):
 
     @abstractmethod
     def _close(self) -> None:
-        """Release what the run held, once its outcome is journaled."""
+        """Release what the run held, before its outcome is journaled."""
 
     def _run(self) -> None:
         """Take the steps, release what the run held, journal the outcome, and only then free the slot.
@@ -604,6 +605,7 @@ class RunManager:
 
     It starts runs, keeps the ones started since the process began, and answers for older ones from the journal.
     It sweeps every kind's open rows at its construction, so every kind is given then.
+    Work that is not a journaled run can hold the same slot through `hold`.
     """
 
     def __init__(self, config_dir: Path, kinds: Sequence[RunKind]) -> None:
@@ -612,6 +614,7 @@ class RunManager:
         self._lock = threading.Lock()
         self._runs: dict[int, Run] = {}
         self._current: Run | None = None
+        self._held: str | None = None
         state.interrupt_open_merges(config_dir, {kind.name: kind.sweep for kind in kinds if kind.sweep is not None})
 
     def knows(self, kind: str) -> bool:
@@ -625,14 +628,36 @@ class RunManager:
         It raises `RunRefused` to refuse the run, before it journals anything, and builds a run of a kind given here.
         """
         with self._lock:
-            active = self._current
-            if active is not None and active.running:
-                raise RunRefused(409, f"A {active.kind} run is active")
+            self._refuse_while_busy()
             run = begin()
             self._runs[run.journal_id] = run
             self._current = run
             run.start()
             return run.snapshot()
+
+    @contextmanager
+    def hold(self, work: str) -> Generator[None]:
+        """Hold the slot for work that is not a journaled run, such as a request sent in chunks, until it ends.
+
+        It refuses with 409 while a run of any kind is active or the slot is held.
+        A start meanwhile is refused the same way, naming `work`.
+        """
+        with self._lock:
+            self._refuse_while_busy()
+            self._held = work
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._held = None
+
+    def _refuse_while_busy(self) -> None:
+        """Refuse with 409 while a run is active or the slot is held; the caller holds the lock."""
+        active = self._current
+        if active is not None and active.running:
+            raise RunRefused(409, f"A {active.kind} run is active")
+        if self._held is not None:
+            raise RunRefused(409, f"A {self._held} is active")
 
     def current(self) -> dict[str, Any] | None:
         """The active run's state document, whatever its kind, or None."""

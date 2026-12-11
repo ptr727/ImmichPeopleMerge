@@ -1248,16 +1248,26 @@ class BrokenProbeRun(ProbeRun):
         super().__init__(journal_id, started_at, config_dir)
         self.broken = broken
 
+    def _execute(self) -> None:
+        if self.broken == "crashed":
+            assert self.release.wait(20)
+            raise RuntimeError("steps broke")
+        super()._execute()
+
     def _halted(self, reason: str) -> None:
         if self.broken == "halted":
             raise RuntimeError("halted broke")
+
+    def _crashed(self, error: Exception) -> None:
+        if self.broken == "crashed":
+            raise RuntimeError("crashed broke")
 
     def _close(self) -> None:
         if self.broken == "close":
             raise RuntimeError("close broke")
 
 
-@pytest.mark.parametrize("broken", ["halted", "close"])
+@pytest.mark.parametrize("broken", ["halted", "crashed", "close"])
 def test_a_raising_hook_still_releases_the_run_slot(tmp_path: Path, corpus: Corpus, broken: str) -> None:
     kinds = Kinds(tmp_path, corpus)
     runs: list[BrokenProbeRun] = []
@@ -1271,14 +1281,35 @@ def test_a_raising_hook_still_releases_the_run_slot(tmp_path: Path, corpus: Corp
     kinds.runs.stop(probe["run_id"])
     runs[0].release.set()
     document = kinds.finished(probe["run_id"])
-    expected = (
-        ("failed", "RuntimeError: halted broke")
-        if broken == "halted"
-        else ("stopped", "Releasing the run failed: RuntimeError: close broke")
-    )
+    expected = {
+        "halted": ("failed", "RuntimeError: halted broke"),
+        "crashed": ("failed", "RuntimeError: crashed broke"),
+        "close": ("stopped", "Releasing the run failed: RuntimeError: close broke"),
+    }[broken]
     assert (document["outcome"], document["error"], kinds.runs.current()) == (*expected, None)
     row = get_merge(kinds.config, int(probe["run_id"]))
     assert row is not None
     assert (row["outcome"], row["results"]["error"]) == expected
+    merge = kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
+    assert kinds.finished(merge["run_id"])["outcome"] == "completed"
+
+
+def test_work_holding_the_slot_and_a_run_exclude_each_other_with_409(tmp_path: Path, corpus: Corpus) -> None:
+    kinds = Kinds(tmp_path, corpus)
+    with kinds.runs.hold("probe request"):
+        with pytest.raises(RunRefused) as refused:
+            kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
+        assert (refused.value.status, refused.value.detail) == (409, "A probe request is active")
+        with pytest.raises(RunRefused), kinds.runs.hold("second request"):
+            pass
+        assert kinds.runs.current() is None
+    probe = kinds.probe()
+    with pytest.raises(RunRefused) as refused, kinds.runs.hold("probe request"):
+        pass
+    assert (refused.value.status, refused.value.detail) == (409, "A probe run is active")
+    kinds.probes[0].release.set()
+    kinds.finished(probe["run_id"])
+    with kinds.runs.hold("probe request"):
+        pass
     merge = kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
     assert kinds.finished(merge["run_id"])["outcome"] == "completed"
