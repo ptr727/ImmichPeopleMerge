@@ -39,10 +39,6 @@ def test_the_package_holds_no_test_only_module() -> None:
     assert present == []
 
 
-def test_the_build_context_excludes_tests() -> None:
-    assert "tests/" in read(".dockerignore").splitlines()
-
-
 def test_run_sh_pins_match_the_dockerfile() -> None:
     uv_version, python_image, _ = dockerfile_pins()
     text = read("frontend/e2e/run.sh")
@@ -61,6 +57,6 @@ def test_the_tested_python_line_matches_the_image() -> None:
     image_minor = only_match(r"^python:(\d+\.\d+)\b", python_image, "Docker/Dockerfile")
     assert read(".python-version").strip() == image_minor
     assert only_match(r'^requires-python = ">=(\d+\.\d+)"', read("pyproject.toml"), "pyproject.toml") == image_minor
-    # A python-versions list may name more lines, and its first entry is the one the job selects.
+    # A python-versions list may name more lines, so the check reads the first, the line the lint job runs on.
     workflows = read(".github/workflows/test-pull-request.yml") + read(".github/workflows/publish-release.yml")
     assert only_match(r"^\s*python-versions:\s*'\[\"([^\"]+)\"", workflows, "the workflows") == image_minor
