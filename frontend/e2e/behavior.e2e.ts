@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT } from "./env";
-import { cards, openWorkbench, people, pickAnchor, pickAnchors, setSlider } from "./helpers";
+import { candidatesOf, cards, openWorkbench, people, pickAnchor, pickAnchors, setSlider } from "./helpers";
 
 const THUMB = 16;
 
@@ -143,8 +143,7 @@ test("a delayed response for an earlier anchor never overwrites a later anchor",
   // The browser aborts the gated request, so the anchor_id guard itself is covered by the hooks unit test.
   await expect(page.locator("[data-anchor]")).toHaveAttribute("data-anchor", second);
   expect(await cards(page).first().getAttribute("data-candidate-id")).toBe(before);
-  const answer = (await (await fetch(`${BASE}/api/candidates?anchor=${second}`)).json()) as { candidates: { id: string }[] };
-  expect(answer.candidates.map((candidate) => candidate.id)).toContain(before);
+  expect((await candidatesOf(BASE, second)).map((candidate) => candidate.id)).toContain(before);
 });
 
 test("keyboard navigation, range selection, and band selection work without a pointer", async ({ page }) => {
