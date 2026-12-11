@@ -93,8 +93,9 @@ class StubAsset:
     an SVG.
     An asset that is not `owned` belongs to another user, whom the key's owner shares nothing with.
     These edits are what Immich's edit routes answer.
-    `Library.asset_edits` is the database's rotate and size, which Immich changes only once its thumbnail job runs.
-    So a write here leaves it, and the images the stub draws, as they were.
+    `Library.asset_edits` is the database's rotate and size, which the face crops and the drawn images read.
+    In Immich a write changes the rotate at once, and the size and the drawn images once its thumbnail job runs.
+    The stub does not model that yet, so a write here leaves both as they were.
     """
 
     edits: list[dict[str, Any]] = field(default_factory=lambda: [])
