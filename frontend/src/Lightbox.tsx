@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { CheckIcon } from "./icons";
 import { useFocusTrap, useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
+import { flagResult, useFlagSideways } from "./Inspector";
 import { boxRect, fitRect, verifyPhoto, zoomTransform } from "./logic";
 import { candidateLabel } from "./merge";
 import type { AssetFaces, Candidate } from "./types";
@@ -33,6 +34,8 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
   const transform = zoomed && shown && faceRect ? zoomTransform(size, shown, faceRect) : { scale: 1, x: 0, y: 0 };
 
   useFocusTrap(dialog);
+  const sideways = useFlagSideways(assetId);
+  const result = flagResult(sideways.state);
 
   const name = candidateLabel(candidate);
   const button =
@@ -48,6 +51,9 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
             {position} of {total}
           </span>
         </p>
+        <button type="button" onClick={sideways.flag} disabled={sideways.state.kind === "busy"} className={`${button} disabled:cursor-wait disabled:opacity-60`}>
+          {sideways.state.kind === "busy" ? "Flagging..." : "Photo is sideways"}
+        </button>
         <button type="button" onClick={onToggleSelect} aria-pressed={selected} className={`${button} flex items-center gap-1.5`}>
           {selected && <CheckIcon />}
           {selected ? "Selected" : "Select"} (Space)
@@ -59,6 +65,16 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
           Close (Esc)
         </button>
       </div>
+      {result !== null && (
+        <p role="status" className="px-4 pb-2 text-sm text-emerald-300">
+          {result}
+        </p>
+      )}
+      {sideways.state.kind === "failed" && (
+        <p role="alert" className="px-4 pb-2 text-sm text-red-300">
+          {sideways.state.reason}
+        </p>
+      )}
       <div ref={setStage} className="relative min-h-0 flex-1 overflow-hidden" data-testid="lightbox-stage">
         {src !== null && (
           <img

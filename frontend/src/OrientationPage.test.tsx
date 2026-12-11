@@ -3,20 +3,8 @@ import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SUSPECT_QUERY, type ReviewEntry } from "./SuspectCard";
 import OrientationPage, { suspectAt, useOrientationSession, useSuspects } from "./OrientationPage";
+import { sizedObserver } from "./testStubs";
 import type { Suspect, SuspectSource, SuspectStatus } from "./types";
-
-// Reports a grid wide enough for one card a row, so the virtualizer renders them in jsdom.
-class SizedObserver {
-  private readonly callback: ResizeObserverCallback;
-  constructor(callback: ResizeObserverCallback) {
-    this.callback = callback;
-  }
-  observe(): void {
-    this.callback([{ contentRect: { width: 600, height: 900 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
-  }
-  unobserve(): void {}
-  disconnect(): void {}
-}
 
 function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
   return {
@@ -123,7 +111,7 @@ const card = (n: number) => document.querySelector<HTMLElement>(`[data-asset-id=
 const press = (n: number, key: string) => fireEvent.keyDown(card(n), { key });
 
 beforeEach(() => {
-  vi.stubGlobal("ResizeObserver", SizedObserver);
+  vi.stubGlobal("ResizeObserver", sizedObserver(() => ({ width: 600, height: 900 })));
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
