@@ -30,8 +30,8 @@ export function sizedObserver(size: () => ReportedSize): typeof ResizeObserver {
 
 export interface FlagServer {
   posts: unknown[];
-  // Answers every held flag post, in the order they came.
-  release: () => void;
+  // Answers the oldest `count` held flag posts, or every one, in the order they came.
+  release: (count?: number) => void;
 }
 
 // Stubs fetch with an asset read that answers `asset`, and the flags route answering `answer`.
@@ -51,5 +51,5 @@ export function serveFlag(asset: unknown, answer: { status: number; body: unknow
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ person_id: "anchor", total: 0, faces: [] }) });
     }),
   );
-  return { posts, release: () => held.splice(0).forEach((resolve) => resolve()) };
+  return { posts, release: (count) => held.splice(0, count ?? held.length).forEach((resolve) => resolve()) };
 }

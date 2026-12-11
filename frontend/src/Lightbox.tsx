@@ -51,7 +51,13 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
             {position} of {total}
           </span>
         </p>
-        <button type="button" onClick={sideways.flag} aria-disabled={sideways.state.kind === "busy"} className={`${button} aria-disabled:cursor-wait aria-disabled:opacity-60`}>
+        <button
+          type="button"
+          onClick={sideways.flag}
+          onKeyDown={(event) => event.key === " " && event.stopPropagation()}
+          aria-disabled={sideways.state.kind === "busy"}
+          className={`${button} aria-disabled:cursor-wait aria-disabled:opacity-60`}
+        >
           {sideways.state.kind === "busy" ? "Flagging..." : "Photo is sideways"}
         </button>
         <button type="button" onClick={onToggleSelect} aria-pressed={selected} className={`${button} flex items-center gap-1.5`}>

@@ -153,9 +153,13 @@ describe("Inspector flag", () => {
     expect(flagButton().textContent).toBe("Photo is sideways");
     fireEvent.click(flagButton());
     await waitFor(() => expect(served.posts).toHaveLength(2));
+    served.release(1);
+    await Promise.resolve();
+    await waitFor(() => expect(served.posts).toHaveLength(2));
+    expect(flagButton().textContent).toBe("Flagging...");
+    expect(screen.queryByRole("status")).toBeNull();
     served.release();
     await screen.findByRole("status");
     expect(flagButton().textContent).toBe("Photo is sideways");
-    expect(screen.getAllByRole("status")).toHaveLength(1);
   });
 });

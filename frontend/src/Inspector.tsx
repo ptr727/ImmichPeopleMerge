@@ -45,7 +45,9 @@ function Strip({ title, faces, empty }: { title: string; faces: PersonFaces | nu
   );
 }
 
-// "Photo is sideways" for one asset. The answer is kept with its asset, so it never shows on the next photo.
+// "Photo is sideways" for one asset.
+// The answer is kept with its asset, so it never shows on the next photo.
+// Each surface holds its own, so a flag made in the lightbox is not shown in the inspector.
 export type FlagState = { kind: "idle" } | { kind: "busy" } | { kind: "done"; added: boolean } | { kind: "failed"; reason: string };
 
 export function useFlagSideways(assetId: string): { state: FlagState; flag: () => void } {
