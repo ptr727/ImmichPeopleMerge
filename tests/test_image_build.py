@@ -46,6 +46,12 @@ def test_run_sh_pins_match_the_dockerfile() -> None:
     assert only_match(r'^python_image="([^"]+)"', text, "frontend/e2e/run.sh") == python_image
 
 
+def test_the_dockerfile_node_major_is_an_lts_line() -> None:
+    """Only even Node majors become LTS, and .github/dependabot.yml is carried fleet content, so this test holds it."""
+    _, _, node_major = dockerfile_pins()
+    assert int(node_major) % 2 == 0, f"Docker/Dockerfile builds on Node {node_major}, an odd major that is never LTS"
+
+
 def test_the_workflow_node_major_matches_the_dockerfile() -> None:
     _, _, node_major = dockerfile_pins()
     text = read(".github/workflows/test-pull-request.yml")
