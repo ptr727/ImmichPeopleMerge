@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MERGE_POLL_MS, useCandidates, useMergePolling, usePeople, useStore, type RefreshResult } from "./hooks";
+import { MERGE_POLL_MS, clearJsonCache, useCandidates, useJson, useMergePolling, usePeople, useStore, type RefreshResult } from "./hooks";
 import { DEFAULT_PEOPLE_QUERY, PEOPLE_PAGE } from "./people";
 import type { CandidatesResponse, PeopleQuery, Person } from "./types";
 
@@ -448,4 +448,28 @@ describe("useMergePolling", () => {
     expect(result.current).toBeNull();
     vi.useRealTimers();
   });
+});
+
+describe("useJson when the cache drops a served url", () => {
+  it("keeps the value a hook was served from the cache", async () => {
+    clearJsonCache();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ url }) })),
+    );
+    const first = renderHook(() => useJson<{ url: string }>("/x/0"));
+    await waitFor(() => expect(first.result.current.data?.url).toBe("/x/0"));
+    const served = renderHook(() => useJson<{ url: string }>("/x/0"));
+    expect(served.result.current.data?.url).toBe("/x/0");
+    // Fill the cache past its limit so the first url is evicted.
+    for (let index = 1; index <= 400; index += 1) {
+      const filler = renderHook(() => useJson<{ url: string }>(`/x/${index}`));
+      await waitFor(() => expect(filler.result.current.data).not.toBeNull());
+      filler.unmount();
+    }
+    served.rerender();
+    expect(served.result.current.data?.url).toBe("/x/0");
+    expect(served.result.current.loading).toBe(false);
+    clearJsonCache();
+  }, 30000);
 });
