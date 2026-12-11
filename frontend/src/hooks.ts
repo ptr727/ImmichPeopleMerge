@@ -177,7 +177,7 @@ export interface JsonState<T> {
 }
 
 const cache = new Map<string, unknown>();
-const CACHE_LIMIT = 400;
+export const CACHE_LIMIT = 400;
 let epoch = 0;
 const listeners = new Set<() => void>();
 const subscribe = (listener: () => void) => {
@@ -214,7 +214,11 @@ export function useJson<T>(url: string | null): JsonState<T> {
   }, [url, generation]);
 
   if (url === null) return { data: null, error: null, loading: false };
-  if (cache.has(url)) return { data: cache.get(url) as T, error: null, loading: false };
+  if (cache.has(url)) {
+    const cached = cache.get(url) as T;
+    if (state.url !== url || state.epoch !== generation || state.data !== cached) setState({ url, epoch: generation, data: cached, error: null });
+    return { data: cached, error: null, loading: false };
+  }
   if (state.url === url && state.epoch === generation) {
     return { data: state.data, error: state.error, loading: state.error === null && state.data === null };
   }
