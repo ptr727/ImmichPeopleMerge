@@ -428,7 +428,7 @@ def test_assigning_faces_without_face_update_is_refused_before_the_journal(tmp_p
     assert live.start(live.sources[:2]).status_code == 202
 
 
-def test_unknown_key_permissions_refuse_a_live_run_before_the_face_store(live: Live) -> None:
+def test_unknown_key_permissions_refuse_a_live_run_before_it_is_classified(live: Live) -> None:
     live.stub.report_permissions = False
     response = live.start(live.sources[:2])
     assert response.status_code == 403
