@@ -166,13 +166,20 @@ test("Change person returns to the browser with its scroll, search, filters, and
   await expect(personCards(page).first()).toBeVisible();
   // Scroll far enough that the first page is gone, then wait for the pages there to load.
   await grid.evaluate((element) => (element.scrollTop = Math.min(element.scrollHeight / 3, 9000)));
-  await page.waitForTimeout(800);
+  const cardInView = () =>
+    grid.evaluate((element) => {
+      const view = element.getBoundingClientRect();
+      const inView = [...element.querySelectorAll<HTMLElement>("[data-person-id]")].find((card) => {
+        const box = card.getBoundingClientRect();
+        return box.top >= view.top && box.bottom <= view.bottom;
+      });
+      return inView?.dataset.personId ?? null;
+    });
+  await expect.poll(cardInView).not.toBeNull();
+  const id = await cardInView();
   const before = await grid.evaluate((element) => element.scrollTop);
   expect(before).toBeGreaterThan(1000);
-  const target = personCards(page).nth(3);
-  const id = await target.getAttribute("data-person-id");
-  expect(id).not.toBeNull();
-  await target.click();
+  await page.locator(`[data-person-id="${id}"]`).click();
   await expect(page).toHaveURL(new RegExp(`anchor=${id}`));
   await cards(page).first().waitFor();
 

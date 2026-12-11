@@ -22,11 +22,12 @@ def test_handler_records_the_first_signal_and_ignores_later_ones(received: list[
     assert received == [signal.SIGTERM]
 
 
-def test_handler_ignores_a_signal_that_interrupts_itself(received: list[int]) -> None:
+@pytest.mark.parametrize("handler", [interrupt.on_signal, interrupt.inside_handler])
+def test_handler_ignores_a_signal_that_interrupts_itself(handler: types.FunctionType, received: list[int]) -> None:
     fired: list[bool] = []
 
     def profile(frame: types.FrameType, event: str, _arg: object) -> None:
-        if event == "call" and frame.f_code is interrupt.on_signal.__code__ and not fired:
+        if event == "call" and frame.f_code is handler.__code__ and not fired:
             fired.append(True)
             interrupt.on_signal(signal.SIGINT, frame)
 
