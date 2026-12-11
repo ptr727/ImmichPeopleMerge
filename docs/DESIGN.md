@@ -545,14 +545,14 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A square photo, or an asset with no recorded size, is taken as pre-edit too.
   The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
   Only rotate edits are read, so a box detected after a crop edit is cut from the uncropped preview, off the face, tracked in #85.
-  The verify views, the inspector and the lightbox, follow the same rules.
-  So a photo with only a rotate edit shows upright there with every box on its face.
+  The verify views, the inspector and the lightbox, follow the same rules, so they show a rotate-edited photo upright.
+  A box lands off its face there in each case above that cuts a crop wrong.
   `GET /api/assets/{id}/faces` names the asset's angle and each box's space, which the server decides by the crop's own rules.
   The views then show the edited preview (`edited=true`) of a rotate-edited asset.
   A box from before the edit is turned clockwise by the edit's angle to lie on that preview.
   A box detected after the edit is drawn as it is.
   The edited preview also carries any crop or mirror edit, which is not read.
-  So on an asset with one beside its rotate edit, a box from before the edit is drawn off the face there.
+  So on an asset with one beside its rotate edit, the views can draw any of its boxes off the face.
   These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
 - The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
   It sits in a size-bounded disk cache under `/cache/faces`.
