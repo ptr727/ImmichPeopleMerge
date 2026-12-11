@@ -182,35 +182,22 @@ class Run(ABC):
         """Release what the run held, once its outcome is journaled."""
 
     def _run(self) -> None:
-        """Run the steps and journal the outcome, and release the slot even where a kind's own hook raises.
+        """Take the steps, release what the run held, journal the outcome, and only then free the slot.
 
-        A hook's failure is reported in the document's error.
-        One raised before the outcome was journaled ends the run as `failed`, and the startup sweep closes its row.
+        A kind's hook that raises is reported in the error.
+        Where it raised before the outcome was decided, the run ends as `failed`, journaled and freeing the slot.
+        The outcome and the freed slot are set together under the lock, so a reader that sees one sees the other.
         """
         try:
-            self._steps()
+            outcome = self._steps()
+        except Exception as error:
+            outcome = "failed"
+            self._fail(error)
+        try:
+            self._close()
         except Exception as error:
             with self._lock:
-                self._error = f"{type(error).__name__}: {error}"[:500]
-                if self._outcome is None:
-                    self._outcome, self._finished_at = "failed", state.now()
-        finally:
-            self._finished.set()
-
-    def _steps(self) -> None:
-        outcome = "failed"
-        try:
-            self._execute()
-            outcome = self._ended()
-        except Halt as halt:
-            outcome = halt.outcome
-            with self._lock:
-                self._error = halt.error
-            self._halted(halt.reason)
-        except Exception as error:  # any other failure ends the run with the cause recorded
-            with self._lock:
-                self._error = f"{type(error).__name__}: {error}"[:500]
-            self._crashed(error)
+                self._error = self._error or f"Releasing the run failed: {type(error).__name__}: {error}"[:500]
         try:
             finished = state.finish_merge(self._config_dir, self.journal_id, outcome, self.results())
         except Exception as error:  # the journal is the record, so a failure to write it is reported in the document
@@ -219,7 +206,26 @@ class Run(ABC):
                 self._error = f"The journal could not be written: {error}"[:500]
         with self._lock:
             self._outcome, self._finished_at = outcome, finished
-        self._close()
+            self._finished.set()
+
+    def _steps(self) -> str:
+        """Take the kind's steps and settle what a halt or a failure left, and answer the outcome."""
+        try:
+            self._execute()
+            return self._ended()
+        except Halt as halt:
+            with self._lock:
+                self._error = halt.error
+            self._halted(halt.reason)
+            return halt.outcome
+        except Exception as error:  # any other failure ends the run with the cause recorded
+            self._fail(error)
+            self._crashed(error)
+            return "failed"
+
+    def _fail(self, error: Exception) -> None:
+        with self._lock:
+            self._error = f"{type(error).__name__}: {error}"[:500]
 
 
 def _chunk_count(people: int, chunk_size: int) -> int:

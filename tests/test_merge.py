@@ -1271,11 +1271,14 @@ def test_a_raising_hook_still_releases_the_run_slot(tmp_path: Path, corpus: Corp
     kinds.runs.stop(probe["run_id"])
     runs[0].release.set()
     document = kinds.finished(probe["run_id"])
-    expected = "failed" if broken == "halted" else "stopped"
-    assert (document["outcome"], document["error"], kinds.runs.current()) == (
-        expected,
-        f"RuntimeError: {broken} broke",
-        None,
+    expected = (
+        ("failed", "RuntimeError: halted broke")
+        if broken == "halted"
+        else ("stopped", "Releasing the run failed: RuntimeError: close broke")
     )
+    assert (document["outcome"], document["error"], kinds.runs.current()) == (*expected, None)
+    row = get_merge(kinds.config, int(probe["run_id"]))
+    assert row is not None
+    assert (row["outcome"], row["results"]["error"]) == expected
     merge = kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
     assert kinds.finished(merge["run_id"])["outcome"] == "completed"
