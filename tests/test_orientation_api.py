@@ -1,15 +1,18 @@
 """The `/api/orientation` suspect routes and the asset proxy's queue rule, over HTTP against the stub."""
 
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from stub_immich import KeyRecord, Library, StubAsset, StubImmich
+from stub_immich import STUB_USER_ID, KeyRecord, Library, StubAsset, StubImmich
 from support import KEY, make_env
 from synthetic import Corpus
 from synthetic_images import render_scene
 
+from immich_people_merge import api, orientation
 from immich_people_merge.api import NO_DATABASE_URL, NO_IMMICH_URL, NO_OWNER_KEY, Dependencies, create_app
 from immich_people_merge.api import default_app_dependencies as production
 from immich_people_merge.config import SettingsStore
@@ -182,6 +185,33 @@ def test_the_production_wiring_reads_postgres_only_when_configured(tmp_path: Pat
     configured = make_env(tmp_path, database_url="postgresql://example.invalid/db")
     assert isinstance(production(configured).orientation_reads, PostgresSuspectReads)
     assert production(make_env(tmp_path)).orientation_reads is None
+
+
+def test_the_store_and_the_tab_share_one_owner_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = make_stub()
+    transport = stub.transport()
+    sources: list[Callable[[], str]] = []
+
+    def source(_url: str, owner: Callable[[], str]) -> object:
+        sources.append(owner)
+        return object()
+
+    @contextmanager
+    def connect(_url: str) -> Generator[object]:
+        yield object()
+
+    monkeypatch.setattr(api, "PostgresSource", source)
+    monkeypatch.setattr(orientation, "connect_read_only", connect)
+    deps = production(
+        make_env(tmp_path, database_url="postgresql://example.invalid/db"),
+        lambda url, key: ImmichClient(url, key, transport=transport),
+    )
+    reads = deps.orientation_reads
+    assert reads is not None
+    with reads.open():
+        pass
+    assert sources[0]() == STUB_USER_ID
+    assert [request.url.path for request in stub.requests].count("/api/users/me") == 1
 
 
 def test_the_proxy_serves_a_queued_image_while_the_store_is_not_ready(tmp_path: Path) -> None:

@@ -795,12 +795,15 @@ def default_app_dependencies(env: Environment, client_factory: ClientFactory = _
     the workbench stays unconfigured and says which is missing. The owner is looked up when the load runs. An
     Immich that is down at startup therefore delays the load and never leaves the workbench unconfigured.
     """
+    reads = _database_reads(env, client_factory)
     return Dependencies(
         env=env,
         settings=SettingsStore(env.config_dir),
         client_factory=client_factory,
-        workbench=_build_workbench(env, client_factory),
-        orientation_reads=_build_orientation_reads(env, client_factory),
+        workbench=Workbench(None, unconfigured_reason=_unconfigured_reason(env))
+        if reads is None
+        else Workbench(reads[0]),
+        orientation_reads=None if reads is None else reads[1],
     )
 
 
@@ -815,16 +818,26 @@ def _unconfigured_reason(env: Environment) -> str:
     return "The Orientation tab's database reads are not configured"
 
 
-def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workbench:
-    if env.database_url is None or env.immich_url is None or env.api_key is None:
-        return Workbench(None, unconfigured_reason=_unconfigured_reason(env))
-    return Workbench(PostgresSource(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory)))
-
-
-def _build_orientation_reads(env: Environment, client_factory: ClientFactory) -> SuspectReads | None:
+def _database_reads(env: Environment, client_factory: ClientFactory) -> tuple[PostgresSource, SuspectReads] | None:
+    """The face store's source and the Orientation tab's reads, sharing one owner lookup, or None while unconfigured."""
     if env.database_url is None or env.immich_url is None or env.api_key is None:
         return None
-    return PostgresSuspectReads(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory))
+    owner = _remembered(_owner_resolver(env.immich_url, env.api_key, client_factory))
+    return PostgresSource(env.database_url, owner), PostgresSuspectReads(env.database_url, owner)
+
+
+def _remembered(resolve: Callable[[], str]) -> Callable[[], str]:
+    """A resolver that keeps the first owner it finds, so the face store and the Orientation tab look it up once."""
+    lock = threading.Lock()
+    found: list[str] = []
+
+    def remembered() -> str:
+        with lock:
+            if not found:
+                found.append(resolve())
+            return found[0]
+
+    return remembered
 
 
 def _owner_resolver(url: str, key: str, client_factory: ClientFactory) -> Callable[[], str]:

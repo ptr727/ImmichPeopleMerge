@@ -537,7 +537,7 @@ class FakeConnection:
 OWNER = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
 
 
-def test_the_postgres_reads_scope_each_query_to_the_owner_resolved_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_postgres_reads_scope_each_query_to_the_resolved_owner(monkeypatch: pytest.MonkeyPatch) -> None:
     from immich_people_merge import immich_schema
 
     conn = FakeConnection(
@@ -564,7 +564,7 @@ def test_the_postgres_reads_scope_each_query_to_the_owner_resolved_once(monkeypa
         }
     with reads.open() as session:
         assert session.face_counts([A]) == {A: 2}
-    assert calls == [1]
+    assert calls == [1, 1]
     assert all(params[0] == OWNER for _sql, params in conn.executed)
 
 

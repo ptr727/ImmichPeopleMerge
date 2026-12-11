@@ -160,7 +160,8 @@ Each untrusted input below names the check it gets where it enters, or says it g
   An unknown one answers 404, or is skipped as gone in a merge, and is never sent to Immich.
   A request's person or face id passes `check_uuid()` before it reaches an Immich route path or a query against Immich's database.
   An asset id in an `/api/orientation` request passes `check_uuid()` before it is queued or read.
-  The queue admits only the key owner's editable images on the timeline, which an owner-scoped database read confirms.
+  The queue admits only the key owner's images on the timeline with recorded dimensions, and no live photo, GIF, or SVG.
+  An owner-scoped database read confirms each one.
   The ids a smart search returns pass the same two checks before they are queued.
   An imported CSV is parsed in strict mode and holds at most 100,000 rows.
   Each of its rows has its id, turn, and confidence checked before any read.

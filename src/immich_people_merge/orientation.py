@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 import numpy as np
 import psycopg
@@ -144,26 +144,22 @@ class _PostgresSession:
 
 
 class PostgresSuspectReads:
-    """The production reads, over a read-only session for the key's owner, resolved once and then kept."""
+    """The production reads, over a read-only session for the key's owner.
+
+    The app shares one resolver, which keeps the owner once found, between this and the face store.
+    A lookup that fails answers at once rather than retrying, since a request is waiting on it.
+    """
 
     def __init__(self, url: str, resolve_owner: Callable[[], str]) -> None:
         self._url = url
         self._resolve = resolve_owner
-        self._owner: str | None = None
-        self._lock = threading.Lock()
-
-    def _owner_id(self) -> str:
-        with self._lock:
-            if self._owner is None:
-                try:
-                    self._owner = check_uuid(self._resolve(), "the owner id")
-                except (OwnerLookupError, ValueError) as error:
-                    raise ReadFailedError(str(error)) from error
-            return self._owner
 
     @contextmanager
     def open(self) -> Generator[SuspectSession]:
-        owner = self._owner_id()
+        try:
+            owner = check_uuid(self._resolve(), "the owner id")
+        except (OwnerLookupError, ValueError) as error:
+            raise ReadFailedError(str(error)) from error
         try:
             with connect_read_only(self._url) as conn:
                 yield _PostgresSession(conn, owner)
@@ -270,8 +266,13 @@ def _sort_key(row: Suspect) -> tuple[int, int, float, str, str]:
     So a page is the same on every request.
     """
     confidence = row.confidence
-    source_rank = SOURCES.index(row.source) if row.source in SOURCES else len(SOURCES)
-    return (source_rank, confidence is None, -(confidence or 0.0), row.created_at, row.asset_id)
+    return (
+        SOURCES.index(cast("Source", row.source)),
+        confidence is None,
+        -(confidence or 0.0),
+        row.created_at,
+        row.asset_id,
+    )
 
 
 def _face_filter_admits(count: int, faces: FaceFilter) -> bool:
@@ -412,7 +413,7 @@ class Orientation:
                 "status": {name: 0 for name in STATUSES},
             }
             for row in rows:
-                counts["source"][row.source] = counts["source"].get(row.source, 0) + 1
+                counts["source"][row.source] += 1
                 counts["status"][shown[row.asset_id]] += 1
             chosen = [
                 row
