@@ -96,7 +96,7 @@ describe("mergeMode", () => {
   });
 
   it("names the setting when dry run is on", () => {
-    expect(mergeMode(status(["person.merge"], true)).reason).toBe("Dry run is on in Settings.");
+    expect(mergeMode(status(["person.merge"], true)).reason).toBe("dry_run is true in config/settings.json.");
   });
 
   it("names the missing permission when the key cannot merge", () => {
@@ -133,7 +133,7 @@ describe("mergeMode", () => {
 
   it("still simulates when dry run is on and the permissions cannot be read", () => {
     const mode = mergeMode(status(null, true));
-    expect(mode).toMatchObject({ dryRun: true, reason: "Dry run is on in Settings.", blocked: null });
+    expect(mode).toMatchObject({ dryRun: true, reason: "dry_run is true in config/settings.json.", blocked: null });
     expect(confirmLabel(mode, [])).toBe("Simulate merge");
   });
 
