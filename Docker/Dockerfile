@@ -4,7 +4,8 @@
 # Build from the repository root: docker build -f Docker/Dockerfile -t immichpeoplemerge:dev .
 
 # Frontend assets are platform independent, so they build once on the build platform.
-FROM --platform=$BUILDPLATFORM node:25-alpine AS frontend
+# The stage stays on an even-numbered (LTS) Node major, so a Dependabot bump onto an odd major is declined and fails the image build tests.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
