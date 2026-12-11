@@ -7,12 +7,12 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 from stub_immich import KeyRecord, Library, StubImmich
+from synthetic import Corpus
 
 from immich_people_merge.api import Dependencies, create_app
 from immich_people_merge.config import Environment, SettingsStore
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.immich_schema import DatabaseStatus
-from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import Workbench
 
 URL = "http://immich-server.example.invalid:2283"

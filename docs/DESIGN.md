@@ -194,6 +194,10 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
   Every develop image, including the `X.Y.Z-g<sha>` prerelease tags, and every smoke-test image is amd64 only.
   The shared build workflow chooses the platforms.
   The build stages are a Node frontend stage and a Python builder stage on the build platform, then a slim final stage.
+- **The Dockerfile sets the toolchain versions.**
+  Dependabot's Docker updates rewrite only the Dockerfile, so its uv version, Python image, and Node major are the ones that count.
+  `frontend/e2e/run.sh` repeats the uv version and the Python image, and the pull request workflow repeats the Node major.
+  `tests/test_image_build.py` fails when a copy disagrees with the Dockerfile.
 - **Settings and state live in `/config`.**
   `settings.json` holds the tool's settings and is applied live.
   `state.db` (SQLite) holds the journal and audit tables.
@@ -276,7 +280,9 @@ One container, one process.
 | `merge` | exists | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
-| `synthetic_images` | exists | Procedurally drawn photos for the synthetic corpus, used by the stub Immich |
+
+The synthetic corpus generator and its photo renderer are test code, in `tests/synthetic.py` and `tests/synthetic_images.py`.
+They sit outside the package, so the image never holds them.
 
 The frontend lives in `frontend/` and holds the workbench, people browser, inspector, lightbox, merge dialog, and the Status and Settings pages.
 
@@ -1090,7 +1096,7 @@ No test ever writes to a real library.
 
 ### Tier 1: Synthetic Corpus, in Git
 
-A deterministic generator, seeded, committed as code.
+A deterministic generator, seeded, committed as code in `tests/synthetic.py`, with the photos drawn by `tests/synthetic_images.py`.
 Its output is generated at test time rather than committed.
 
 - **Embeddings:** identities placed on the unit sphere with several appearance modes each, split into over-fragmented "people" at controlled distances.

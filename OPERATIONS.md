@@ -133,8 +133,9 @@ Check those in Immich before merging them again.
 - **Docker** builds the image from the repository root with `docker build -f Docker/Dockerfile -t immichpeoplemerge:dev .`, and runs the browser specs and the Tier 2 stacks.
 - **`scripts/tier2.py`** runs the Tier 2 suite, as Local Verification describes.
 - **`scripts/tier2_corpus.py`** downloads and verifies the Tier 2 photo corpus alone, run as `uv run python scripts/tier2_corpus.py fetch`.
-- **`scripts/bench_candidates.py`** times the candidate engine on the large synthetic corpus.
+- **`scripts/bench_candidates.py`** times the candidate engine on the large synthetic corpus, run as `uv run python scripts/bench_candidates.py`.
   It is a measurement, not a test, so pytest does not collect it.
+  It imports the corpus generator from `tests/` itself, so it needs no `PYTHONPATH`.
 - **`tests/stub_server.py`** serves the stub Immich and the app, for the browser specs and manual review.
 
 Each script and `frontend/e2e/run.sh` lists its options with `--help`.
@@ -142,7 +143,7 @@ Each script and `frontend/e2e/run.sh` lists its options with `--help`.
 ## Configuration Layout
 
 - `src/immich_people_merge/` holds the backend, and `frontend/` holds the frontend the backend serves once built.
-- `tests/` holds the pytest suite and the stub Immich.
+- `tests/` holds the pytest suite, the stub Immich, and the synthetic corpus generator, none of which the image holds.
 - `tests/tier2/` holds the Tier 2 suite, its Compose files, its version list, and its corpus manifest.
 - `frontend/e2e/` holds the Playwright specs and `run.sh`.
 - `scripts/` holds the Tier 2 driver, the corpus fetch, and the candidate benchmark.
@@ -211,6 +212,7 @@ Search these before writing a helper that does the same job.
 - `grants()` in `frontend/src/merge.ts` is the frontend's reading of a key's permission list, with the same `all` rule as `has_permission()`.
 - `faceUrl()`, `assetUrl()`, and `immichLink()` in `frontend/src/api.ts` build the face and asset image URLs and the workbench's Immich links, from ids and the configured Immich URL.
 - `tests/stub_immich.py` is the stub Immich, and `tests/support.py` builds the app against it for tests.
+- `tests/synthetic.py` generates the synthetic corpus, and `tests/synthetic_images.py` draws its photos.
 
 Atomic file replacement is not consolidated yet.
 `write_settings()` in `src/immich_people_merge/config.py`, `ImageCache.put()` in `src/immich_people_merge/media.py`, and `scripts/tier2_corpus.py` each write a temporary file and replace the target.

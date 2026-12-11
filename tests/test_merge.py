@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from stub_immich import StubImmich
 from support import KEY, URL, library_stub, make_app
+from synthetic import Corpus
 
 from immich_people_merge.immich_client import ImmichClient, ImmichError
 from immich_people_merge.merge import ApiExecutor, DryRunExecutor, MergeRun, _unmerged
@@ -27,7 +28,6 @@ from immich_people_merge.state import (
     save_merge_results,
     start_merge,
 )
-from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
 
 Doc = dict[str, Any]

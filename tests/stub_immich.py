@@ -17,6 +17,8 @@ from typing import Any, cast
 
 import httpx
 import numpy as np
+from synthetic import Corpus
+from synthetic_images import render_asset
 
 from immich_people_merge.face_store import (
     AssetEdit,
@@ -27,8 +29,6 @@ from immich_people_merge.face_store import (
     PersonRecord,
     faces_by_person,
 )
-from immich_people_merge.synthetic import Corpus
-from immich_people_merge.synthetic_images import render_asset
 
 # The key owner's id, a UUID as Immich's are.
 STUB_USER_ID = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"

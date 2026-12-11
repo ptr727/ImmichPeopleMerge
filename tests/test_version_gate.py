@@ -4,11 +4,11 @@ import json
 from pathlib import Path
 
 import pytest
+from synthetic import Corpus
 from test_merge import Live
 
 from immich_people_merge.config import load_environment
 from immich_people_merge.state import list_merges
-from immich_people_merge.synthetic import Corpus
 from immich_people_merge.tested_versions import (
     TESTED_HIGHEST,
     TESTED_LOWEST,

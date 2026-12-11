@@ -9,8 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from PIL import Image, ImageDraw
-
-from immich_people_merge.synthetic import Corpus
+from synthetic import Corpus
 
 Color = tuple[int, int, int]
 
