@@ -441,6 +441,8 @@ Each row holds the edit's angle and the asset's `width` and `height`, which are 
 A size Immich has not recorded reads as 0 by 0.
 An edit changes how a face is cropped and not which faces exist, so a changed edit does not move the assignment generation.
 The face image route reads the edits without the lock, from the mapping the last assignments read replaced.
+Each assignments read also reads the Immich server version and keeps it beside that mapping, or none where the read fails.
+The face image route takes the version from there (section 14, Then Faces), so a crop never reads it from Immich.
 
 Every query is scoped to one owner, the owner of the API key.
 The app passes `PostgresSource` a resolver that looks up the key's current user, and the source calls it at the start of the first load.
@@ -1290,8 +1292,8 @@ No other operating system is required.
 | P9 | Enable merges, first release, README with synthetic screenshots | First real merges verified in Immich |
 | P10 | Orientation foundations: migration 3, the schema columns, and the `immich_client` edit, asset job, and smart search calls with their stub routes | The client calls pass against the stub, and the schema check names the new columns, compared column by column at 3.4.2 and `v4.0.0-rc.1` |
 | P11 | Orientation suspects: the `orientation` module and its four sources, the router's suspect routes, and the asset proxy's queue rule | Each source adds only owner-scoped image suspects, the duplicate turn is right on a synthetic rotated pair, and a rejected import row names its reason |
-| P12 | Orientation apply and undo: `merge`'s run machinery and journal generalized to run kinds, `orientation_runs`, and the router's change routes | A stub apply journals before it sends, verifies by re-reading, skips a changed asset, and undoes exactly. A dry run sends nothing, and a merge run and an apply run exclude each other |
-| P13 | Orientation tab frontend: the page, the review grid, and the apply and undo dialogs | The browser specs pass against the stub, and the screenshots are reviewed in both themes |
+| P12 | Orientation apply and undo: `merge`'s run machinery and journal generalized to run kinds, `orientation_runs`, and the router's change routes | A stub apply journals before it sends, verifies by re-reading, skips a changed asset, and undoes exactly. A dry run sends nothing, a merge run and an apply run exclude each other, and `GET /api/merges` lists merges only unless asked for another kind |
+| P13 | Orientation tab frontend: the page, the review grid, the apply and undo dialogs, and the workbench's run views attaching only to merge runs | The browser specs pass against the stub, and the screenshots are reviewed in both themes |
 | P14 | The workbench flag: "Photo is sideways" in the inspector and the lightbox | A flag adds the suspect and the tab shows it |
 | P15 | The face phase: readiness, the detection request, its confirmation, the link fallback, and the crop rule for faces detected after a fix | The request is gated and journaled against the stub, refuses an asset that is not a ready fix, and the version warning shows below 4.0.0 |
 | P16 | README: the Orientation tab, its permissions, and the jobs rule | The README covers section 13's Orientation items |
@@ -1469,12 +1471,20 @@ Read in the server source at v3.4.2 and `v4.0.0-rc.1`, the same at both unless s
 A suspect is an asset in the tab's queue, with where it came from, an optional proposed turn, and an optional confidence.
 A turn is the clockwise quarter turn, 90, 180, or 270, that makes the photo upright as it appears now, which is its edited preview.
 The queue lives in `state.db` (`orientation_suspects` below), so it survives a restart.
-It holds one row per asset.
-A source never changes a row that is `fixed` or `dismissed`.
+It holds one row per asset, with a stored status of `pending` or `dismissed`.
+A suspect whose asset has a fix (Apply below) shows as `fixed`, a status read from the asset's live edits rather than stored.
+So a fix that landed shows as fixed whatever its outcome said, and an undone fix shows as pending again.
+A source never changes a row that is `dismissed` or whose asset has a fix.
 So a dismissed asset is not proposed again, and a stale proposal never lands on a fixed photo.
 A source adding an asset already `pending` fills in a proposed turn and its confidence only where the row has none.
 The duplicate scan always sets the pair link and its own source, since the pair rule depends on them.
-A workbench flag is the one exception, since the user asked for it: it returns a `fixed` or `dismissed` asset to `pending` with no proposal.
+An apply clears its suspect's proposed turn and confidence when it journals the change.
+A turn is relative to the edits it was proposed against, which the apply changes.
+So neither an undo nor an outcome left `unknown` leaves a proposal that "Accept proposals" could apply again.
+A workbench flag is the one exception to the rules above, since the user asked for it.
+It returns a `dismissed` row to `pending` and clears its proposal.
+An asset with a fix stays fixed, and its card offers undo.
+Restore returns `dismissed` suspects to `pending`, from the grid's dismissed filter, which reaches a photo with no face to flag from the workbench.
 Every source only adds suspects that an owner-scoped database read confirms.
 That means the key owner's image, visible on the timeline, not trashed, and with recorded dimensions.
 It is not a live photo, and its file name is not a GIF or an SVG.
@@ -1487,7 +1497,8 @@ Each source has its own action on the tab, and none runs at startup.
   Each copy's proposed turn is the one, 90 or 270, under which its edited thumbnail best matches the other copy's.
   Both thumbnails are reduced to small gray squares and compared by mean absolute difference.
   The confidence is the worse turn's difference minus the better turn's, divided by the worse turn's, so it runs from 0 to 1.
-  Once one copy's apply is verified, its partner is dismissed, and until then the pair stays in the queue together.
+  While one copy has a fix, its partner shows as `partner fixed`, another status read rather than stored, and is left out of every accept.
+  Undoing that fix returns the partner to `pending`, since nothing was written to its row.
 - **Smart search.**
   The user enters a prompt, or picks one of the presets "a photo rotated sideways" and "an upside-down photo", with a result limit up to 1000.
   A result proposes no turn, since nothing says which image Immich's search embedding was computed from.
@@ -1495,6 +1506,7 @@ Each source has its own action on the tab, and none runs at startup.
 - **Imported proposals.**
   The user pastes or uploads a CSV with the header `asset_id,turn,confidence`, the confidence optional and from 0 to 1.
   A turn is the integer 90, 180, or 270, and any other value rejects its row.
+  An `asset_id` that is not a UUID rejects its row too, before any read, and the other rows still import.
   An imported turn makes the unedited preview upright, EXIF orientation applied, as Immich draws it.
   That is the image an external detector reads, rather than the edited preview.
   The import converts it to a turn relative to the edited preview by subtracting the asset's current rotate angle.
@@ -1516,7 +1528,7 @@ The tab is `#/orientation`, a top-level page beside the workbench.
 It shows the suspects as a virtualized grid, filtered by source, face count, and status.
 Each card shows the asset's edited preview in the four quarter turns, drawn client-side with CSS transforms of one image, with the proposed turn marked.
 The keys 2 to 4 pick a turn (90, 180, 270), and 1 returns the card to its current picture.
-Enter accepts the picked turn, and D dismisses the suspect.
+Enter accepts the picked turn, and D dismisses the suspect, or restores a dismissed one, as X does in the workbench.
 A card with no turn picked cannot be accepted, and the apply route takes only 90, 180, or 270.
 "Accept proposals" accepts the proposed turns of one source at or above a chosen confidence in one action.
 It skips both copies of a duplicate pair, since their confidences are alike and only the user can tell which copy is wrong.
@@ -1562,7 +1574,7 @@ Each asset is applied in order:
 2. GET its edits, and skip it as `changed` where their fingerprint differs from the one the review showed.
 3. Fetch its edited thumbnail and keep its SHA-256, the readiness baseline.
 4. Read the ids of its faces that are not deleted from `asset_face`, owner-scoped, rather than from the store, which can lag.
-5. Journal the before and after edit lists, the baseline, and those face ids in `asset_edit_changes`, with outcome `sent`.
+5. Journal the before and after edit lists, the baseline, and those face ids in `asset_edit_changes`, with outcome `sent`, and clear the suspect's proposal.
 6. PUT the after list, or DELETE where it is empty.
 7. GET the edits again and compare their fingerprint with the after list's.
 8. Record the outcome with the vocabulary of a settings write (section 6, Write Flow): `verified`, `refused` with Immich's reason, `not applied`, `unknown`, or `mismatch`.
@@ -1574,23 +1586,25 @@ At startup, a change still `sent` from a run the process did not finish becomes 
 **A fixed asset** is one whose edits, read from `asset_edit`, equal the after list of one of its applies.
 That apply's outcome is `verified`, `unknown`, or `interrupted`, and the newest such apply is the asset's fix.
 So a write whose read-back failed is still recognized where it landed, and an earlier fix stays a fix after a later one is undone.
-A verified fix marks the suspect fixed.
+An edit made later in Immich's own editor ends the fix, and the suspect shows as pending again.
 
 **Undo** is exact, and it is offered for an asset's fix.
 It takes steps 1 to 8 as an apply does.
 The fix's after list is the edits it expects, and the fix's before list is the edits it writes.
 So it journals its own baseline and face ids, as its own row naming the change it undoes.
 Where the edits differ from the fix's after list, it refuses that asset as `changed` rather than overwriting them.
-An undone asset's suspect returns to `pending`, and a later fix of it returns it to `fixed`.
 
-**Faces detected after a fix.**
+**Faces in an edited space.**
 A face on a fixed asset whose id the fix did not journal was detected after the fix.
 The tool's request or Immich's own action may have run that detection.
-Each undo or apply reads the asset's faces from `asset_face` at its step 1, so it never depends on the store having seen them.
-Below 4.0.0, by the version the run reads at its start, such a face is in the fixed edit's space.
-That space is one no edit describes once the edit changes again.
-So the undo, and any further apply to that asset, is refused as `edited-space faces` while the asset holds one.
-On 4.0.0 and later they go ahead, and the confirmation warns that those faces were detected on the fixed photo.
+A face whose box section 5's size test places in the edited space was detected after an edit made in Immich's own editor.
+Each undo or apply reads the asset's faces, with their stored image sizes, from `asset_face` at its step 1.
+So it never depends on the store having seen them.
+Below 4.0.0, by the version the run reads at its start, either face is in the space of the edit it was detected on.
+That space is one no edit describes once the edit changes again (section 5, Images).
+So the undo, and any apply to that asset, is refused as `edited-space faces` while the asset holds one.
+The refusal names the faces, and the asset's link to Immich, whose own editor still makes the change.
+On 4.0.0 and later they go ahead, and the confirmation warns that those faces were detected on an edited photo.
 A face detected before an Immich upgrade from below 4.0.0 is read at the newer version, since no stored field records the detection.
 The README names that case.
 
@@ -1604,6 +1618,9 @@ Ready means the edited thumbnail Immich serves now differs from the readiness ba
 That signal holds for any turn, a half turn and a square photo included.
 Readiness only moves from not ready to ready, so the time it is first seen is recorded in the change's `ready_at`.
 No later check fetches that thumbnail again.
+Every reader of an asset's readiness checks it itself while its newest verified change, an apply or an undo, has no `ready_at`.
+Those readers are the fixed list, step 1 of an apply or undo, the detection request's gate, and the asset proxy.
+So a change nobody lists still turns ready the first time the asset is shown or worked on.
 A thumbnail job Immich still held from an earlier edit can also change it, so the signal can come early.
 So the confirmation shows each asset's current edited preview, and the user confirms they are upright before anything is sent.
 "Detect faces again" sends `POST /assets/jobs` with `refresh-faces` for the selected assets, in chunks of 100.
@@ -1629,7 +1646,9 @@ It says that the new boxes are stored in the edited space and show off their fac
 A face detected after a fix, by the rule under Apply, is in the edited space while the Immich version is below 4.0.0.
 So section 5 (Images) cuts it from the edited preview as it is.
 That holds for a half turn and a square photo too, where the size test cannot tell.
-While the version cannot be read, such a face keeps section 5's size test.
+The version is the one the store's last assignments read recorded (section 5, Database Reads), so a crop makes no Immich call for it.
+The space it decides is the preview the crop's cache key and ETag already name, so a 304 still answers with no Immich call.
+While that read recorded no version, such a face keeps section 5's size test.
 On 4.0.0 and later such a face is pre-edit, which the crop rules for 4.0 in #37 handle.
 After this phase, the workbench works on correct crops.
 
@@ -1643,7 +1662,7 @@ Migration 3 adds `kind` to `merge_journal` and three tables to `state.db`.
 
 | Table | Columns |
 | --- | --- |
-| `orientation_suspects` | `asset_id` (primary key), `source`, `pair_asset_id`, `proposed_turn`, `confidence`, `status` (`pending`, `dismissed`, or `fixed`), `created_at`, `updated_at` |
+| `orientation_suspects` | `asset_id` (primary key), `source`, `pair_asset_id`, `proposed_turn`, `confidence`, `status` (`pending` or `dismissed`, with `fixed` and `partner fixed` read rather than stored), `created_at`, `updated_at` |
 | `asset_edit_changes` | `id`, `run_id` (a `merge_journal` row), `created_at`, `asset_id`, `mode`, `before_json`, `after_json`, `baseline_sha256`, `ready_at`, `face_ids_json`, `outcome`, `detail`, `undo_of` |
 | `immich_job_requests` | `id`, `created_at`, `name`, `asset_ids_json`, `mode`, `immich_version`, `outcome`, `detail` |
 
@@ -1651,12 +1670,13 @@ The routes follow the HTTP API rules in section 5, with JSON bodies only.
 
 | Route | Answer |
 | --- | --- |
-| `GET /api/orientation/suspects?source=&status=&faces=&limit=&offset=` | `{total, counts, suspects}`, each suspect with its asset's size, edits in order, edit fingerprint, store face count, source, pair, proposed turn, and confidence |
+| `GET /api/orientation/suspects?source=&status=&faces=&limit=&offset=` | `{total, counts, suspects}`, each suspect with its asset's size, edits in order, edit fingerprint, store face count, source, pair, proposed turn, confidence, and status. The status includes `fixed` and `partner fixed` |
 | `POST /api/orientation/scan` | `{source: "duplicates"}` runs the duplicate scan and answers the counts added |
 | `POST /api/orientation/search` | `{prompt, limit}` runs a smart search and answers the counts added. A 400 from Immich answers 502 with its reason |
 | `POST /api/orientation/import` | `{csv}` answers the rows added and the rejected rows with reasons |
 | `POST /api/orientation/flags` | `{asset_id}` adds a workbench flag |
 | `POST /api/orientation/dismiss` | `{asset_ids}` dismisses suspects |
+| `POST /api/orientation/restore` | `{asset_ids}` returns dismissed suspects to pending |
 | `POST /api/orientation/apply` | `{items: [{asset_id, turn, edits_fingerprint}]}` starts an apply run and answers 202 with its state document. 403 for a live run on an untested version, 409 while any run is active |
 | `POST /api/orientation/undo` | `{asset_ids}` starts an undo run of each asset's fix, with the same answers as apply |
 | `GET /api/orientation/changes?asset_id=&limit=` | Journal rows newest first, with their ids, outcomes, and whether each is an asset's fix |
@@ -1664,6 +1684,11 @@ The routes follow the HTTP API rules in section 5, with JSON bodies only.
 | `POST /api/orientation/refresh-faces` | `{asset_ids}` sends the detection request, gated as above, and answers its journal rows. 403 for a live request on an untested version, 409 for an asset that is not a ready fix or while any run is active |
 
 An apply or undo run is read through the merge run routes, `GET /api/merge/current`, `GET /api/merge/{run_id}`, its stop route, and `GET /api/merges`, which gains a `kind` filter.
+Each state document carries its run's `kind`.
+`GET /api/merges` lists merge runs only unless `kind` names another, so the workbench's recent merges never show an orientation run.
+`GET /api/merge/current` answers any active run.
+The workbench attaches its merge views only to a run of kind `merge`.
+For any other kind it shows that an orientation run is active and offers no merge until it ends, as the 409 would refuse one.
 
 `GET /img/asset/{assetId}` also serves an asset in the orientation queue, read owner-scoped, and still answers 404 for any other asset.
 The routes live in their own router module, so `api` only includes it.
