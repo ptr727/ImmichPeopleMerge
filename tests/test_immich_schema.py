@@ -103,19 +103,66 @@ def queries() -> dict[str, str]:
     return found
 
 
+SQL_WORDS = frozenset(
+    [
+        "SELECT",
+        "FROM",
+        "JOIN",
+        "LEFT",
+        "ON",
+        "WHERE",
+        "AND",
+        "IS",
+        "NULL",
+        "TRUE",
+        "ANY",
+        "ORDER",
+        "BY",
+        "COPY",
+        "TO",
+        "STDOUT",
+        "FORMAT",
+        "BINARY",
+        "count",
+        "coalesce",
+        "integer",
+        "real",
+        "text",
+        "timestamp",
+        "uuid",
+    ]
+)
+
+
 def read_columns(query: str) -> set[tuple[str, str]]:
     """The (table, column) pairs one query reads.
 
-    A qualified reference names its table. In a query on one table, a quoted identifier is a column of it.
-    So is a bare word naming one of its required columns.
+    A qualified reference names its table. Every other identifier that is neither SQL nor a table is a column.
+    Such a column must sit in a query on one table, so the table it belongs to is never a guess.
     """
     tables = set(re.findall(r"\b(?:FROM|JOIN) (\w+)", query))
     pairs = {(table, column) for table, column in re.findall(r'\b(\w+)\."?(\w+)"?', query) if table in tables}
-    if len(tables) == 1:
+    rest = re.sub(r"'[^']*'|%s|\b\w+\.\"?\w+\"?", " ", query)
+    bare = set(re.findall(r"\b([A-Za-z_]\w*)\b", rest)) - SQL_WORDS - tables
+    if bare:
+        assert len(tables) == 1, f"unqualified {sorted(bare)} in a query on {sorted(tables)}"
         (table,) = tables
-        pairs |= {(table, column) for column in re.findall(r'"(\w+)"', query)}
-        pairs |= {(table, word) for word in re.findall(r"\b(\w+)\b", query) if word in REQUIRED.get(table, [])}
+        pairs |= {(table, column) for column in bare}
     return pairs
+
+
+def test_a_column_the_queries_read_is_found_whether_quoted_qualified_or_bare() -> None:
+    query = "SELECT person.color, \"shade\", tone::text FROM person WHERE x = %s AND kind = 'hue'"
+    assert read_columns(query) == {
+        ("person", "color"),
+        ("person", "shade"),
+        ("person", "tone"),
+        ("person", "x"),
+        ("person", "kind"),
+    }
+    assert read_columns('SELECT a.id FROM a JOIN b ON b."aId" = a.id') == {("a", "id"), ("b", "aId")}
+    with pytest.raises(AssertionError, match="unqualified"):
+        read_columns("SELECT hue FROM a JOIN b ON b.id = a.id")
 
 
 def test_the_queries_are_collected() -> None:
