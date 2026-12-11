@@ -60,5 +60,7 @@ def test_the_tested_python_line_matches_the_image() -> None:
     _, python_image, _ = dockerfile_pins()
     image_minor = only_match(r"^python:(\d+\.\d+)\b", python_image, "Docker/Dockerfile")
     assert read(".python-version").strip() == image_minor
+    assert only_match(r'^requires-python = ">=(\d+\.\d+)"', read("pyproject.toml"), "pyproject.toml") == image_minor
+    # A python-versions list may name more lines, and its first entry is the one the job selects.
     workflows = read(".github/workflows/test-pull-request.yml") + read(".github/workflows/publish-release.yml")
-    assert only_match(r"""^\s*python-versions:\s*'\["([^"]+)"\]'\s*$""", workflows, "the workflows") == image_minor
+    assert only_match(r"^\s*python-versions:\s*'\[\"([^\"]+)\"", workflows, "the workflows") == image_minor

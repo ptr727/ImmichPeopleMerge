@@ -197,7 +197,7 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
 - **The Dockerfile sets the toolchain versions.**
   Dependabot's Docker updates rewrite only the Dockerfile, so its uv version, Python image, and Node major are the ones that count.
   `frontend/e2e/run.sh` repeats the uv version and the Python image, and the pull request workflow repeats the Node major.
-  `.python-version` and the workflows' `python-versions` repeat the Python minor, the line the tests run on.
+  `.python-version`, the `requires-python` floor, and the workflows' `python-versions` repeat the Python minor, the line the tests run on.
   `tests/test_image_build.py` fails when a copy disagrees with the Dockerfile.
 - **Settings and state live in `/config`.**
   `settings.json` holds the tool's settings and is applied live.
