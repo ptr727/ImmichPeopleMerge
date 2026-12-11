@@ -47,10 +47,12 @@ interface Server {
   gate: Promise<void> | null;
   // A dismiss or restore waits for this before it answers, while it is set.
   postGate: Promise<void> | null;
+  // A dismiss or restore changes nothing and reports each suspect's current status, while it is set.
+  refuse: boolean;
 }
 
 function serve(queue: Suspect[]): Server {
-  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null };
+  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null, refuse: false };
   const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
   vi.stubGlobal(
     "fetch",
@@ -61,6 +63,10 @@ function serve(queue: Suspect[]): Server {
         server.posts.push({ url: parsed.pathname, body });
         const answerPost = () => {
           const target: SuspectStatus = parsed.pathname.endsWith("/dismiss") ? "dismissed" : "pending";
+          if (server.refuse) {
+            const skipped = body.asset_ids.map((id) => ({ asset_id: id, status: server.queue.find((item) => item.asset_id === id)?.status ?? null }));
+            return answer({ changed: [], skipped });
+          }
           const changed = body.asset_ids.filter((id) => server.queue.some((item) => item.asset_id === id));
           server.queue = server.queue.map((item) => (changed.includes(item.asset_id) ? { ...item, status: target } : item));
           return answer({ changed, skipped: [] });
@@ -322,10 +328,12 @@ describe("OrientationPage", () => {
     });
     act(() => card(1).focus());
     press(1, "d");
-    // The Refresh read shows a new suspect, so the test can see it land before the dismiss is answered.
-    server.queue = [...server.queue, suspect(3)];
+    // The Refresh read shows a new suspect ahead of the dismissed one, so the test sees it land and the card moves.
+    server.queue = [suspect(3), ...server.queue];
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(card(3)).toBeTruthy());
+    // The move can redraw the card, so the test puts the focus back on it, as a user still on it would.
+    act(() => card(1).focus());
     let openRead = () => {};
     server.gate = new Promise<void>((resolve) => {
       openRead = resolve;
@@ -345,6 +353,20 @@ describe("OrientationPage", () => {
     });
     await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
     await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("says a refused dismiss came while the photo changed when it still shows the same status", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    server.refuse = true;
+    press(1, "d");
+    await waitFor(() =>
+      expect(screen.getByTestId("orientation-note").textContent).toBe(
+        "Not changed: the photo changed while the request was out. Try again once the queue is read again.",
+      ),
+    );
+    await waitFor(() => expect(card(1).dataset.status).toBe("pending"));
   });
 
   it("leaves no focus request behind when a dismiss empties the grid", async () => {

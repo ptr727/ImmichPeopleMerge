@@ -493,7 +493,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const pendingFocus = useRef<number | null>(null);
   // The card index a dismiss or restore was made from, while the read after it may take that card away.
   // `until` is the version of the read that answers whether the card left.
-  const refocusAt = useRef<{ index: number; until: number } | null>(null);
+  const refocusAt = useRef<{ id: string; index: number; until: number } | null>(null);
   // A card stays busy after its dismiss or restore is answered, until the read that shows the new status lands.
   const holds = useRef(new Map<string, number>());
   const versionRef = useRef(version);
@@ -547,18 +547,23 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   }, [ensure, firstShown, lastShown, items.length]);
 
   // A card that a filter no longer lists leaves the grid with the focus, which goes to the card now in its place.
+  // It is decided once the read the dismiss or restore started lands, by whether that read still lists the card.
   useEffect(() => {
     const target = refocusAt.current;
     if (target === null || scrollEl === null) return;
     const active = document.activeElement;
-    if (active === null || active === document.body) {
-      // An emptied grid has no card to take the focus, and a request left pending would take it later from wherever it is.
-      if (count > 0) pendingFocus.current = Math.min(target.index, count - 1);
-      refocusAt.current = null;
-    } else if (!scrollEl.contains(active) || readVersion >= target.until) {
-      // The focus moved on by itself, or the read came back and kept the card, failed reads included.
-      refocusAt.current = null;
+    const lost = active === null || active === document.body;
+    if (readVersion < target.until) {
+      // The focus moved to another control meanwhile, which keeps it.
+      if (!lost && !scrollEl.contains(active)) refocusAt.current = null;
+      return;
     }
+    refocusAt.current = null;
+    const listed = [...pages.values()].some((held) => held.some((suspect) => suspect.asset_id === target.id));
+    if (!lost || listed || count === 0) return;
+    // Only a card already drawn takes the focus, so no request is left pending to take it later from another control.
+    const next = Math.min(target.index, count - 1);
+    if (scrollEl.querySelector(`[data-index="${next}"]`)) pendingFocus.current = next;
   });
 
   const release = useCallback((id: string) => {
@@ -662,19 +667,21 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
           (result) => {
             // The read that refresh() below starts, the first one to show the answered status.
             const until = versionRef.current + 1;
+            // The card is found by its asset, since a read that landed while the request was out can have moved it.
+            const drawn = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
+            if (drawn?.contains(document.activeElement)) refocusAt.current = { id, index: Number(drawn.dataset.index), until };
             if (result.changed.includes(id)) {
               patch(id, restoring ? "pending" : "dismissed");
               setReview((previous) => drop(previous, [id]));
-              // Any status filter stops listing the card once it reads again, since its status is no longer the one filtered on.
-              const leaves = query.status !== null;
-              // The card is found by its asset, since a read that landed while the request was out can have moved it.
-              const shown = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
-              if (leaves && shown?.contains(document.activeElement)) refocusAt.current = { index: Number(shown.dataset.index), until };
               setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
             } else {
               const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
               setNote(
-                shown === null ? "Not changed: the photo is no longer in the queue." : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
+                shown === null
+                  ? "Not changed: the photo is no longer in the queue."
+                  : shown === suspect.status
+                    ? "Not changed: the photo changed while the request was out. Try again once the queue is read again."
+                    : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
               );
             }
             holds.current.set(id, until);
@@ -686,7 +693,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
           if (!holds.current.has(id)) release(id);
         });
     },
-    [setReview, refresh, patch, release, refusedWhileBusy, scrollEl, query.status],
+    [setReview, refresh, patch, release, refusedWhileBusy, scrollEl],
   );
 
   const moveTo = useCallback(
