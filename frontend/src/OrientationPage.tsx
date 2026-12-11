@@ -491,10 +491,10 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   // Read by the handlers, so a key pressed again before the answer is refused rather than sent twice.
   const busyRef = useRef(busyIds);
   const pendingFocus = useRef<number | null>(null);
-  // The card index a dismiss or restore was made from, while the read after it may take that card away.
-  // `until` is the version of the read that answers whether the card left.
-  // Each card the focus left from, by asset, with its index when its answer came, since several can wait for one read.
-  const refocusAt = useRef<{ cards: Map<string, number>; until: number } | null>(null);
+  // The cards whose dismiss or restore was answered while they held the focus, by asset, each with its index then,
+  // since several can wait for one read. `last` is the latest of them, the one the focus was on.
+  // `until` is the version of the read that answers which of them left.
+  const refocusAt = useRef<{ cards: Map<string, number>; last: string; until: number } | null>(null);
   // A card stays busy after its dismiss or restore is answered, until the read that shows the new status lands.
   const holds = useRef(new Map<string, number>());
   const versionRef = useRef(version);
@@ -561,11 +561,12 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     }
     refocusAt.current = null;
     const listed = new Set([...pages.values()].flatMap((held) => held.map((suspect) => suspect.asset_id)));
-    // The place to fill is the earliest of the cards that left. A card the read still lists keeps its place.
-    const left = [...target.cards].filter(([id]) => !listed.has(id)).map(([, index]) => index);
-    if (!lost || left.length === 0 || count === 0) return;
+    // The place to fill is the last card's, moved up by each card before it that left too.
+    const at = target.cards.get(target.last);
+    if (!lost || at === undefined || listed.has(target.last) || count === 0) return;
+    const before = [...target.cards].filter(([id, index]) => id !== target.last && index < at && !listed.has(id)).length;
     // Only a card already drawn takes the focus, so no request is left pending to take it later from another control.
-    const next = Math.min(Math.min(...left), count - 1);
+    const next = Math.min(at - before, count - 1);
     if (scrollEl.querySelector(`[data-index="${next}"]`)) pendingFocus.current = next;
   });
 
@@ -676,7 +677,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
               // A second dismiss answered before the first one's read lands joins it, and the later read decides both.
               const cards = new Map(refocusAt.current?.cards ?? []);
               cards.set(id, Number(drawn.dataset.index));
-              refocusAt.current = { cards, until };
+              refocusAt.current = { cards, last: id, until };
             }
             if (result.changed.includes(id)) {
               patch(id, restoring ? "pending" : "dismissed");

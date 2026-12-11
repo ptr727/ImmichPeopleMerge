@@ -430,6 +430,29 @@ describe("OrientationPage", () => {
     await waitFor(() => expect(document.activeElement).toBe(card(3)));
   });
 
+  it("gives the focus to the card in the last dismissed one's place when two apart leave together", async () => {
+    const server = serve([suspect(1), suspect(2), suspect(3), suspect(4)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(4)).toBeTruthy());
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    act(() => card(3).focus());
+    press(3, "d");
+    await waitFor(() => expect(card(3).dataset.status).toBe("dismissed"));
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    await waitFor(() => expect(document.activeElement).toBe(card(4)));
+  });
+
   it("leaves no focus request behind when a dismiss empties the grid", async () => {
     const server = serve([suspect(1)]);
     render(<Harness />);
