@@ -1,3 +1,5 @@
+import { vi } from "vitest";
+
 export class IdleObserver {
   observe(): void {}
   unobserve(): void {}
@@ -24,4 +26,30 @@ export function sizedObserver(size: () => ReportedSize): typeof ResizeObserver {
     unobserve(): void {}
     disconnect(): void {}
   };
+}
+
+export interface FlagServer {
+  posts: unknown[];
+  // Answers every held flag post, in the order they came.
+  release: () => void;
+}
+
+// Stubs fetch with an asset read that answers `asset`, and the flags route answering `answer`.
+// With `hold`, a flags post waits for `release`.
+export function serveFlag(asset: unknown, answer: { status: number; body: unknown }, hold = false): FlagServer {
+  const posts: unknown[] = [];
+  const held: (() => void)[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/orientation/flags") {
+        posts.push(JSON.parse(String(init?.body)));
+        const reply = { ok: answer.status < 400, status: answer.status, text: () => Promise.resolve(JSON.stringify(answer.body)) };
+        return hold ? new Promise((resolve) => held.push(() => resolve(reply))) : Promise.resolve(reply);
+      }
+      if (url.startsWith("/api/assets/")) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(structuredClone(asset)) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ person_id: "anchor", total: 0, faces: [] }) });
+    }),
+  );
+  return { posts, release: () => held.splice(0).forEach((resolve) => resolve()) };
 }

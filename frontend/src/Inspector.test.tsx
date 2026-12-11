@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearJsonCache } from "./hooks";
 import Inspector from "./Inspector";
-import { sizedObserver } from "./testStubs";
+import { serveFlag, sizedObserver } from "./testStubs";
 import type { AssetFace, AssetFaces, Box, Candidate } from "./types";
 
 let frameSize = { width: 0, height: 0 };
@@ -42,9 +42,11 @@ function candidate(assetId: string): Candidate {
   };
 }
 
-function show(assetId: string): void {
-  render(<Inspector candidate={candidate(assetId)} anchor={null} anchorId="anchor" externalUrl={null} maxDistance={0.5} onOpenLightbox={vi.fn()} />);
-}
+const inspector = (assetId: string) => (
+  <Inspector candidate={candidate(assetId)} anchor={null} anchorId="anchor" externalUrl={null} maxDistance={0.5} onOpenLightbox={vi.fn()} />
+);
+
+const show = (assetId: string) => render(inspector(assetId));
 
 const face = (id: string, box: Box, width: number, height: number, boxEdited: boolean): AssetFace => ({
   id,
@@ -97,64 +99,63 @@ describe("Inspector source photo", () => {
 
 describe("Inspector flag", () => {
   const plain: AssetFaces = { asset_id: "plain", photo_date: "2020-01-01T00:00:00", edited: false, edit_angle: 0, faces: [] };
-
-  // Serves the asset read and answers the flags route with `answer`, or holds it until `release` is called.
-  function serveFlag(answer: { status: number; body: unknown }, hold = false): { posts: unknown[]; release: () => void } {
-    const posts: unknown[] = [];
-    let release = () => {};
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, init?: RequestInit) => {
-        if (url === "/api/orientation/flags") {
-          posts.push(JSON.parse(String(init?.body)));
-          const reply = { ok: answer.status < 400, status: answer.status, text: () => Promise.resolve(JSON.stringify(answer.body)) };
-          return hold ? new Promise((resolve) => (release = () => resolve(reply))) : Promise.resolve(reply);
-        }
-        if (url.startsWith("/api/assets/")) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(structuredClone(plain)) });
-        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ person_id: "anchor", total: 0, faces: [] }) });
-      }),
-    );
-    return { posts, release: () => release() };
-  }
-
+  const ok = { status: 200, body: { asset_id: "plain", added: true } };
   const flagButton = () => screen.getByRole("button", { name: /Photo is sideways|Flagging/ });
 
   it("posts the asset id and says the photo is on the tab", async () => {
     frameSize = { width: 400, height: 300 };
-    const served = serveFlag({ status: 200, body: { asset_id: "plain", added: true } });
+    const served = serveFlag(plain, ok);
     show("plain");
     fireEvent.click(flagButton());
     expect((await screen.findByRole("status")).textContent).toBe("Flagged. It is on the Orientation tab.");
     expect(served.posts).toEqual([{ asset_id: "plain" }]);
   });
 
-  it("says an already queued photo went back to pending", async () => {
+  it("says an already queued photo is pending again", async () => {
     frameSize = { width: 400, height: 300 };
-    serveFlag({ status: 200, body: { asset_id: "plain", added: false } });
+    serveFlag(plain, { status: 200, body: { asset_id: "plain", added: false } });
     show("plain");
     fireEvent.click(flagButton());
-    expect((await screen.findByRole("status")).textContent).toContain("back to pending");
+    expect((await screen.findByRole("status")).textContent).toContain("pending again");
   });
 
   it("shows the reason when the route rejects the asset, and allows another try", async () => {
     frameSize = { width: 400, height: 300 };
-    serveFlag({ status: 422, body: { detail: "A video is not a photo the read admits" } });
+    serveFlag(plain, { status: 422, body: { detail: "A video is not a photo the read admits" } });
     show("plain");
     fireEvent.click(flagButton());
     expect((await screen.findByRole("alert")).textContent).toBe("A video is not a photo the read admits");
     expect(screen.queryByRole("status")).toBeNull();
-    expect((flagButton() as HTMLButtonElement).disabled).toBe(false);
+    expect(flagButton().getAttribute("aria-disabled")).toBe("false");
   });
 
-  it("disables the button while the flag is in flight", async () => {
+  it("ignores a second click while the flag is in flight and keeps focus on the button", async () => {
     frameSize = { width: 400, height: 300 };
-    const served = serveFlag({ status: 200, body: { asset_id: "plain", added: true } }, true);
+    const served = serveFlag(plain, ok, true);
     show("plain");
+    flagButton().focus();
     fireEvent.click(flagButton());
-    await waitFor(() => expect(screen.getByRole("button", { name: "Flagging..." })).toHaveProperty("disabled", true));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Flagging..." }).getAttribute("aria-disabled")).toBe("true"));
     fireEvent.click(screen.getByRole("button", { name: "Flagging..." }));
     expect(served.posts).toHaveLength(1);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Flagging..." }));
     served.release();
     await screen.findByRole("status");
+  });
+
+  it("keeps the result off the next photo, and drops a late answer for the previous one", async () => {
+    frameSize = { width: 400, height: 300 };
+    const served = serveFlag(plain, ok, true);
+    const view = show("a");
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(served.posts).toHaveLength(1));
+    view.rerender(inspector("b"));
+    expect(flagButton().textContent).toBe("Photo is sideways");
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(served.posts).toHaveLength(2));
+    served.release();
+    await screen.findByRole("status");
+    expect(flagButton().textContent).toBe("Photo is sideways");
+    expect(screen.getAllByRole("status")).toHaveLength(1);
   });
 });

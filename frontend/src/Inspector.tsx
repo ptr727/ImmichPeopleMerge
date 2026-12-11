@@ -55,15 +55,15 @@ export function useFlagSideways(assetId: string): { state: FlagState; flag: () =
     if (state.kind === "busy") return;
     setHeld({ assetId, state: { kind: "busy" } });
     flagSideways(assetId).then(
-      (answer) => setHeld({ assetId, state: { kind: "done", added: answer.added } }),
-      (error: unknown) => setHeld({ assetId, state: { kind: "failed", reason: messageOf(error) } }),
+      (answer) => setHeld((now) => (now.assetId === assetId ? { assetId, state: { kind: "done", added: answer.added } } : now)),
+      (error: unknown) => setHeld((now) => (now.assetId === assetId ? { assetId, state: { kind: "failed", reason: messageOf(error) } } : now)),
     );
   };
   return { state, flag };
 }
 
 export const flagResult = (state: FlagState): string | null =>
-  state.kind === "done" ? (state.added ? "Flagged. It is on the Orientation tab." : "Already on the Orientation tab, and back to pending.") : null;
+  state.kind === "done" ? (state.added ? "Flagged. It is on the Orientation tab." : "Already queued. It is pending again, with no proposed turn.") : null;
 
 function FlagSideways({ assetId }: { assetId: string }) {
   const { state, flag } = useFlagSideways(assetId);
@@ -73,8 +73,8 @@ function FlagSideways({ assetId }: { assetId: string }) {
       <button
         type="button"
         onClick={flag}
-        disabled={state.kind === "busy"}
-        className="rounded bg-raised px-2 py-1 font-medium text-fg hover:bg-line focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-wait disabled:opacity-60"
+        aria-disabled={state.kind === "busy"}
+        className="rounded bg-raised px-2 py-1 font-medium text-fg hover:bg-line focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none aria-disabled:cursor-wait aria-disabled:opacity-60"
       >
         {state.kind === "busy" ? "Flagging..." : "Photo is sideways"}
       </button>

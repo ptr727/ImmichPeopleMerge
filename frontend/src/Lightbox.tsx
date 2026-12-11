@@ -51,7 +51,7 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
             {position} of {total}
           </span>
         </p>
-        <button type="button" onClick={sideways.flag} disabled={sideways.state.kind === "busy"} className={`${button} disabled:cursor-wait disabled:opacity-60`}>
+        <button type="button" onClick={sideways.flag} aria-disabled={sideways.state.kind === "busy"} className={`${button} aria-disabled:cursor-wait aria-disabled:opacity-60`}>
           {sideways.state.kind === "busy" ? "Flagging..." : "Photo is sideways"}
         </button>
         <button type="button" onClick={onToggleSelect} aria-pressed={selected} className={`${button} flex items-center gap-1.5`}>
@@ -65,16 +65,6 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
           Close (Esc)
         </button>
       </div>
-      {result !== null && (
-        <p role="status" className="px-4 pb-2 text-sm text-emerald-300">
-          {result}
-        </p>
-      )}
-      {sideways.state.kind === "failed" && (
-        <p role="alert" className="px-4 pb-2 text-sm text-red-300">
-          {sideways.state.reason}
-        </p>
-      )}
       <div ref={setStage} className="relative min-h-0 flex-1 overflow-hidden" data-testid="lightbox-stage">
         {src !== null && (
           <img
@@ -110,6 +100,16 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
           >
             <FaceOverlay faces={faces} targetId={candidate.best_face.id} anchorId={anchorId} shown={{ x: 0, y: 0, w: shown.w, h: shown.h }} frame={{ width: shown.w, height: shown.h }} scaled />
           </div>
+        )}
+        {result !== null && (
+          <p role="status" className="absolute top-2 left-1/2 -translate-x-1/2 rounded bg-black/80 px-3 py-1 text-sm text-emerald-300">
+            {result}
+          </p>
+        )}
+        {sideways.state.kind === "failed" && (
+          <p role="alert" className="absolute top-2 left-1/2 max-w-[90%] -translate-x-1/2 rounded bg-black/80 px-3 py-1 text-sm text-red-300">
+            {sideways.state.reason}
+          </p>
         )}
         <button
           type="button"
