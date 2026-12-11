@@ -1563,6 +1563,18 @@ The keys 2 to 4 pick a turn (90, 180, 270), and 1 returns the card to its curren
 Enter accepts the picked turn, and D dismisses the suspect, or restores a dismissed one, as X does in the workbench.
 A card with no turn picked cannot be accepted, and the apply route takes only 90, 180, or 270.
 Turns are accepted one card at a time, so the user sees each preview before its turn is sent.
+The picked and accepted turns are held in the browser, in the tab's state, which the app keeps while the user visits another tab.
+A reload of the page drops them, since nothing has been sent.
+Each holds the asset, the turn, and the suspect as its card showed it, edit fingerprint included.
+Enter on an accepted card un-accepts it.
+Picking another turn, or pressing 1, drops the card's acceptance, so an accepted turn is always the one its card shows.
+Dismissing a card drops its pick.
+So does a fresh read of the queue that shows the suspect no longer pending, or with another edit fingerprint.
+A turn is relative to the edits it was picked against.
+The tab counts the accepted turns and offers to clear them.
+Its apply action is the one action that starts an apply run.
+It opens the apply confirmation (Apply below) with the accepted turns as its items, in the order they were accepted, from every filter.
+An accepted turn the current filter hides is still among them.
 The grid sorts by confidence within a source, and a suspect with no confidence sorts last.
 No action accepts proposals in bulk in this version, since sources score confidence on different scales.
 Bulk accept is planned in #131 (section 10).

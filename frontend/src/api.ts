@@ -1,4 +1,4 @@
-import type { AssetFaces } from "./types";
+import type { AssetFaces, Suspect, SuspectQuery } from "./types";
 
 // Gets past the face crops 0.1 served as immutable, and is never raised again.
 // A later crop-rule change raises the server's CROP_RULES_VERSION instead.
@@ -9,6 +9,19 @@ export const faceUrl = (faceId: string, size: 160 | 320): string =>
 
 export const assetUrl = (assetId: string, edit?: Pick<AssetFaces, "edited" | "edit_angle">): string =>
   `/img/asset/${encodeURIComponent(assetId)}?size=preview${edit?.edited ? `&edited=true&a=${edit.edit_angle}` : ""}`;
+
+// A suspect's edited preview, keyed by its edit fingerprint, so a change to the edits asks for a new URL.
+// Immich redraws the edited preview after an edit, so a URL read before that redraw can still hold the old picture.
+// An asset with no edits has no edited preview of its own, so it asks for the unedited one.
+export const suspectImageUrl = (suspect: Pick<Suspect, "asset_id" | "edits" | "edits_fingerprint">): string =>
+  `/img/asset/${encodeURIComponent(suspect.asset_id)}?size=preview${suspect.edits.length > 0 ? "&edited=true" : ""}&f=${encodeURIComponent(suspect.edits_fingerprint)}`;
+
+export function suspectsUrl(query: SuspectQuery, offset: number, limit: number): string {
+  const params = new URLSearchParams({ faces: query.faces, limit: String(limit), offset: String(offset) });
+  if (query.source !== null) params.set("source", query.source);
+  if (query.status !== null) params.set("status", query.status);
+  return `/api/orientation/suspects?${params.toString()}`;
+}
 
 export class HttpError extends Error {
   readonly status: number;
@@ -43,8 +56,8 @@ export function detailText(body: unknown, status: number): string {
   return `The server answered HTTP ${status}`;
 }
 
-async function sendJson<T>(method: "POST" | "PUT", url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+// A JSON answer, or an ApiError carrying the server's own words for a non-2xx one.
+async function readAnswer<T>(response: Response): Promise<T> {
   const text = await response.text();
   let parsed: unknown;
   try {
@@ -55,6 +68,13 @@ async function sendJson<T>(method: "POST" | "PUT", url: string, body: unknown, s
   if (!response.ok) throw new ApiError(response.status, detailText(parsed, response.status));
   return parsed as T;
 }
+
+async function sendJson<T>(method: "POST" | "PUT", url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  return readAnswer<T>(await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal }));
+}
+
+// A GET whose refusal keeps the server's own words, as a POST's does, where getJson's HttpError keeps only the status.
+export const getJsonDetailed = async <T>(url: string, signal?: AbortSignal): Promise<T> => readAnswer<T>(await fetch(url, { signal }));
 
 export const postJson = <T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> => sendJson<T>("POST", url, body, signal);
 

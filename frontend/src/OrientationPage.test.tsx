@@ -1,0 +1,569 @@
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_SUSPECT_QUERY, type ReviewEntry } from "./SuspectCard";
+import OrientationPage, { suspectAt, useOrientationSession, useSuspects } from "./OrientationPage";
+import type { Suspect, SuspectSource, SuspectStatus } from "./types";
+
+// Reports a grid wide enough for one card a row, so the virtualizer renders them in jsdom.
+class SizedObserver {
+  private readonly callback: ResizeObserverCallback;
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+  }
+  observe(): void {
+    this.callback([{ contentRect: { width: 600, height: 900 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+  }
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
+  return {
+    asset_id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+    width: 400,
+    height: 300,
+    edits: [],
+    edits_fingerprint: `fp-${n}`,
+    face_count: 1,
+    source: "import",
+    pair_asset_id: null,
+    proposed_turn: 90,
+    confidence: 0.9 - n / 100,
+    status: "pending",
+    created_at: "2026-01-01T00:00:00+00:00",
+    updated_at: "2026-01-01T00:00:00+00:00",
+    ...patch,
+  };
+}
+
+interface Server {
+  queue: Suspect[];
+  gets: URL[];
+  posts: { url: string; body: unknown }[];
+  // A listing read answers 502 with this detail while it is set.
+  failReads: string | null;
+  // A listing read waits for this before it answers, while it is set.
+  gate: Promise<void> | null;
+  // A dismiss or restore waits for this before it answers, while it is set.
+  postGate: Promise<void> | null;
+  // A dismiss or restore changes nothing and reports each suspect's current status, while it is set.
+  refuse: boolean;
+}
+
+function serve(queue: Suspect[]): Server {
+  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null, refuse: false };
+  const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      const parsed = new URL(url, "http://app.example.invalid");
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { asset_ids: string[] };
+        server.posts.push({ url: parsed.pathname, body });
+        const answerPost = () => {
+          const target: SuspectStatus = parsed.pathname.endsWith("/dismiss") ? "dismissed" : "pending";
+          if (server.refuse) {
+            const skipped = body.asset_ids.map((id) => ({ asset_id: id, status: server.queue.find((item) => item.asset_id === id)?.status ?? null }));
+            return answer({ changed: [], skipped });
+          }
+          const changed = body.asset_ids.filter((id) => server.queue.some((item) => item.asset_id === id));
+          server.queue = server.queue.map((item) => (changed.includes(item.asset_id) ? { ...item, status: target } : item));
+          return answer({ changed, skipped: [] });
+        };
+        return server.postGate === null ? answerPost() : server.postGate.then(answerPost);
+      }
+      server.gets.push(parsed);
+      if (server.gate !== null) {
+        const held = server.gate;
+        return held.then(() => answerRead(parsed));
+      }
+      return answerRead(parsed);
+    }),
+  );
+  const answerRead = (parsed: URL) => {
+    if (server.failReads !== null) return Promise.resolve({ ok: false, status: 502, text: () => Promise.resolve(JSON.stringify({ detail: server.failReads })) });
+    const status = parsed.searchParams.get("status");
+    const source = parsed.searchParams.get("source");
+    const chosen = server.queue.filter((item) => (status === null || item.status === status) && (source === null || item.source === source));
+    const offset = Number(parsed.searchParams.get("offset"));
+    const limit = Number(parsed.searchParams.get("limit"));
+    const count = <K extends string>(names: K[], of: (item: Suspect) => K) =>
+      Object.fromEntries(names.map((name) => [name, server.queue.filter((item) => of(item) === name).length]));
+    return answer({
+      total: chosen.length,
+      counts: {
+        source: count<SuspectSource>(["duplicates", "import", "search", "flag"], (item) => item.source),
+        status: count<SuspectStatus>(["pending", "dismissed", "fixed", "partner fixed"], (item) => item.status),
+      },
+      suspects: chosen.slice(offset, offset + limit),
+    });
+  };
+  return server;
+}
+
+function Harness({ onApply, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; shown?: boolean }) {
+  const session = useOrientationSession();
+  return shown ? <OrientationPage session={session} externalUrl="http://immich.example.invalid" onApply={onApply} /> : <p>elsewhere</p>;
+}
+
+function Toggle() {
+  const [shown, setShown] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setShown((previous) => !previous)}>
+        toggle
+      </button>
+      <Harness shown={shown} />
+    </>
+  );
+}
+
+const card = (n: number) => document.querySelector<HTMLElement>(`[data-asset-id="${suspect(n).asset_id}"]`)!;
+const press = (n: number, key: string) => fireEvent.keyDown(card(n), { key });
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", SizedObserver);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("useSuspects", () => {
+  it("swaps every loaded page at once when it reads them again, so no card shows from two reads", async () => {
+    const server = serve(Array.from({ length: 150 }, (_, n) => suspect(n + 1)));
+    const { result, rerender } = renderHook(({ version }) => useSuspects(DEFAULT_SUSPECT_QUERY, version), { initialProps: { version: 0 } });
+    await waitFor(() => expect(result.current.total).toBe(150));
+    act(() => result.current.ensure(0, 149));
+    await waitFor(() => expect(result.current.pages.size).toBe(2));
+    expect(result.current.readVersion).toBe(0);
+
+    server.queue = server.queue.slice(1);
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let first = true;
+    server.gate = gate;
+    const realFetch = globalThis.fetch;
+    // Page 0 answers at once, page 1 waits, which is the order that once showed one suspect at two places.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const offset = new URL(url, "http://app.example.invalid").searchParams.get("offset");
+        if (offset === "0" && first) {
+          first = false;
+          server.gate = null;
+          const answered = realFetch(url, init);
+          server.gate = gate;
+          return answered;
+        }
+        return realFetch(url, init);
+      }),
+    );
+    rerender({ version: 1 });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(suspectAt(result.current.pages, 99)?.asset_id).toBe(suspect(100).asset_id);
+    expect(suspectAt(result.current.pages, 100)?.asset_id).toBe(suspect(101).asset_id);
+    expect(result.current.readVersion).toBe(0);
+    await act(async () => {
+      open();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.readVersion).toBe(1));
+    expect(result.current.total).toBe(149);
+    expect(suspectAt(result.current.pages, 99)?.asset_id).toBe(suspect(101).asset_id);
+    expect(suspectAt(result.current.pages, 100)?.asset_id).toBe(suspect(102).asset_id);
+  });
+});
+
+describe("useSuspects reading again", () => {
+  it("reads again only the pages near the ones the grid last asked for", async () => {
+    const server = serve(Array.from({ length: 350 }, (_, n) => suspect(n + 1)));
+    const { result, rerender } = renderHook(({ version }) => useSuspects(DEFAULT_SUSPECT_QUERY, version), { initialProps: { version: 0 } });
+    await waitFor(() => expect(result.current.total).toBe(350));
+    act(() => result.current.ensure(0, 349));
+    await waitFor(() => expect(result.current.pages.size).toBe(4));
+    act(() => result.current.ensure(0, 10));
+    server.gets = [];
+    rerender({ version: 1 });
+    await waitFor(() => expect(result.current.readVersion).toBe(1));
+    expect(server.gets.map((url) => url.searchParams.get("offset")).sort()).toEqual(["0", "100"]);
+    expect([...result.current.pages.keys()].sort()).toEqual([0, 1]);
+  });
+
+  it("drops a far page on a read again even when no page near the view but the first is loaded", async () => {
+    const server = serve(Array.from({ length: 350 }, (_, n) => suspect(n + 1)));
+    const { result, rerender } = renderHook(({ version }) => useSuspects(DEFAULT_SUSPECT_QUERY, version), { initialProps: { version: 0 } });
+    await waitFor(() => expect(result.current.total).toBe(350));
+    act(() => result.current.ensure(300, 349));
+    await waitFor(() => expect(result.current.pages.has(3)).toBe(true));
+    act(() => result.current.ensure(0, 10));
+    server.queue = server.queue.slice(1);
+    rerender({ version: 1 });
+    await waitFor(() => expect(result.current.readVersion).toBe(1));
+    expect([...result.current.pages.keys()]).toEqual([0]);
+    expect(result.current.total).toBe(349);
+  });
+});
+
+describe("useOrientationSession", () => {
+  it("keeps the place in the grid when a filter is set to the value it already has", () => {
+    const { result } = renderHook(() => useOrientationSession());
+    act(() => result.current.setFocusIndex(3));
+    result.current.scroll.current = 200;
+    act(() => result.current.setQuery({ status: "pending" }));
+    expect(result.current.focusIndex).toBe(3);
+    expect(result.current.scroll.current).toBe(200);
+    act(() => result.current.setQuery({ status: null }));
+    expect(result.current.query.status).toBeNull();
+    expect(result.current.focusIndex).toBe(0);
+    expect(result.current.scroll.current).toBe(0);
+  });
+});
+
+describe("OrientationPage", () => {
+  it("shows the pending suspects with their counts and the proposed turn marked", async () => {
+    const server = serve([suspect(1), suspect(2, { source: "search", proposed_turn: null, confidence: null }), suspect(3, { status: "dismissed" })]);
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    expect(server.gets[0].searchParams.get("status")).toBe("pending");
+    expect(screen.getByRole("radio", { name: "Imported 2" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Dismissed 1" })).toBeTruthy();
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    expect(within(card(1)).getAllByTestId("proposed-mark")).toHaveLength(1);
+    expect(within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }).contains(within(card(1)).getByTestId("proposed-mark"))).toBe(true);
+    expect(within(card(2)).queryByTestId("proposed-mark")).toBeNull();
+    expect(within(card(1)).getByRole("link", { name: "Open in Immich" }).getAttribute("href")).toBe(`http://immich.example.invalid/photos/${suspect(1).asset_id}`);
+  });
+
+  it("picks a turn with 2 to 4, resets with 1, and accepts and un-accepts with Enter", async () => {
+    serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "Enter");
+    expect(screen.getByTestId("orientation-note").textContent).toBe("Pick a turn first, with 2, 3, or 4.");
+    expect(card(1).dataset.accepted).toBe("false");
+
+    press(1, "3");
+    expect(card(1).dataset.shownTurn).toBe("180");
+    press(1, "Enter");
+    expect(card(1).dataset.accepted).toBe("true");
+    expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted");
+    press(1, "Enter");
+    expect(card(1).dataset.accepted).toBe("false");
+    press(1, "Enter");
+    press(1, "4");
+    expect(card(1).dataset.shownTurn).toBe("270");
+    expect(card(1).dataset.accepted).toBe("false");
+    press(1, "1");
+    expect(card(1).dataset.shownTurn).toBe("0");
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+  });
+
+  it("dismisses with D, dropping the card's acceptance, and restores from the dismissed filter", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "2");
+    press(1, "Enter");
+    expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted");
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    expect(server.posts).toEqual([{ url: "/api/orientation/dismiss", body: { asset_ids: [suspect(1).asset_id] } }]);
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+
+    fireEvent.click(screen.getByRole("radio", { name: "Dismissed 1" }));
+    await waitFor(() => expect(card(1)?.dataset.status).toBe("dismissed"));
+    press(1, "2");
+    expect(card(1).dataset.shownTurn).toBe("0");
+    press(1, "D");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("0 suspects"));
+    expect(server.posts[1]).toEqual({ url: "/api/orientation/restore", body: { asset_ids: [suspect(1).asset_id] } });
+  });
+
+  it("sends one dismiss for a doubled D, refuses keys while it runs, and gives the focus to the card taking its place", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    act(() => card(1).focus());
+    press(1, "d");
+    press(1, "D");
+    press(1, "2");
+    press(1, "Enter");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    expect(server.posts).toHaveLength(1);
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+    await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("keeps a card busy after its dismiss is answered until the read that shows it lands", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    let open = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    press(1, "d");
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    press(1, "D");
+    press(1, "2");
+    expect(server.posts).toHaveLength(1);
+    expect(card(1).dataset.shownTurn).toBe("0");
+    expect(screen.getByTestId("orientation-note").textContent).toBe("Wait until the dismiss or restore is answered and the queue is read again.");
+    expect((within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }) as HTMLButtonElement).disabled).toBe(true);
+    server.gate = null;
+    await act(async () => {
+      open();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    press(2, "2");
+    expect(card(2).dataset.shownTurn).toBe("90");
+    expect(screen.queryByTestId("orientation-note")).toBeNull();
+  });
+
+  it("waits for the read a dismiss's answer starts, not one started while it was sent, to move the focus on", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    let answerPost = () => {};
+    server.postGate = new Promise<void>((resolve) => {
+      answerPost = resolve;
+    });
+    act(() => card(1).focus());
+    press(1, "d");
+    // The Refresh read shows a new suspect ahead of the dismissed one, so the test sees it land and the card moves.
+    server.queue = [suspect(3), ...server.queue];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(card(3)).toBeTruthy());
+    // The move can redraw the card, so the test puts the focus back on it, as a user still on it would.
+    act(() => card(1).focus());
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    server.postGate = null;
+    await act(async () => {
+      answerPost();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    press(1, "D");
+    expect(server.posts).toHaveLength(1);
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("says a refused dismiss came while the photo changed when it still shows the same status", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    server.refuse = true;
+    press(1, "d");
+    await waitFor(() =>
+      expect(screen.getByTestId("orientation-note").textContent).toBe(
+        "Not changed: the photo or its pair partner changed while the request was out. Try again once the queue is read again.",
+      ),
+    );
+    await waitFor(() => expect(card(1).dataset.status).toBe("pending"));
+  });
+
+  it("gives the focus on when a refused dismiss's read no longer lists the card", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    act(() => card(1).focus());
+    server.queue = server.queue.map((item) => (item.asset_id === suspect(1).asset_id ? { ...item, status: "fixed" } : item));
+    server.refuse = true;
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toBe("Not changed: it shows fixed now."));
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("gives the focus to the first place two dismisses answered before their read leave", async () => {
+    const server = serve([suspect(1), suspect(2), suspect(3), suspect(4)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    act(() => card(2).focus());
+    press(2, "d");
+    await waitFor(() => expect(card(2).dataset.status).toBe("dismissed"));
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    await waitFor(() => expect(document.activeElement).toBe(card(3)));
+  });
+
+  it("fills only the place of a card that left when a refused dismiss and a changed one share a read", async () => {
+    const server = serve([suspect(1), suspect(2), suspect(3)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(3)).toBeTruthy());
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    server.refuse = true;
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toMatch(/^Not changed/));
+    server.refuse = false;
+    act(() => card(2).focus());
+    press(2, "d");
+    await waitFor(() => expect(card(2).dataset.status).toBe("dismissed"));
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    await waitFor(() => expect(document.activeElement).toBe(card(3)));
+  });
+
+  it("gives the focus to the card in the last dismissed one's place when two apart leave together", async () => {
+    const server = serve([suspect(1), suspect(2), suspect(3), suspect(4)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(4)).toBeTruthy());
+    let openRead = () => {};
+    server.gate = new Promise<void>((resolve) => {
+      openRead = resolve;
+    });
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(card(1).dataset.status).toBe("dismissed"));
+    act(() => card(3).focus());
+    press(3, "d");
+    await waitFor(() => expect(card(3).dataset.status).toBe("dismissed"));
+    server.gate = null;
+    await act(async () => {
+      openRead();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
+    await waitFor(() => expect(document.activeElement).toBe(card(4)));
+  });
+
+  it("leaves no focus request behind when a dismiss empties the grid", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("0 suspects"));
+    server.queue = [...server.queue, suspect(2)];
+    const refreshButton = screen.getByRole("button", { name: "Refresh" });
+    act(() => refreshButton.focus());
+    fireEvent.click(refreshButton);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    expect(document.activeElement).toBe(refreshButton);
+  });
+
+  it("says a failed read again over the grid it keeps showing", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    server.failReads = "Immich did not answer";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toBe("Some suspects could not be read (Immich did not answer), so the grid may show an earlier read or empty places. Refresh to try again."));
+    expect(card(1)).toBeTruthy();
+    server.failReads = null;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByTestId("suspects-error")).toBeNull());
+  });
+
+  it("leaves a fixed or partner-fixed card unturnable and undismissable", async () => {
+    const server = serve([suspect(1, { status: "fixed" }), suspect(2, { status: "partner fixed" })]);
+    render(<Harness />);
+    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    for (const [n, shown] of [
+      [1, "fixed"],
+      [2, "partner fixed"],
+    ] as const) {
+      press(n, "2");
+      expect(card(n).dataset.shownTurn).toBe("0");
+      expect(screen.getByTestId("orientation-note").textContent).toBe(`A suspect showing ${shown} cannot be turned.`);
+      press(n, "d");
+    }
+    expect(server.posts).toEqual([]);
+    expect(screen.getByTestId("orientation-note").textContent).toBe("A suspect showing partner fixed cannot be dismissed.");
+    expect(within(card(1)).getByTestId("suspect-status").textContent).toBe("Fixed");
+  });
+
+  it("keeps the apply action disabled with its reason until an apply is wired in, then hands it the accepted turns", async () => {
+    serve([suspect(1), suspect(2)]);
+    const { unmount } = render(<Harness />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    const apply = () => screen.getByRole("button", { name: /^Apply/ });
+    expect((apply() as HTMLButtonElement).disabled).toBe(true);
+    expect(apply().getAttribute("aria-describedby")).toBe("apply-unavailable");
+    unmount();
+
+    const onApply = vi.fn();
+    render(<Harness onApply={onApply} />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    press(2, "4");
+    press(2, "Enter");
+    press(1, "2");
+    press(1, "Enter");
+    fireEvent.click(apply());
+    const entries = onApply.mock.calls[0][0] as ReviewEntry[];
+    expect(entries.map((entry) => [entry.suspect.asset_id, entry.turn])).toEqual([
+      [suspect(2).asset_id, 270],
+      [suspect(1).asset_id, 90],
+    ]);
+  });
+
+  it("keeps the picked and accepted turns while another page is shown", async () => {
+    serve([suspect(1)]);
+    render(<Toggle />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "3");
+    press(1, "Enter");
+    fireEvent.click(screen.getByRole("button", { name: "toggle" }));
+    expect(screen.getByText("elsewhere")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "toggle" }));
+    await waitFor(() => expect(card(1)?.dataset.accepted).toBe("true"));
+    expect(card(1).dataset.shownTurn).toBe("180");
+  });
+
+  it("drops a pick when a fresh read shows the suspect's edits changed", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    press(1, "2");
+    press(1, "Enter");
+    server.queue = [suspect(1, { edits_fingerprint: "changed" })];
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted"));
+    expect(card(1).dataset.shownTurn).toBe("0");
+  });
+});

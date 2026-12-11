@@ -4,23 +4,31 @@
 
 The stub holds a synthetic library, and the app reads its faces from that library.
 A merge made through the stub therefore shows in the next search.
+It also holds a few synthetic photos for the Orientation tab, some already queued and some for its sources to find.
 Stop it with SIGINT or SIGTERM. Both shut the servers down, then end the process by that signal.
 """
 
 import argparse
+import json
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import closing
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import httpx
 import synthetic
 import uvicorn
-from stub_immich import KeyRecord, Library, StubImmich
+from PIL import Image
+from stub_immich import KeyRecord, Library, StubAsset, StubImmich
+from synthetic_images import render_scene
 
+from immich_people_merge import state
 from immich_people_merge.api import Dependencies, create_app
 from immich_people_merge.config import Environment, Settings, SettingsStore
 from immich_people_merge.immich_schema import DatabaseStatus
@@ -121,6 +129,106 @@ def seed_merge_failures(
     return anchor, seeded
 
 
+def orientation_asset(n: int) -> str:
+    """The id of the nth synthetic Orientation tab photo."""
+    return f"0e1e0000-0000-4000-8000-{n:012d}"
+
+
+@dataclass(frozen=True)
+class OrientationPhoto:
+    """One synthetic photo, stored turned counterclockwise by `stored_ccw` so that a clockwise turn of it fixes it."""
+
+    n: int
+    stored_ccw: int
+    faces: int = 0
+    edits: tuple[dict[str, Any], ...] = ()
+    duplicate_id: str | None = None
+    kind: str = "IMAGE"
+    # The row the queue holds at startup, as its source, proposed turn, confidence, and pair.
+    # None is not queued.
+    queued: tuple[str, int | None, float | None, int | None] | None = None
+    dismissed: bool = False
+    # A landed fix of `edits`, journaled as an apply would journal it.
+    fixed: bool = False
+
+
+ORIENTATION_PHOTOS = (
+    OrientationPhoto(1, 90, faces=2, queued=("import", 90, 0.93, None)),
+    OrientationPhoto(2, 180, queued=("import", 180, 0.71, None)),
+    OrientationPhoto(
+        3,
+        270,
+        faces=1,
+        edits=({"action": "crop", "parameters": {"x": 10, "y": 10, "width": 280, "height": 380}},),
+        queued=("import", 270, None, None),
+    ),
+    OrientationPhoto(4, 90, queued=("search", None, None, None)),
+    OrientationPhoto(5, 0, faces=3, queued=("search", None, None, None)),
+    OrientationPhoto(
+        6,
+        270,
+        faces=1,
+        edits=({"action": "mirror", "parameters": {"axis": "horizontal"}},),
+        queued=("flag", None, None, None),
+    ),
+    OrientationPhoto(7, 90, queued=("import", 90, 0.52, None), dismissed=True),
+    OrientationPhoto(
+        8,
+        90,
+        faces=1,
+        edits=({"action": "rotate", "parameters": {"angle": 90}},),
+        queued=("duplicates", None, None, 9),
+        fixed=True,
+    ),
+    OrientationPhoto(9, 0, faces=1, queued=("duplicates", None, None, 8)),
+    # A duplicate pair with swapped sizes for the scan, the second copy stored sideways.
+    OrientationPhoto(10, 0, duplicate_id="dup-a"),
+    OrientationPhoto(11, 90, duplicate_id="dup-a"),
+    # Photos only the smart search or an import finds, and a video the search ranks but the tab cannot turn.
+    OrientationPhoto(12, 270),
+    OrientationPhoto(13, 180, faces=1),
+    OrientationPhoto(14, 90),
+    OrientationPhoto(15, 0, kind="VIDEO"),
+)
+# The ids the stub's smart search ranks, best first.
+# One of them is already queued.
+ORIENTATION_SMART_RESULTS = (12, 13, 15, 4)
+
+
+def seed_orientation(stub: StubImmich, config_dir: Path) -> None:
+    """Add the Orientation tab's synthetic photos to the stub, and queue the ones that start queued in `state.db`."""
+    for photo in ORIENTATION_PHOTOS:
+        upright = render_scene(photo.n, 400, 300)
+        picture = upright.rotate(photo.stored_ccw, expand=True, resample=Image.Resampling.NEAREST)
+        stub.assets[orientation_asset(photo.n)] = StubAsset(
+            edits=[dict(edit) for edit in photo.edits],
+            size=picture.size,
+            kind=photo.kind,
+            duplicate_id=photo.duplicate_id,
+            faces=photo.faces,
+            picture=picture,
+        )
+    stub.smart_results = [orientation_asset(n) for n in ORIENTATION_SMART_RESULTS]
+    proposals: list[state.Proposal] = []
+    for photo in ORIENTATION_PHOTOS:
+        if photo.queued is not None:
+            source, turn, confidence, pair = photo.queued
+            partner = None if pair is None else orientation_asset(pair)
+            proposals.append(state.Proposal(orientation_asset(photo.n), source, partner, turn, confidence))
+    state.add_suspects(config_dir, proposals, set(), state.change_mark(config_dir))
+    dismissed = [orientation_asset(photo.n) for photo in ORIENTATION_PHOTOS if photo.dismissed]
+    state.set_suspect_status(config_dir, dismissed, "dismissed", set(), {}, state.change_mark(config_dir))
+    with closing(state.open_state(config_dir)) as conn:
+        for photo in ORIENTATION_PHOTOS:
+            if photo.fixed:
+                conn.execute(
+                    "INSERT INTO asset_edit_changes (created_at, asset_id, mode, before_json, after_json, outcome) "
+                    "VALUES (?, ?, 'live', '[]', ?, 'verified')",
+                    (state.now(), orientation_asset(photo.n), json.dumps(list(photo.edits))),
+                )
+        conn.commit()
+
+
 def make_handler(stub: StubImmich) -> type[BaseHTTPRequestHandler]:
     """A request handler that adapts each HTTP request to an httpx request for the stub."""
 
@@ -202,6 +310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.app_port,
             static_dir=args.static_dir,
         )
+        seed_orientation(stub, env.config_dir)
         counts = {"faces": len(faces.face_ids), "people": len(stub.library.people)}
         settings = SettingsStore(env.config_dir)
         if args.live:
@@ -211,6 +320,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             settings=settings,
             database_check=lambda _url: DatabaseStatus(reachable=True, schema_ok=True, counts=counts),
             workbench=workbench,
+            orientation_reads=stub.suspect_reads(),
         )
         server = uvicorn.Server(
             uvicorn.Config(create_app(deps), host=args.host, port=args.app_port, log_level="warning")

@@ -149,3 +149,35 @@ export async function revealAndSelect(page: Page, id: string): Promise<void> {
   }
   throw new Error(`the card of ${id} never rendered`);
 }
+
+// The id of the stub's nth synthetic Orientation tab photo, as tests/stub_server.py names them.
+export const orientationAsset = (n: number): string => `0e1e0000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+export const suspectCards = (page: Page) => page.locator('[data-testid="suspect-grid"] [data-asset-id]');
+
+export const suspectCard = (page: Page, n: number) => page.locator(`[data-asset-id="${orientationAsset(n)}"]`);
+
+// Picks an option of one of the Orientation tab's filters.
+export const orientationFilter = (page: Page, group: "Source" | "Status" | "Faces", option: RegExp) =>
+  page.getByRole("radiogroup", { name: group }).getByRole("radio", { name: option }).click();
+
+export interface SuspectSummary {
+  asset_id: string;
+  source: string;
+  proposed_turn: number | null;
+  confidence: number | null;
+  status: string;
+  face_count: number;
+}
+
+export async function suspectsOf(base: string, params: Record<string, string> = {}): Promise<{ total: number; suspects: SuspectSummary[] }> {
+  const query = new URLSearchParams({ limit: "500", ...params });
+  const response = await fetch(`${base}/api/orientation/suspects?${query.toString()}`);
+  if (!response.ok) throw new Error(`GET /api/orientation/suspects answered ${response.status}`);
+  return (await response.json()) as { total: number; suspects: SuspectSummary[] };
+}
+
+export async function openOrientation(page: Page, base: string): Promise<void> {
+  await page.goto(`${base}/#/orientation`);
+  await suspectCards(page).first().waitFor();
+}
