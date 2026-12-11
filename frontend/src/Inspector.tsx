@@ -129,7 +129,7 @@ export default function Inspector({ candidate, anchor, anchorId, externalUrl, ma
           <p className="mt-2 flex items-start gap-2 rounded border border-warn-fg bg-warn-bg p-2 text-xs text-warn-fg" role="note">
             <WarnIcon className="mt-0.5 shrink-0" />
             <span>
-              Appears in {plural(candidate.co_occurrence, "photo", "photos")} together with the anchor, which usually means a
+              Appears in {candidate.co_occurrence} {candidate.co_occurrence === 1 ? "photo" : "photos"} together with the anchor, which usually means a
               different person.
             </span>
           </p>
@@ -139,7 +139,7 @@ export default function Inspector({ candidate, anchor, anchorId, externalUrl, ma
         <Label>Source photo</Label>
         <SourcePhoto candidate={candidate} anchorId={anchorId} faces={asset.data} onOpen={onOpenLightbox} />
         <p className="mt-1.5 text-xs text-muted">
-          {dateFormat.format(new Date(candidate.photo_date))}, {plural(candidate.face_count, "face", "faces")}
+          {dateFormat.format(new Date(candidate.photo_date))}, {candidate.face_count} {candidate.face_count === 1 ? "face" : "faces"}
           {candidate.is_hidden ? ", hidden in Immich" : ""}
           {asset.error !== null ? `. Faces could not be loaded: ${asset.error}` : ""}
         </p>

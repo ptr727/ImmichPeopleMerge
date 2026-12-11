@@ -112,9 +112,10 @@ export function shortId(id: string): string {
   return id.slice(-6);
 }
 
+const personTitle = (name: string | null): string => name || "Unnamed person";
+
 export function candidateLabel(candidate: Candidate): string {
-  if (candidate.kind === "face") return "Loose face";
-  return isNamed(candidate) ? (candidate.name ?? "") : "Unnamed person";
+  return candidate.kind === "face" ? "Loose face" : personTitle(candidate.name);
 }
 
 // What a report row shows for an id: the label and the face behind the thumbnail, or null for none.
@@ -129,7 +130,7 @@ export function reportEntry(
   const candidate = lookup.get(id);
   if (candidate) return { label: candidateLabel(candidate), face: candidate.best_face.id };
   const person = recorded?.find((item) => item.id === id);
-  if (person) return { label: person.name ? person.name : "Unnamed person", face: person.feature_face_id };
+  if (person) return { label: personTitle(person.name), face: person.feature_face_id };
   return { label: "Person", face: null };
 }
 
