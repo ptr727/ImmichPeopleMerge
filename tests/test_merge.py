@@ -1239,3 +1239,43 @@ def test_the_merge_history_lists_merges_only_unless_kind_names_another(live: Liv
     assert (refused.status_code, refused.json()["detail"]) == (422, "probe is not a run kind")
     other = live.client.get(f"/api/merge/{other_id}").json()
     assert (other["kind"], other["outcome"], "anchor_id" in other) == ("probe", "completed", False)
+
+
+class BrokenProbeRun(ProbeRun):
+    """A probe whose named hook raises, as a kind's own code might."""
+
+    def __init__(self, journal_id: int, started_at: str, config_dir: Path, broken: str) -> None:
+        super().__init__(journal_id, started_at, config_dir)
+        self.broken = broken
+
+    def _halted(self, reason: str) -> None:
+        if self.broken == "halted":
+            raise RuntimeError("halted broke")
+
+    def _close(self) -> None:
+        if self.broken == "close":
+            raise RuntimeError("close broke")
+
+
+@pytest.mark.parametrize("broken", ["halted", "close"])
+def test_a_raising_hook_still_releases_the_run_slot(tmp_path: Path, corpus: Corpus, broken: str) -> None:
+    kinds = Kinds(tmp_path, corpus)
+    runs: list[BrokenProbeRun] = []
+
+    def begin() -> BrokenProbeRun:
+        journal_id, created = start_merge(kinds.config, None, {}, "dry_run", {"error": None}, kind="probe")
+        runs.append(BrokenProbeRun(journal_id, created, kinds.config, broken))
+        return runs[-1]
+
+    probe = kinds.runs.launch(begin)
+    kinds.runs.stop(probe["run_id"])
+    runs[0].release.set()
+    document = kinds.finished(probe["run_id"])
+    expected = "failed" if broken == "halted" else "stopped"
+    assert (document["outcome"], document["error"], kinds.runs.current()) == (
+        expected,
+        f"RuntimeError: {broken} broke",
+        None,
+    )
+    merge = kinds.merges.start(kinds.anchor, kinds.sources[:2], [])
+    assert kinds.finished(merge["run_id"])["outcome"] == "completed"

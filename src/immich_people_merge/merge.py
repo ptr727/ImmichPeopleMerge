@@ -182,6 +182,22 @@ class Run(ABC):
         """Release what the run held, once its outcome is journaled."""
 
     def _run(self) -> None:
+        """Run the steps and journal the outcome, and release the slot even where a kind's own hook raises.
+
+        A hook's failure is reported in the document's error.
+        One raised before the outcome was journaled ends the run as `failed`, and the startup sweep closes its row.
+        """
+        try:
+            self._steps()
+        except Exception as error:
+            with self._lock:
+                self._error = f"{type(error).__name__}: {error}"[:500]
+                if self._outcome is None:
+                    self._outcome, self._finished_at = "failed", state.now()
+        finally:
+            self._finished.set()
+
+    def _steps(self) -> None:
         outcome = "failed"
         try:
             self._execute()
@@ -204,7 +220,6 @@ class Run(ABC):
         with self._lock:
             self._outcome, self._finished_at = outcome, finished
         self._close()
-        self._finished.set()
 
 
 def _chunk_count(people: int, chunk_size: int) -> int:
