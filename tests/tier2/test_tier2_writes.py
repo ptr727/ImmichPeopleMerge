@@ -13,7 +13,7 @@ from conftest import Tier2, portrait_people
 
 from immich_people_merge import state
 from immich_people_merge.immich_client import ImmichClient
-from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager
+from immich_people_merge.merge import MergeEnvironment, MergeManager
 from immich_people_merge.postgres_source import PostgresSource
 from immich_people_merge.workbench import Workbench
 
@@ -45,7 +45,7 @@ def manager(tier2: Tier2, tmp_path: Path, workbench: Workbench) -> MergeManager:
             config_dir=tmp_path,
             settings=lambda: (False, 50),
             permissions=lambda: permissions,
-            live_executor=lambda: ApiExecutor(ImmichClient(tier2.url, tier2.api_key)),
+            live_executor=lambda: ImmichClient(tier2.url, tier2.api_key),
             server_version=lambda: server_version_or_none(tier2),
             allow_untested_version=False,
         ),
@@ -136,7 +136,7 @@ def test_a_face_is_assigned_to_a_person_through_the_real_route(
             )
             face = str(cur.fetchone()[0])  # pyright: ignore[reportOptionalSubscript]
         target = named[label]
-        executor = ApiExecutor(ImmichClient(tier2.url, tier2.api_key))
+        executor = ImmichClient(tier2.url, tier2.api_key)
         try:
             executor.reassign_face(target, face)
         finally:

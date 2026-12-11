@@ -33,7 +33,7 @@ from immich_people_merge.media import (
     edit_angle,
     plan_crop,
 )
-from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
+from immich_people_merge.merge import MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge, write_refusal
@@ -124,20 +124,25 @@ class Dependencies:
     cache_max_bytes: int = CACHE_MAX_BYTES
 
 
+def _read_key_info(client: ImmichApi) -> KeyInfo:
+    """Read the key's permissions with a client, closing it; an `ImmichError` is the caller's to map."""
+    try:
+        return client.api_key_info()
+    finally:
+        client.close()
+
+
 def _key_status(deps: Dependencies, key: str | None) -> dict[str, Any]:
     result: dict[str, Any] = {"present": key is not None, "permissions": None, "error": None}
     if key is None or deps.env.immich_url is None:
         return result
-    client = deps.client_factory(deps.env.immich_url, key)
     try:
-        info = client.api_key_info()
+        info = _read_key_info(deps.client_factory(deps.env.immich_url, key))
         result["permissions"] = info.permissions
         if info.permissions is None:
             result["error"] = "Immich did not report permissions for this key"
     except ImmichError as error:
         result["error"] = str(error)
-    finally:
-        client.close()
     return result
 
 
@@ -219,13 +224,10 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
     """A key's permissions, or the reason they could not be read; an unset key or URL is no error here."""
     if key is None or deps.env.immich_url is None:
         return None, None
-    client = deps.client_factory(deps.env.immich_url, key)
     try:
-        return client.api_key_info().permissions, None
+        return _read_key_info(deps.client_factory(deps.env.immich_url, key)).permissions, None
     except ImmichError as error:
         return None, f"Reading the {name}'s permissions: {error}"
-    finally:
-        client.close()
 
 
 def _server_version_or_none(deps: Dependencies) -> str | None:
@@ -435,13 +437,10 @@ def create_app(deps: Dependencies) -> FastAPI:
 
     def key_permissions() -> list[str] | None:
         """The main key's permissions as Immich reports them now."""
-        client = immich_client()
         try:
-            return client.api_key_info().permissions
+            return _read_key_info(immich_client()).permissions
         except ImmichError as error:
             raise MergeRefused(502, f"Reading the API key's permissions: {error}") from error
-        finally:
-            client.close()
 
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
@@ -453,7 +452,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             deps.env.config_dir,
             tool_settings,
             key_permissions,
-            lambda: ApiExecutor(immich_client()),
+            immich_client,
             lambda: _server_version_or_none(deps),
             deps.env.allow_untested_version,
         ),

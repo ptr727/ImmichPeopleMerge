@@ -172,6 +172,8 @@ def test_unreachable_immich_is_reported(tmp_path: Path) -> None:
     stub.unreachable = True
     body = make_app(tmp_path, stub)[0].get("/api/face-settings").json()
     assert any("unreachable" in error for error in body["errors"])
+    assert any(error.startswith("Reading the admin key's permissions: ") for error in body["errors"])
+    assert any(error.startswith("Reading the API key's permissions: ") for error in body["errors"])
     assert body["queues"] is None
     assert all(item["writable"] is False for item in body["settings"])
 
