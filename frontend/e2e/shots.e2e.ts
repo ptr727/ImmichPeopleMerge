@@ -307,11 +307,12 @@ for (const size of sizes) {
   }
 }
 
-// The Orientation tab's photos live in the small stub, so these shots need no large corpus.
+// The Orientation tab's photos live in the small stub, and the shots still skip with the large corpus, as run.sh's --no-large says.
 // They pick and accept turns in the page only, and their one import rejects every row, so the queue is left as it was.
 for (const size of sizes) {
   for (const theme of themes) {
     test(`orientation screenshots ${size.name} ${theme}`, async ({ page }) => {
+      test.skip(LARGE === "", "run.sh skips every screenshot without the large corpus");
       test.setTimeout(300_000);
       await page.setViewportSize({ width: size.width, height: size.height });
       await useTheme(page, theme);

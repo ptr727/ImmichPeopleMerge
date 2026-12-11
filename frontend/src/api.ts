@@ -55,11 +55,8 @@ export function detailText(body: unknown, status: number): string {
   return `The server answered HTTP ${status}`;
 }
 
-async function sendJson<T>(method: "GET" | "POST" | "PUT", url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  const response =
-    method === "GET"
-      ? await fetch(url, { signal })
-      : await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+// A JSON answer, or an ApiError carrying the server's own words for a non-2xx one.
+async function readAnswer<T>(response: Response): Promise<T> {
   const text = await response.text();
   let parsed: unknown;
   try {
@@ -71,8 +68,12 @@ async function sendJson<T>(method: "GET" | "POST" | "PUT", url: string, body: un
   return parsed as T;
 }
 
-// A GET whose refusal keeps the server's own words, as a POST's does.
-export const getJsonDetailed = <T>(url: string, signal?: AbortSignal): Promise<T> => sendJson<T>("GET", url, undefined, signal);
+async function sendJson<T>(method: "POST" | "PUT", url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  return readAnswer<T>(await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal }));
+}
+
+// A GET whose refusal keeps the server's own words, as a POST's does, where getJson's HttpError keeps only the status.
+export const getJsonDetailed = async <T>(url: string, signal?: AbortSignal): Promise<T> => readAnswer<T>(await fetch(url, { signal }));
 
 export const postJson = <T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> => sendJson<T>("POST", url, body, signal);
 

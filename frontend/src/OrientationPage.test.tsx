@@ -41,10 +41,12 @@ interface Server {
   queue: Suspect[];
   gets: URL[];
   posts: { url: string; body: unknown }[];
+  // A listing read answers 502 with this detail while it is set.
+  failReads: string | null;
 }
 
 function serve(queue: Suspect[]): Server {
-  const server: Server = { queue, gets: [], posts: [] };
+  const server: Server = { queue, gets: [], posts: [], failReads: null };
   const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
   vi.stubGlobal(
     "fetch",
@@ -59,6 +61,7 @@ function serve(queue: Suspect[]): Server {
         return answer({ changed, skipped: [] });
       }
       server.gets.push(parsed);
+      if (server.failReads !== null) return Promise.resolve({ ok: false, status: 502, text: () => Promise.resolve(JSON.stringify({ detail: server.failReads })) });
       const status = parsed.searchParams.get("status");
       const source = parsed.searchParams.get("source");
       const chosen = server.queue.filter((item) => (status === null || item.status === status) && (source === null || item.source === source));
@@ -171,6 +174,34 @@ describe("OrientationPage", () => {
     press(1, "D");
     await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("0 suspects"));
     expect(server.posts[1]).toEqual({ url: "/api/orientation/restore", body: { asset_ids: [suspect(1).asset_id] } });
+  });
+
+  it("sends one dismiss for a doubled D, refuses keys while it runs, and gives the focus to the card taking its place", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    act(() => card(1).focus());
+    press(1, "d");
+    press(1, "D");
+    press(1, "2");
+    press(1, "Enter");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    expect(server.posts).toHaveLength(1);
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+    await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("says a failed read again over the grid it keeps showing", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    server.failReads = "Immich did not answer";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toBe("The suspects could not be read again, so the grid shows the last read: Immich did not answer"));
+    expect(card(1)).toBeTruthy();
+    server.failReads = null;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByTestId("suspects-error")).toBeNull());
   });
 
   it("leaves a fixed or partner-fixed card unturnable and undismissable", async () => {

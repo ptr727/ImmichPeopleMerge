@@ -58,8 +58,14 @@ describe("OrientationSources", () => {
     serve({});
     render(<OrientationSources onChanged={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Smart search" }));
+    const search = screen.getByRole("button", { name: "Search" }) as HTMLButtonElement;
     fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "1001" } });
-    expect((screen.getByRole("button", { name: "Search" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(search.disabled).toBe(true);
+    fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "" } });
+    expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("");
+    expect(search.disabled).toBe(true);
+    fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "1000" } });
+    expect(search.disabled).toBe(false);
   });
 
   it("imports a pasted CSV and lists each rejected row with its reason", async () => {

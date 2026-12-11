@@ -83,6 +83,8 @@ export interface SuspectListing {
   pages: ReadonlyMap<number, readonly Suspect[]>;
   error: string | null;
   ensure: (first: number, last: number, ahead?: number) => void;
+  // Shows a status the server has already answered with, until the read after it lands.
+  patch: (assetId: string, status: SuspectStatus) => void;
 }
 
 export function suspectAt(pages: ReadonlyMap<number, readonly Suspect[]>, index: number): Suspect | null {
@@ -149,7 +151,13 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
     },
     [total, pages, fetchPage],
   );
-  return { total, counts: current.counts, pages, error: current.error, ensure };
+  const patch = useCallback((assetId: string, status: SuspectStatus) => {
+    setState((previous) => {
+      const pages = new Map([...previous.pages].map(([page, held]) => [page, held.map((suspect) => (suspect.asset_id === assetId ? { ...suspect, status } : suspect))]));
+      return { ...previous, pages };
+    });
+  }, []);
+  return { total, counts: current.counts, pages, error: current.error, ensure, patch };
 }
 
 // What a source did to the queue, in the words of its answer.
@@ -192,11 +200,12 @@ export function OrientationSources({ onChanged }: SourcesProps) {
   const [note, setNote] = useState<{ text: string; failed: boolean } | null>(null);
   const [dialog, setDialog] = useState<"search" | "import" | null>(null);
   const [prompt, setPrompt] = useState<string>(SEARCH_PRESETS[0]);
-  const [limit, setLimit] = useState(SEARCH_LIMIT_DEFAULT);
+  // The field's own text, so a cleared field stays empty and invalid rather than becoming 0.
+  const [limitText, setLimitText] = useState(String(SEARCH_LIMIT_DEFAULT));
+  const limit = Number(limitText);
   const [csv, setCsv] = useState("");
   const [imported, setImported] = useState<ImportResult | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
-  const file = useRef<HTMLInputElement>(null);
 
   async function run<T>(label: string, url: string, body: unknown, describe: (result: T) => string, inDialog: boolean): Promise<T | null> {
     const controller = new AbortController();
@@ -246,7 +255,7 @@ export function OrientationSources({ onChanged }: SourcesProps) {
   };
 
   const busy = running !== null;
-  const limitValid = Number.isInteger(limit) && limit >= 1 && limit <= SEARCH_LIMIT_MAX;
+  const limitValid = limitText.trim() !== "" && Number.isInteger(limit) && limit >= 1 && limit <= SEARCH_LIMIT_MAX;
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -303,8 +312,8 @@ export function OrientationSources({ onChanged }: SourcesProps) {
               type="number"
               min={1}
               max={SEARCH_LIMIT_MAX}
-              value={Number.isNaN(limit) ? "" : limit}
-              onChange={(event) => setLimit(Math.floor(Number(event.target.value)))}
+              value={limitText}
+              onChange={(event) => setLimitText(event.target.value)}
               className={`${field} w-24 tabular-nums`}
             />
             <span className="text-xs text-muted">1 to {SEARCH_LIMIT_MAX}</span>
@@ -358,7 +367,6 @@ export function OrientationSources({ onChanged }: SourcesProps) {
               <label className="flex items-center gap-2">
                 <span className="text-muted">Or choose a file</span>
                 <input
-                  ref={file}
                   type="file"
                   accept=".csv,text/csv"
                   onChange={(event) => {
@@ -469,17 +477,22 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const [version, setVersion] = useState(0);
   const refresh = useCallback(() => setVersion((previous) => previous + 1), []);
   const listing = useSuspects(query, version);
-  const { total, counts, pages, ensure } = listing;
+  const { total, counts, pages, ensure, patch } = listing;
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const [help, setHelp] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
+  // Read by the handlers, so a key pressed again before the answer is refused rather than sent twice.
+  const busyRef = useRef(busyIds);
   const pendingFocus = useRef<number | null>(null);
+  // The card index a dismiss or restore was made from, while the read after it may take that card away.
+  const refocusAt = useRef<number | null>(null);
   const restored = useRef(false);
   // The callbacks read the review through this, so a pick does not hand every card new ones.
   const reviewRef = useRef(review);
   useEffect(() => {
     reviewRef.current = review;
+    busyRef.current = busyIds;
   });
 
   // A fresh read drops the picks of suspects that no longer show pending or whose edits changed.
@@ -522,6 +535,15 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     if (items.length > 0) ensure(firstShown, lastShown, AHEAD);
   }, [ensure, firstShown, lastShown, items.length]);
 
+  // A card that a filter no longer lists leaves the grid with the focus, which goes to the card now in its place.
+  useEffect(() => {
+    if (refocusAt.current === null || scrollEl === null) return;
+    const active = document.activeElement;
+    if (active !== null && active !== document.body && scrollEl.contains(active)) return;
+    if (active === null || active === document.body) pendingFocus.current = Math.min(refocusAt.current, Math.max(0, count - 1));
+    refocusAt.current = null;
+  });
+
   // Runs after every render because the card to focus may only exist once its page has loaded.
   useEffect(() => {
     if (pendingFocus.current === null) return;
@@ -554,10 +576,16 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     return () => window.removeEventListener("keydown", onKey);
   }, [help]);
 
-  const onPick = useCallback((suspect: Suspect, angle: 0 | Turn) => setReview((previous) => pick(previous, suspect, angle)), [setReview]);
+  const onPick = useCallback(
+    (suspect: Suspect, angle: 0 | Turn) => {
+      if (!busyRef.current.has(suspect.asset_id)) setReview((previous) => pick(previous, suspect, angle));
+    },
+    [setReview],
+  );
 
   const onAccept = useCallback(
     (suspect: Suspect) => {
+      if (busyRef.current.has(suspect.asset_id)) return;
       if (!canTurn(suspect)) {
         setNote(`A suspect showing ${statusLabel(suspect.status).toLowerCase()} cannot be accepted.`);
         return;
@@ -572,20 +600,26 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   );
 
   const onDismiss = useCallback(
-    (suspect: Suspect) => {
+    (suspect: Suspect, index: number) => {
+      if (busyRef.current.has(suspect.asset_id)) return;
       const restoring = suspect.status === "dismissed";
       if (!restoring && suspect.status !== "pending") {
         setNote(`A suspect showing ${statusLabel(suspect.status).toLowerCase()} cannot be dismissed.`);
         return;
       }
       const id = suspect.asset_id;
+      busyRef.current = new Set(busyRef.current).add(id);
       setBusyIds((previous) => new Set(previous).add(id));
       setNote(null);
       postJson<StatusChange>(`/api/orientation/${restoring ? "restore" : "dismiss"}`, { asset_ids: [id] })
         .then(
           (result) => {
             if (result.changed.includes(id)) {
+              patch(id, restoring ? "pending" : "dismissed");
               setReview((previous) => drop(previous, [id]));
+              // Any status filter stops listing the card once it reads again, since its status is no longer the one filtered on.
+              const leaves = query.status !== null;
+              if (leaves && scrollEl?.querySelector(`[data-index="${index}"]`)?.contains(document.activeElement)) refocusAt.current = index;
               setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
             } else {
               const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
@@ -597,15 +631,18 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
           },
           (error: unknown) => setNote(`${restoring ? "Restore" : "Dismiss"} failed: ${messageOf(error)}`),
         )
-        .finally(() =>
+        .finally(() => {
+          const next = new Set(busyRef.current);
+          next.delete(id);
+          busyRef.current = next;
           setBusyIds((previous) => {
-            const next = new Set(previous);
-            next.delete(id);
-            return next;
-          }),
-        );
+            const left = new Set(previous);
+            left.delete(id);
+            return left;
+          });
+        });
     },
-    [setReview, refresh],
+    [setReview, refresh, patch, scrollEl, query.status],
   );
 
   const moveTo = useCallback(
@@ -631,7 +668,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
         onAccept(suspect);
       } else if (event.key === "d" || event.key === "D") {
         event.preventDefault();
-        onDismiss(suspect);
+        onDismiss(suspect, index);
       } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
         event.preventDefault();
         moveTo(moveFocus(rows, count, index, event.key as MoveKey));
@@ -710,6 +747,11 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
         {note !== null && (
           <p role="status" data-testid="orientation-note" className="text-sm text-muted">
             {note}
+          </p>
+        )}
+        {listing.error !== null && total !== null && (
+          <p role="alert" data-testid="suspects-error" className="text-sm text-bad-fg">
+            The suspects could not be read again, so the grid shows the last read: {listing.error}
           </p>
         )}
       </div>

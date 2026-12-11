@@ -34,10 +34,11 @@ test.describe("Orientation tab", () => {
     await expect(suspectCard(page, 1).getByRole("link", { name: "Open in Immich" })).toHaveAttribute("href", new RegExp(`/photos/${orientationAsset(1)}$`));
 
     // Every tile draws the same edited preview, each turned by its own angle.
-    const loaded = await suspectCard(page, 1)
-      .locator("img")
-      .evaluateAll((images) => images.map((image) => (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0));
-    expect(loaded).toEqual([true, true, true, true]);
+    const loaded = () =>
+      suspectCard(page, 1)
+        .locator("img")
+        .evaluateAll((images) => images.map((image) => (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0));
+    await expect.poll(loaded, { timeout: 15_000 }).toEqual([true, true, true, true]);
     expect(await tileTransform(page, 1, 1)).toBe("matrix(1, 0, 0, 1, 0, 0)");
     expect(await tileTransform(page, 1, 3)).toMatch(/^matrix\(-1, [-0-9.e]+, [-0-9.e]+, -1, 0, 0\)$/);
   });

@@ -65,7 +65,7 @@ export type Review = ReadonlyMap<string, ReviewEntry>;
 export const EMPTY_REVIEW: Review = new Map();
 
 // The angle a card shows: its picked turn, else its current picture.
-export const shownAngle = (review: Review, assetId: string): 0 | Turn => review.get(assetId)?.turn ?? 0;
+export const shownAngle = (entry: ReviewEntry | undefined): 0 | Turn => entry?.turn ?? 0;
 
 // Picks a turn, or with 0 returns the card to its current picture, dropping any acceptance either way.
 // Picking the turn a card already shows changes nothing, so an accepted card stays accepted.
@@ -121,16 +121,6 @@ export function reconcile(review: Review, suspects: readonly Suspect[]): Review 
 
 export const acceptedEntries = (review: Review): ReviewEntry[] => [...review.values()].filter((entry) => entry.accepted);
 
-// One item of the apply route's body, `{items: [{asset_id, turn, edits_fingerprint}]}`.
-export interface ApplyItem {
-  asset_id: string;
-  turn: Turn;
-  edits_fingerprint: string;
-}
-
-export const applyItems = (review: Review): ApplyItem[] =>
-  acceptedEntries(review).map(({ suspect, turn }) => ({ asset_id: suspect.asset_id, turn, edits_fingerprint: suspect.edits_fingerprint }));
-
 export function describeSuspect(suspect: Suspect, entry: ReviewEntry | undefined): string {
   const parts = [`Photo ${suspect.asset_id.slice(0, 8)}`, `from ${sourceLabel(suspect.source).toLowerCase()}`];
   const confidence = formatConfidence(suspect.confidence);
@@ -167,7 +157,7 @@ interface Props {
   externalUrl: string | null;
   onPick: (suspect: Suspect, angle: 0 | Turn) => void;
   onAccept: (suspect: Suspect) => void;
-  onDismiss: (suspect: Suspect) => void;
+  onDismiss: (suspect: Suspect, index: number) => void;
   onFocus: (index: number) => void;
   onKey: (event: React.KeyboardEvent, index: number, suspect: Suspect) => void;
 }
@@ -180,7 +170,7 @@ function refocus(event: React.MouseEvent<HTMLElement>): void {
 const SuspectCard = memo(function SuspectCard(props: Props) {
   const { suspect, index, width, entry, focused, busy, externalUrl } = props;
   const tile = tileSize(width);
-  const shown = entry?.turn ?? 0;
+  const shown = shownAngle(entry);
   const turnable = canTurn(suspect);
   const accepted = entry?.accepted === true;
   const confidence = formatConfidence(suspect.confidence);
@@ -294,7 +284,7 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
             disabled={!dismissable || busy}
             title={restorable ? "D: return to pending" : "D: dismiss this suspect"}
             onClick={(event) => {
-              props.onDismiss(suspect);
+              props.onDismiss(suspect, props.index);
               refocus(event);
             }}
             className={`${small} bg-raised text-fg hover:bg-line`}

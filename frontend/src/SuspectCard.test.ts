@@ -3,7 +3,6 @@ import {
   EMPTY_REVIEW,
   acceptedEntries,
   angleForKey,
-  applyItems,
   clearAccepted,
   describeEdits,
   describeSuspect,
@@ -48,8 +47,8 @@ describe("keys", () => {
 describe("the review", () => {
   it("picks a turn, and 1 returns the card to its current picture", () => {
     const picked = pick(EMPTY_REVIEW, a, 180);
-    expect(shownAngle(picked, "a")).toBe(180);
-    expect(shownAngle(pick(picked, a, 0), "a")).toBe(0);
+    expect(shownAngle(picked.get("a"))).toBe(180);
+    expect(shownAngle(pick(picked, a, 0).get("a"))).toBe(0);
     expect(pick(EMPTY_REVIEW, a, 0)).toBe(EMPTY_REVIEW);
   });
 
@@ -59,10 +58,10 @@ describe("the review", () => {
 
   it("accepts the picked turn, and Enter again un-accepts it", () => {
     const accepted = toggleAccept(pick(EMPTY_REVIEW, a, 270), a);
-    expect(applyItems(accepted)).toEqual([{ asset_id: "a", turn: 270, edits_fingerprint: "fp-a" }]);
+    expect(acceptedEntries(accepted).map(({ suspect, turn }) => [suspect.asset_id, turn])).toEqual([["a", 270]]);
     const undone = toggleAccept(accepted, a);
     expect(acceptedEntries(undone)).toEqual([]);
-    expect(shownAngle(undone, "a")).toBe(270);
+    expect(shownAngle(undone.get("a"))).toBe(270);
   });
 
   it("drops an acceptance when another turn is picked or the card is reset", () => {
@@ -76,7 +75,7 @@ describe("the review", () => {
     let review = pick(pick(EMPTY_REVIEW, a, 90), b, 180);
     review = toggleAccept(review, b);
     review = toggleAccept(review, a);
-    expect(applyItems(review).map((item) => item.asset_id)).toEqual(["b", "a"]);
+    expect(acceptedEntries(review).map((entry) => entry.suspect.asset_id)).toEqual(["b", "a"]);
   });
 
   it("refuses a pick on a suspect that does not show pending", () => {
@@ -89,8 +88,8 @@ describe("the review", () => {
     const review = toggleAccept(pick(pick(EMPTY_REVIEW, a, 90), b, 180), a);
     const cleared = clearAccepted(review);
     expect(acceptedEntries(cleared)).toEqual([]);
-    expect(shownAngle(cleared, "a")).toBe(0);
-    expect(shownAngle(cleared, "b")).toBe(180);
+    expect(shownAngle(cleared.get("a"))).toBe(0);
+    expect(shownAngle(cleared.get("b"))).toBe(180);
   });
 
   it("drops the picks of dismissed suspects", () => {
