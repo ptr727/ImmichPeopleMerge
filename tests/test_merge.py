@@ -1283,7 +1283,7 @@ def test_a_raising_hook_still_releases_the_run_slot(tmp_path: Path, corpus: Corp
     document = kinds.finished(probe["run_id"])
     expected = {
         "halted": ("failed", "RuntimeError: halted broke"),
-        "crashed": ("failed", "RuntimeError: steps broke; settling it then failed: RuntimeError: crashed broke"),
+        "crashed": ("failed", "RuntimeError: steps broke; then RuntimeError: crashed broke"),
         "close": ("stopped", "Releasing the run failed: RuntimeError: close broke"),
     }[broken]
     assert (document["outcome"], document["error"], kinds.runs.current()) == (*expected, None)
