@@ -2,6 +2,7 @@
 import { memo } from "react";
 import { immichLink, suspectImageUrl } from "./api";
 import { CheckIcon } from "./icons";
+import { plural } from "./merge";
 import type { AssetEdit, FaceFilter, Suspect, SuspectQuery, SuspectSource, SuspectStatus, Turn } from "./types";
 
 export const SUSPECTS_PAGE = 100;
@@ -128,7 +129,7 @@ export function describeSuspect(suspect: Suspect, entry: ReviewEntry | undefined
   if (confidence !== null) parts.push(`confidence ${confidence}`);
   parts.push(suspect.proposed_turn === null ? "no proposed turn" : `proposed turn ${suspect.proposed_turn}°`);
   if (entry !== undefined) parts.push(`${entry.accepted ? "accepted" : "picked"} turn ${entry.turn}°`);
-  parts.push(`${suspect.face_count} ${suspect.face_count === 1 ? "face" : "faces"}`);
+  parts.push(plural(suspect.face_count, "face", "faces"));
   if (suspect.edits.length > 0) parts.push(`edits: ${describeEdits(suspect.edits)}`);
   if (suspect.status !== "pending") parts.push(statusLabel(suspect.status).toLowerCase());
   return parts.join(", ");
@@ -251,7 +252,7 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
             {suspect.pair_asset_id !== null && <span className="text-muted"> pair</span>}
           </span>
           <span className="shrink-0 text-muted tabular-nums">
-            {suspect.face_count} {suspect.face_count === 1 ? "face" : "faces"}
+            {plural(suspect.face_count, "face", "faces")}
           </span>
         </div>
         <div className="flex items-center gap-2 truncate text-muted">
