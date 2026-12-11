@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearJsonCache } from "./hooks";
 import Lightbox from "./Lightbox";
@@ -142,22 +142,24 @@ describe("Lightbox flag", () => {
     expect(served.posts).toEqual([{ asset_id: "plain" }]);
   });
 
-  it("says an already queued photo is pending again", async () => {
+  it("says an already queued photo had its proposal cleared", async () => {
     stageSize = { width: 400, height: 300 };
     serveFlag(plain, { status: 200, body: { asset_id: "plain", added: false } });
     show("plain");
     fireEvent.click(flagButton());
-    expect((await screen.findByRole("status")).textContent).toContain("pending again");
+    expect((await screen.findByRole("status")).textContent).toContain("proposed turn is cleared");
   });
 
   it("shows the reason when the route rejects the asset, and allows another try", async () => {
     stageSize = { width: 400, height: 300 };
-    serveFlag(plain, { status: 422, body: { detail: "A video is not a photo the read admits" } });
+    const served = serveFlag(plain, { status: 422, body: { detail: "A video is not a photo the read admits" } });
     show("plain");
     fireEvent.click(flagButton());
     expect((await screen.findByRole("alert")).textContent).toBe("A video is not a photo the read admits");
     expect(screen.queryByRole("status")).toBeNull();
     expect(flagButton().getAttribute("aria-disabled")).toBe("false");
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(served.posts).toHaveLength(2));
   });
 
   it("ignores a second click while the flag is in flight and keeps focus on the button", async () => {
@@ -185,8 +187,9 @@ describe("Lightbox flag", () => {
     fireEvent.click(flagButton());
     await waitFor(() => expect(served.posts).toHaveLength(2));
     served.release(1);
-    await Promise.resolve();
-    await waitFor(() => expect(served.posts).toHaveLength(2));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     expect(flagButton().textContent).toBe("Flagging...");
     expect(screen.queryByRole("status")).toBeNull();
     served.release();
@@ -194,14 +197,12 @@ describe("Lightbox flag", () => {
     expect(flagButton().textContent).toBe("Photo is sideways");
   });
 
-  it("keeps Space on the flag button from toggling the selection", () => {
+  it("hands focus back to the dialog after a pointer click, so Space keeps selecting", async () => {
     stageSize = { width: 400, height: 300 };
     serveFlag(plain, ok);
     show("plain");
-    const window = vi.fn();
-    globalThis.addEventListener("keydown", window);
-    fireEvent.keyDown(flagButton(), { key: " " });
-    globalThis.removeEventListener("keydown", window);
-    expect(window).not.toHaveBeenCalled();
+    fireEvent.click(flagButton(), { detail: 1 });
+    expect(document.activeElement).toBe(screen.getByRole("dialog"));
+    await screen.findByRole("status");
   });
 });

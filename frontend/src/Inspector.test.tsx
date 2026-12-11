@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearJsonCache } from "./hooks";
 import Inspector from "./Inspector";
@@ -111,22 +111,24 @@ describe("Inspector flag", () => {
     expect(served.posts).toEqual([{ asset_id: "plain" }]);
   });
 
-  it("says an already queued photo is pending again", async () => {
+  it("says an already queued photo had its proposal cleared", async () => {
     frameSize = { width: 400, height: 300 };
     serveFlag(plain, { status: 200, body: { asset_id: "plain", added: false } });
     show("plain");
     fireEvent.click(flagButton());
-    expect((await screen.findByRole("status")).textContent).toContain("pending again");
+    expect((await screen.findByRole("status")).textContent).toContain("proposed turn is cleared");
   });
 
   it("shows the reason when the route rejects the asset, and allows another try", async () => {
     frameSize = { width: 400, height: 300 };
-    serveFlag(plain, { status: 422, body: { detail: "A video is not a photo the read admits" } });
+    const served = serveFlag(plain, { status: 422, body: { detail: "A video is not a photo the read admits" } });
     show("plain");
     fireEvent.click(flagButton());
     expect((await screen.findByRole("alert")).textContent).toBe("A video is not a photo the read admits");
     expect(screen.queryByRole("status")).toBeNull();
     expect(flagButton().getAttribute("aria-disabled")).toBe("false");
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(served.posts).toHaveLength(2));
   });
 
   it("ignores a second click while the flag is in flight and keeps focus on the button", async () => {
@@ -154,8 +156,9 @@ describe("Inspector flag", () => {
     fireEvent.click(flagButton());
     await waitFor(() => expect(served.posts).toHaveLength(2));
     served.release(1);
-    await Promise.resolve();
-    await waitFor(() => expect(served.posts).toHaveLength(2));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     expect(flagButton().textContent).toBe("Flagging...");
     expect(screen.queryByRole("status")).toBeNull();
     served.release();

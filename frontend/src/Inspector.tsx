@@ -65,7 +65,7 @@ export function useFlagSideways(assetId: string): { state: FlagState; flag: () =
 }
 
 export const flagResult = (state: FlagState): string | null =>
-  state.kind === "done" ? (state.added ? "Flagged. It is on the Orientation tab." : "Already queued. It is pending again, with no proposed turn.") : null;
+  state.kind === "done" ? (state.added ? "Flagged. It is on the Orientation tab." : "Already queued. Its proposed turn is cleared.") : null;
 
 function FlagSideways({ assetId }: { assetId: string }) {
   const { state, flag } = useFlagSideways(assetId);
