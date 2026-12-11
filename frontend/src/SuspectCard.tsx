@@ -158,7 +158,7 @@ interface Props {
   externalUrl: string | null;
   onPick: (suspect: Suspect, angle: 0 | Turn) => void;
   onAccept: (suspect: Suspect) => void;
-  onDismiss: (suspect: Suspect, index: number) => void;
+  onDismiss: (suspect: Suspect) => void;
   onFocus: (index: number) => void;
   onKey: (event: React.KeyboardEvent, index: number, suspect: Suspect) => void;
 }
@@ -286,7 +286,7 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
             disabled={!dismissable || busy}
             title={restorable ? "D: return to pending" : "D: dismiss this suspect"}
             onClick={(event) => {
-              props.onDismiss(suspect, props.index);
+              props.onDismiss(suspect);
               refocus(event);
             }}
             className={`${small} bg-raised text-fg hover:bg-line`}

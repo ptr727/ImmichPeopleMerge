@@ -322,12 +322,10 @@ describe("OrientationPage", () => {
     });
     act(() => card(1).focus());
     press(1, "d");
-    const before = server.gets.length;
+    // The Refresh read shows a new suspect, so the test can see it land before the dismiss is answered.
+    server.queue = [...server.queue, suspect(3)];
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(server.gets.length).toBeGreaterThan(before));
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitFor(() => expect(card(3)).toBeTruthy());
     let openRead = () => {};
     server.gate = new Promise<void>((resolve) => {
       openRead = resolve;
@@ -345,8 +343,23 @@ describe("OrientationPage", () => {
       openRead();
       await Promise.resolve();
     });
-    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("1 suspect"));
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("2 suspects"));
     await waitFor(() => expect(document.activeElement).toBe(card(2)));
+  });
+
+  it("leaves no focus request behind when a dismiss empties the grid", async () => {
+    const server = serve([suspect(1)]);
+    render(<Harness />);
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    act(() => card(1).focus());
+    press(1, "d");
+    await waitFor(() => expect(screen.getByTestId("suspect-count").textContent).toBe("0 suspects"));
+    server.queue = [...server.queue, suspect(2)];
+    const refreshButton = screen.getByRole("button", { name: "Refresh" });
+    act(() => refreshButton.focus());
+    fireEvent.click(refreshButton);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    expect(document.activeElement).toBe(refreshButton);
   });
 
   it("says a failed read again over the grid it keeps showing", async () => {

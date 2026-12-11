@@ -97,13 +97,14 @@ export function suspectAt(pages: ReadonlyMap<number, readonly Suspect[]>, index:
 }
 
 // The queue for one filter, loaded page by page.
-// A new `version` reads every loaded page again and keeps showing the old ones until all their answers arrive,
+// A new `version` reads page 0 and the loaded pages near the view again, drops the rest,
+// and keeps showing the old pages until all those answers arrive,
 // so a dismiss or a source's answer never blanks the grid, and no card shows from two reads at once.
 export function useSuspects(query: SuspectQuery, version: number): SuspectListing {
   const key = queryKey(query);
   const [state, setState] = useState<Listing>(() => emptyListing(""));
   const inflight = useRef(new Set<number>());
-  // Set while every loaded page is read again, when a page read on its own would mix two reads.
+  // Set while the pages are read again, when a page read on its own would mix two reads.
   const rereading = useRef(false);
   // The pages the grid last asked for, so a read again covers the pages near the view rather than every page ever loaded.
   const asked = useRef<{ low: number; high: number } | null>(null);
@@ -551,7 +552,8 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     if (target === null || scrollEl === null) return;
     const active = document.activeElement;
     if (active === null || active === document.body) {
-      pendingFocus.current = Math.min(target.index, Math.max(0, count - 1));
+      // An emptied grid has no card to take the focus, and a request left pending would take it later from wherever it is.
+      if (count > 0) pendingFocus.current = Math.min(target.index, count - 1);
       refocusAt.current = null;
     } else if (!scrollEl.contains(active) || readVersion >= target.until) {
       // The focus moved on by itself, or the read came back and kept the card, failed reads included.
@@ -610,24 +612,25 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     return () => window.removeEventListener("keydown", onKey);
   }, [help]);
 
+  // A card whose dismiss or restore is still settling takes no key, and the note says why.
+  const refusedWhileBusy = useCallback((suspect: Suspect) => {
+    if (!busyRef.current.has(suspect.asset_id)) return false;
+    setNote("Wait until the dismiss or restore is answered and the queue is read again.");
+    return true;
+  }, []);
+
   const onPick = useCallback(
     (suspect: Suspect, angle: 0 | Turn) => {
-      if (busyRef.current.has(suspect.asset_id)) {
-        setNote("Wait until the dismiss or restore is answered and the queue is read again.");
-        return;
-      }
+      if (refusedWhileBusy(suspect)) return;
       setNote(null);
       setReview((previous) => pick(previous, suspect, angle));
     },
-    [setReview],
+    [setReview, refusedWhileBusy],
   );
 
   const onAccept = useCallback(
     (suspect: Suspect) => {
-      if (busyRef.current.has(suspect.asset_id)) {
-        setNote("Wait until the dismiss or restore is answered and the queue is read again.");
-        return;
-      }
+      if (refusedWhileBusy(suspect)) return;
       if (!canTurn(suspect)) {
         setNote(`A suspect showing ${statusLabel(suspect.status).toLowerCase()} cannot be accepted.`);
         return;
@@ -639,15 +642,12 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
       setNote(null);
       setReview((previous) => toggleAccept(previous, suspect));
     },
-    [setReview],
+    [setReview, refusedWhileBusy],
   );
 
   const onDismiss = useCallback(
-    (suspect: Suspect, index: number) => {
-      if (busyRef.current.has(suspect.asset_id)) {
-        setNote("Wait until the dismiss or restore is answered and the queue is read again.");
-        return;
-      }
+    (suspect: Suspect) => {
+      if (refusedWhileBusy(suspect)) return;
       const restoring = suspect.status === "dismissed";
       if (!restoring && suspect.status !== "pending") {
         setNote(`A suspect showing ${statusLabel(suspect.status).toLowerCase()} cannot be dismissed.`);
@@ -667,7 +667,9 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
               setReview((previous) => drop(previous, [id]));
               // Any status filter stops listing the card once it reads again, since its status is no longer the one filtered on.
               const leaves = query.status !== null;
-              if (leaves && scrollEl?.querySelector(`[data-index="${index}"]`)?.contains(document.activeElement)) refocusAt.current = { index, until };
+              // The card is found by its asset, since a read that landed while the request was out can have moved it.
+              const shown = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
+              if (leaves && shown?.contains(document.activeElement)) refocusAt.current = { index: Number(shown.dataset.index), until };
               setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
             } else {
               const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
@@ -684,7 +686,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
           if (!holds.current.has(id)) release(id);
         });
     },
-    [setReview, refresh, patch, release, scrollEl, query.status],
+    [setReview, refresh, patch, release, refusedWhileBusy, scrollEl, query.status],
   );
 
   const moveTo = useCallback(
@@ -710,7 +712,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
         onAccept(suspect);
       } else if (event.key === "d" || event.key === "D") {
         event.preventDefault();
-        onDismiss(suspect, index);
+        onDismiss(suspect);
       } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
         event.preventDefault();
         moveTo(moveFocus(rows, count, index, event.key as MoveKey));

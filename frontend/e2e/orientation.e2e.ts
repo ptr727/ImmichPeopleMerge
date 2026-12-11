@@ -45,7 +45,14 @@ test.describe("Orientation tab", () => {
 
   test("filters by source, status, and face count", async ({ page }) => {
     await openOrientation(page, SMALL);
+    // A filter change starts the new listing at its top, however far the grid was scrolled.
+    // A smaller window than the default makes the pending queue taller than the grid.
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const grid = page.getByTestId("suspect-grid");
+    await grid.evaluate((element) => element.scrollTo(0, element.scrollHeight));
+    await expect.poll(() => grid.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
     await filter(page, "Source", /^Search/);
+    await expect.poll(() => grid.evaluate((element) => element.scrollTop)).toBe(0);
     const search = await suspectsOf(SMALL, { source: "search", status: "pending" });
     await expect(page.getByTestId("suspect-count")).toHaveText(`${search.total} ${search.total === 1 ? "suspect" : "suspects"}`);
     expect(await shownIds(page)).toEqual(search.suspects.map((suspect) => suspect.asset_id));
