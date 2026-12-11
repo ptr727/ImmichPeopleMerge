@@ -518,27 +518,20 @@ def test_a_moved_feature_face_is_no_thumbnail(corpus: Corpus) -> None:
     assert bench.person(second.id).thumbnail_face_id != first_faces[0]
 
 
-class StepSource:
+class StepSource(HeldSource):
     """Holds the face load until released, and records which loads ran."""
 
     def __init__(self, inner: FaceSource, release: threading.Event) -> None:
-        self.inner, self.release, self.calls = inner, release, []
+        super().__init__(inner, release)
         self.calls: list[str] = []
 
     def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         self.calls.append("faces")
-        self.release.wait(5)
-        return self.inner.load_faces(checkpoint, expect)
-
-    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
-        return self.inner.load_faces_by_id(face_ids)
-
-    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
-        return self.inner.load_person_faces(person_ids)
+        return super().load_faces(checkpoint, expect)
 
     def load_assignments(self) -> AssignmentSnapshot:
         self.calls.append("assignments")
-        return self.inner.load_assignments()
+        return super().load_assignments()
 
 
 def test_cancel_during_a_load_ends_in_the_cancelled_state(corpus: Corpus) -> None:
