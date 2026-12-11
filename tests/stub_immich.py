@@ -128,8 +128,8 @@ class _LibrarySource:
         # The stub's face set never changes, so a fixture over the corpus supplies the embeddings, as copies.
         self._faces = FixtureSource(library.corpus.faces, library.corpus.assignments)
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        return self._faces.load_faces(checkpoint)
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        return self._faces.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self._faces.load_faces_by_id(face_ids)

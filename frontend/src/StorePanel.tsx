@@ -145,8 +145,8 @@ export default function StorePanel({
   return (
     <Panel title="Indexing faces" busy>
       <p>
-        Reading {expectedFaces === null ? "every face" : `about ${number.format(expectedFaces)} faces`} into memory. The server reports no count until the
-        index is complete.
+        Reading {expectedFaces === null ? "every face" : `about ${number.format(expectedFaces)} faces`} into memory. The server reports no progress until
+        the index is complete.
       </p>
       <Busy label="Indexing faces" onCancel={onCancelLoad} cancelling={cancelling} />
       <p>

@@ -308,14 +308,18 @@ class PostgresSource:
             self._sleep(min(OWNER_LOOKUP_SLICE, remaining))
             checkpoint()
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        """Every store face, in a matrix with spare rows after them."""
-        return self._read_faces(self._owner_id(checkpoint), checkpoint)
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        """Every store face, in a matrix with spare rows after them. `expect` gets the owner's store face count."""
+        return self._read_faces(self._owner_id(checkpoint), checkpoint, expect)
 
-    def _read_faces(self, owner: str, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def _read_faces(
+        self, owner: str, checkpoint: Callable[[], None], expect: Callable[[int], None] | None
+    ) -> FaceSnapshot:
         with connect_read_only(self._url) as conn:
             row = conn.execute(FACES_COUNT_SQL, (owner,)).fetchone()
             count = int(row[0]) if row else 0
+            if expect is not None:
+                expect(count)
             with conn.cursor() as cur, cur.copy(FACES_COPY_SQL, (owner,)) as copy:
                 return read_faces(copy, count + spare_capacity(count), checkpoint)
 

@@ -897,7 +897,7 @@ export default function Workbench({ status }: { status: Status | null }) {
       <StorePanel
         store={store.data}
         fetchError={store.error}
-        expectedFaces={status?.database.counts.faces ?? null}
+        expectedFaces={store.data?.expected_faces ?? null}
         refreshing={store.refreshing}
         cancelling={store.cancelling}
         onRetry={store.refresh}

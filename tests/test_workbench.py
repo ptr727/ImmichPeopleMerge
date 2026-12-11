@@ -33,7 +33,7 @@ def loaded(corpus: Corpus) -> Workbench:
 
 
 class FailingSource:
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         raise RuntimeError("database is gone")
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
@@ -50,9 +50,9 @@ class SlowSource:
     def __init__(self, inner: FaceSource, release: threading.Event) -> None:
         self.inner, self.release = inner, release
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         self.release.wait(5)
-        return self.inner.load_faces(checkpoint)
+        return self.inner.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
@@ -134,11 +134,11 @@ class FlakySource:
     def __init__(self, inner: FaceSource) -> None:
         self.inner, self.failures = inner, 1
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         if self.failures:
             self.failures -= 1
             raise RuntimeError("database is gone")
-        return self.inner.load_faces(checkpoint)
+        return self.inner.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
@@ -402,8 +402,8 @@ class RecordingSource:
         self.inner = inner
         self.seen: list[AssignmentSnapshot] = []
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        return self.inner.load_faces(checkpoint)
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        return self.inner.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
@@ -542,10 +542,10 @@ class StepSource:
         self.inner, self.release, self.calls = inner, release, []
         self.calls: list[str] = []
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         self.calls.append("faces")
         self.release.wait(5)
-        return self.inner.load_faces(checkpoint)
+        return self.inner.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
@@ -563,6 +563,7 @@ def test_cancel_during_a_load_ends_in_the_cancelled_state(corpus: Corpus) -> Non
     source = StepSource(FixtureSource(corpus.faces, corpus.assignments), release)
     bench = Workbench(source)
     bench.start()
+    assert bench.status().expected_faces is None
     assert bench.cancel().state == "loading"
     release.set()
     assert bench.wait(10)
@@ -573,6 +574,37 @@ def test_cancel_during_a_load_ends_in_the_cancelled_state(corpus: Corpus) -> Non
     with pytest.raises(NotReady) as caught:
         bench.people()
     assert caught.value.state == "cancelled"
+
+
+class CountThenHold(StepSource):
+    """Reports the inner source's face count, then holds the face load until released."""
+
+    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
+        super().__init__(inner, release)
+        self.counted = threading.Event()
+
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        def report(count: int) -> None:
+            if expect is not None:
+                expect(count)
+            self.counted.set()
+            self.release.wait(5)
+
+        return self.inner.load_faces(checkpoint, report)
+
+
+def test_the_loading_status_carries_the_count_the_source_reads(corpus: Corpus) -> None:
+    release = threading.Event()
+    source = CountThenHold(FixtureSource(corpus.faces, corpus.assignments), release)
+    bench = Workbench(source)
+    bench.start()
+    assert source.counted.wait(10)
+    status = bench.status()
+    assert (status.state, status.expected_faces) == ("loading", len(corpus.assignments.face_person))
+    release.set()
+    assert bench.wait(10)
+    status = bench.status()
+    assert (status.state, status.faces, status.expected_faces) == ("ready", len(corpus.faces.face_ids), None)
 
 
 def test_a_cancelled_load_restarts_through_refresh_and_start(corpus: Corpus) -> None:
@@ -718,10 +750,10 @@ class ReleasedFirst:
         self.previous: weakref.ref[FaceStore] | None = None
         self.freed: bool | None = None
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         if self.previous is not None:
             self.freed = self.previous() is None
-        return self.inner.load_faces(checkpoint)
+        return self.inner.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
@@ -790,14 +822,14 @@ class CheckpointSource:
         self.release = threading.Event()
         self.checkpoints = 0
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         self.entered.set()
         deadline = time.monotonic() + 5
         while not self.release.is_set() and time.monotonic() < deadline:
             checkpoint()
             self.checkpoints += 1
             time.sleep(0.005)
-        return self.inner.load_faces(checkpoint)
+        return self.inner.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
@@ -856,8 +888,8 @@ class ChangingDuringLoad:
         self.changes = changes
         self.face_loads = 0
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        snapshot = self.inner.load_faces(checkpoint)
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        snapshot = self.inner.load_faces(checkpoint, expect)
         self.face_loads += 1
         if self.changes:
             self.inner.assignments = self.changes.pop(0)

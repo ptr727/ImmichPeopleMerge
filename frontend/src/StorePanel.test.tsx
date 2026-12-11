@@ -14,6 +14,7 @@ const failed: StoreStatus = {
   loose_faces: 0,
   dimension: 0,
   assignment_generation: 0,
+  expected_faces: null,
 };
 
 describe("StorePanel in the error state", () => {
@@ -38,6 +39,13 @@ describe("StorePanel while loading", () => {
     expect(screen.getByTestId("busy")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("names the count the load reads, and every face until the load has counted them", () => {
+    const { rerender } = render(<StorePanel store={loading} fetchError={null} expectedFaces={null} onRetry={vi.fn()} />);
+    expect(screen.getByTestId("store-panel").textContent).toContain("Reading every face into memory.");
+    rerender(<StorePanel store={loading} fetchError={null} expectedFaces={12345} onRetry={vi.fn()} />);
+    expect(screen.getByTestId("store-panel").textContent).toContain("Reading about 12,345 faces into memory.");
   });
 
   it("disables Cancel once it was asked for", () => {

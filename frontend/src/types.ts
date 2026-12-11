@@ -124,6 +124,8 @@ export interface StoreStatus {
   loose_faces: number;
   dimension: number;
   assignment_generation: number;
+  /** While loading, the number of faces the load reads, once the source has counted them. */
+  expected_faces: number | null;
 }
 
 export interface Person {

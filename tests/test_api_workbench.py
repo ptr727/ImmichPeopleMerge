@@ -44,7 +44,9 @@ def test_store_status_and_counts(tmp_path: Path, corpus: Corpus) -> None:
         "loose_faces",
         "dimension",
         "assignment_generation",
+        "expected_faces",
     }
+    assert body["expected_faces"] is None
 
 
 ROUTES = [
@@ -73,11 +75,13 @@ def test_refresh_after_a_failed_load_restarts_it(tmp_path: Path, corpus: Corpus)
     state = {"fail": True}
 
     class Flaky:
-        def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        def load_faces(
+            self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None
+        ) -> FaceSnapshot:
             if state["fail"]:
                 state["fail"] = False
                 raise RuntimeError("database is gone")
-            return source.load_faces(checkpoint)
+            return source.load_faces(checkpoint, expect)
 
         def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
             return source.load_faces_by_id(face_ids)
@@ -737,9 +741,9 @@ class GatedSource:
     def __init__(self, inner: FaceSource, release: threading.Event) -> None:
         self.inner, self.release = inner, release
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         self.release.wait(5)
-        return self.inner.load_faces(checkpoint)
+        return self.inner.load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self.inner.load_faces_by_id(face_ids)
@@ -749,6 +753,38 @@ class GatedSource:
 
     def load_assignments(self) -> AssignmentSnapshot:
         return self.inner.load_assignments()
+
+
+class CountedSource(GatedSource):
+    """Reports the inner source's face count, then holds the face load until released."""
+
+    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
+        super().__init__(inner, release)
+        self.counted = threading.Event()
+
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        def report(count: int) -> None:
+            if expect is not None:
+                expect(count)
+            self.counted.set()
+            self.release.wait(5)
+
+        return self.inner.load_faces(checkpoint, report)
+
+
+def test_store_reports_the_count_the_load_reads_while_loading(tmp_path: Path, corpus: Corpus) -> None:
+    release = threading.Event()
+    source = CountedSource(FixtureSource(corpus.faces, corpus.assignments), release)
+    bench = Workbench(source)
+    client, _ = make_app(tmp_path, library_stub(corpus), bench)
+    bench.start()
+    assert source.counted.wait(10)
+    body = client.get("/api/store").json()
+    assert (body["state"], body["expected_faces"]) == ("loading", len(corpus.assignments.face_person))
+    release.set()
+    assert bench.wait(10)
+    body = client.get("/api/store").json()
+    assert (body["state"], body["expected_faces"]) == ("ready", None)
 
 
 def test_store_cancel_reports_cancelled_and_refresh_restarts(tmp_path: Path, corpus: Corpus) -> None:
