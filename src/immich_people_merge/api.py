@@ -392,6 +392,7 @@ def _status_json(status: StoreStatus) -> dict[str, Any]:
         "loose_faces": status.loose_faces,
         "dimension": status.dimension,
         "assignment_generation": status.assignment_generation,
+        "expected_faces": status.expected_faces,
     }
 
 

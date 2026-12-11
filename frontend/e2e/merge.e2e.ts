@@ -42,7 +42,7 @@ async function faceLabels(page: Page): Promise<string[]> {
   return [...drawn, ...tucked];
 }
 
-const LOADING_STORE = { state: "loading", error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
+const LOADING_STORE = { state: "loading", error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null };
 
 async function stoppedRun(page: Page, reload: boolean): Promise<void> {
   await putSetting(MERGE, "merge_chunk_size", 1);

@@ -18,6 +18,7 @@ const storeBody = (state: string, error: string | null) => ({
   loose_faces: 0,
   dimension: 0,
   assignment_generation: 0,
+  expected_faces: null,
 });
 
 async function settle(page: Page, problems: string[]): Promise<void> {

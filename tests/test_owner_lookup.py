@@ -42,9 +42,11 @@ class FixtureBacked(PostgresSource):
     corpus: Corpus
     owners_read: list[str]
 
-    def _read_faces(self, owner: str, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def _read_faces(
+        self, owner: str, checkpoint: Callable[[], None], expect: Callable[[int], None] | None
+    ) -> FaceSnapshot:
         self.owners_read.append(owner)
-        return FixtureSource(self.corpus.faces, self.corpus.assignments).load_faces(checkpoint)
+        return FixtureSource(self.corpus.faces, self.corpus.assignments).load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         raise AssertionError("not reached")

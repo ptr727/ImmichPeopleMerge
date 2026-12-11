@@ -432,9 +432,11 @@ A failed user lookup is never unconfigured, since Immich may simply be starting.
 A face is in the store only if it also has a `face_search` row, which an inner join enforces.
 A face with no embedding, such as one whose source is EXIF, is not in the store.
 The status counts on the Status page stay Immich's own counts, so they can exceed the number of faces the store holds.
+The loading panel's estimate is therefore not the Status page's face count but the load's own: the owner's store face count that the load reads.
 
 Embeddings load once at startup through a binary `COPY` of `embedding::real[]`.
 `PostgresSource` sets the session read-only and counts the store faces first.
+It reports that count to the workbench before reading any row, and `/api/store` carries it as `expected_faces` while the load runs.
 It allocates one float32 matrix of `count + max(1024, count // 100)` rows, and the extra rows are spare capacity.
 The reader parses the array's binary wire format and copies each embedding into its row with numpy, never one Python float per value.
 Every embedding must have the same dimension, or the load fails naming the two dimensions found.
@@ -576,7 +578,7 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 
 | Route | Answer |
 | --- | --- |
-| `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, `error`, or `cancelled`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation |
+| `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, `error`, or `cancelled`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation. While loading, `expected_faces` is the number of faces the load reads, once the source has counted them, and `null` before that and outside `loading` |
 | `POST /api/store/cancel` | Body `{}`, a JSON object with no fields, so a cross-site form post is refused with 422. Sets a flag that the load thread checks between its steps (faces, assignments, the store, publishing). It returns the document, which still reads `loading` until the thread notices. A load that saw the flag publishes nothing and the state becomes `cancelled`. Outside `loading` it answers 409. |
 | `POST /api/refresh` | Body `{}`, the same empty JSON object as the cancel request, so a cross-site form post is refused with 422. Re-reads assignments and returns the same document. In the `error` and `cancelled` states it restarts the background load instead and returns the document, which then reads `loading`. In `loading` and `unconfigured` it answers 503. |
 | `GET /api/people?q=&limit=&offset=&named=&hidden=&min_faces=&sort=` | `{total, people}` for people with at least one face, where `total` counts the filtered set and `people` is the page. `q` matches a name substring or an id prefix. `limit` is 1 to 500 with a default of 50, and `offset` is 0 or more. `named` is `named`, `unnamed`, or `all` (default). `hidden` is a bool that defaults to true and means hidden people are included. `min_faces` is 1 or more. `sort=name` (the default) puts named people first by name and then unnamed by face count. `sort=faces` is face count descending with ties by name. Any other value answers 422. Each person has `id`, `name`, `is_hidden`, `face_count`, and `thumbnail_face_id`, which is the feature face when Immich has one, else the first face. |
@@ -892,13 +894,14 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
   The `M` key does the same and does nothing with nothing selected.
   Both open the confirmation (see "Merge Flow").
 - **Store states:** `unconfigured` names the reason the server gives.
-  `loading` shows `Busy` ("Indexing faces") with the face count from the status document and the elapsed time.
+  `loading` shows `Busy` ("Indexing faces") with the store's `expected_faces` and the elapsed time, or "every face" until the load has counted them.
   `error` shows the message with a retry that posts `/api/refresh`, which restarts the load and re-reads every face.
   Cancel on the loading panel posts `/api/store/cancel` and waits, as "Cancelling...", until the store reports `cancelled`.
   `cancelled` shows "Loading was cancelled" with a "Load" button that posts `/api/refresh` and so restarts the load.
   A refresh request in flight shows `Busy` whose Cancel aborts the fetch.
   A failed retry shows its own error inside the panel.
-  The server reports no counts while loading, so there is no true progress to show, which is why there is no progress bar.
+  The server reports how many faces the load reads, but not how many it has read so far.
+  So there is no true progress to show, and no progress bar.
 - **Themes:** the `dark` class on the root follows `settings.theme`, and every page paints with semantic color tokens.
 
 ### People Browser

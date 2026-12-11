@@ -59,7 +59,10 @@ class UnknownIdError(KeyError):
 
 @dataclass(frozen=True)
 class StoreStatus:
-    """The state of the workbench and, once ready, what it holds."""
+    """The state of the workbench and, once ready, what it holds.
+
+    While loading, `expected_faces` is the number of faces the load is reading, once the source has counted them.
+    """
 
     state: State
     error: str | None
@@ -69,6 +72,7 @@ class StoreStatus:
     loose_faces: int = 0
     dimension: int = 0
     assignment_generation: int = 0
+    expected_faces: int | None = None
 
 
 @dataclass(frozen=True)
@@ -285,12 +289,17 @@ class Workbench:
             if cancel.is_set():
                 raise _Cancelled
 
+        def expect(count: int) -> None:
+            # Only this thread ends the loading state, and only after the faces read, so the status is this load's.
+            with self._transition:
+                self._status = replace(self._status, expected_faces=count)
+
         # A reload begins while the caller that released the store still holds the lock.
         # Waiting for the lock here means the old matrix is freed before the new one is allocated.
         with self._lock:
             pass
         try:
-            store = self._load_store(checkpoint)
+            store = self._load_store(checkpoint, expect)
             checkpoint()
             engine = CandidateEngine(store)
             with self._lock:
@@ -312,7 +321,7 @@ class Workbench:
             self._set_state(state, error)
             self._settled.set()
 
-    def _load_store(self, checkpoint: Callable[[], None]) -> FaceStore:
+    def _load_store(self, checkpoint: Callable[[], None], expect: Callable[[int], None]) -> FaceStore:
         """Read the faces, then the assignments, and reconcile them: Immich keeps changing between the two reads.
 
         The store is built with every face loose and no people, then reconciled against the real assignments. Where
@@ -320,7 +329,7 @@ class Workbench:
         """
         assert self._source is not None
         for _ in range(LOAD_ATTEMPTS):
-            faces = self._source.load_faces(checkpoint)
+            faces = self._source.load_faces(checkpoint, expect)
             checkpoint()
             store = FaceStore(faces, AssignmentSnapshot([], dict.fromkeys(faces.face_ids)))
             del faces

@@ -319,6 +319,22 @@ def test_a_face_without_an_embedding_or_a_visible_asset_is_not_in_the_store(scra
 
 
 @needs_database
+def test_load_faces_reports_the_owners_store_face_count_before_reading(scratch: Scratch) -> None:
+    """Only the owner's faces with an embedding count, as only those are read."""
+    scratch.add_face(1, MINE, None, ASSET_A)
+    scratch.add_face(2, MINE, None, ASSET_A, embedding=None)
+    scratch.add_face(3, MINE, None, ASSET_A, (0.0, 1.0))
+    scratch.add_face(4, OTHER, None, ASSET_B)
+    scratch.add_face(5, OTHER, None, ASSET_B, (0.0, 2.0))
+    events: list[object] = []
+    faces = PostgresSource(scratch.options, MINE).load_faces(lambda: events.append("checkpoint"), events.append)
+    assert events[0] == 2
+    assert len(events) > 1
+    assert events[1:] == ["checkpoint"] * (len(events) - 1)
+    assert sorted(faces.face_ids) == [face_id(1), face_id(3)]
+
+
+@needs_database
 def test_person_faces_hold_the_faces_the_store_leaves_out_but_not_a_deleted_one(scratch: Scratch) -> None:
     """Faces 1 to 5 are a store face, an EXIF face, a hidden face, and faces on an archived and a trashed asset."""
     trashed, theirs, empty = face_id(700), face_id(701), face_id(802)

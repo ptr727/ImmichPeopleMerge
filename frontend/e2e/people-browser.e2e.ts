@@ -248,7 +248,7 @@ test("Cancel during the store load posts an empty JSON object, then Load restart
   const calls: { url: string; body: string | null; type: string | undefined }[] = [];
   let state = "loading";
   await page.route("**/api/store", (route) =>
-    route.fulfill({ json: { state, error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 } }),
+    route.fulfill({ json: { state, error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null } }),
   );
   await page.route("**/api/store/cancel", (route) => {
     calls.push({ url: route.request().url(), body: route.request().postData(), type: route.request().headers()["content-type"] });
