@@ -82,6 +82,8 @@ export interface CandidateSummary {
   co_occurrence: number;
   face_count: number;
   best_distance: number;
+  known_companions: number;
+  in_cap_distances: number[];
 }
 
 export async function candidatesOf(base: string, anchor: string): Promise<CandidateSummary[]> {

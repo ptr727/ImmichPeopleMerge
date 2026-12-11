@@ -1,21 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, SMALL } from "./env";
-import { cards, chipState, openBrowser, personAction, personCards, pickAnchor } from "./helpers";
-
-interface Candidate {
-  id: string;
-  kind: string;
-  name: string | null;
-  is_hidden: boolean;
-  face_count: number;
-  best_distance: number;
-  known_companions: number;
-  in_cap_distances: number[];
-}
-
-async function candidatesOf(base: string, anchor: string): Promise<Candidate[]> {
-  return ((await (await fetch(`${base}/api/candidates?anchor=${anchor}`)).json()) as { candidates: Candidate[] }).candidates;
-}
+import { cards, chipState, openBrowser, personAction, personCards, pickAnchor, setSlider, candidatesOf, type CandidateSummary } from "./helpers";
 
 async function searchFor(page: Page, id: string) {
   const search = page.getByLabel("Search");
@@ -33,16 +18,6 @@ async function searchFor(page: Page, id: string) {
 async function findPerson(page: Page, base: string, id: string) {
   await openBrowser(page, base);
   return searchFor(page, id);
-}
-
-async function setSlider(page: Page, fraction: number): Promise<void> {
-  await page.locator("#distance-slider").evaluate((element, f) => {
-    const input = element as HTMLInputElement;
-    const value = (Number(input.min) + (Number(input.max) - Number(input.min)) * f).toFixed(2);
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, fraction);
-  await page.waitForTimeout(200);
 }
 
 const shownIds = (page: Page, limit: number) =>
@@ -201,7 +176,7 @@ test("Matching faces orders by the faces within the slider and follows it", asyn
   await page.getByLabel("Sort").selectOption("matching");
   const expected = async () => {
     const limit = Number(await page.locator("#distance-slider").inputValue());
-    const count = (c: Candidate) => c.in_cap_distances.filter((d) => d <= limit + 1e-9).length;
+    const count = (c: CandidateSummary) => c.in_cap_distances.filter((d) => d <= limit + 1e-9).length;
     return all
       .filter((c) => c.best_distance <= limit + 1e-9)
       .sort((a, b) => count(b) - count(a) || a.best_distance - b.best_distance || a.id.localeCompare(b.id))

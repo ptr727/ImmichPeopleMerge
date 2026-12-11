@@ -1,8 +1,43 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT } from "./env";
-import { cards, openWorkbench, people, pickAnchor, pickAnchors } from "./helpers";
+import { cards, openWorkbench, people, pickAnchor, pickAnchors, setSlider } from "./helpers";
 
 const THUMB = 16;
+
+async function measureSliderLatency(page: Page, candidates: number, label: string) {
+  const timings = await page.evaluate(async () => {
+    const slider = document.querySelector<HTMLInputElement>("#distance-slider");
+    if (slider === null) throw new Error("no slider");
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (setter === undefined) throw new Error("no value setter");
+    const min = Number(slider.min);
+    const max = Number(slider.max);
+    const commit: number[] = [];
+    const frame: number[] = [];
+    for (let step = 0; step < 60; step += 1) {
+      const fraction = step % 2 === 0 ? 0.35 + (step % 7) * 0.05 : 0.9 - (step % 5) * 0.05;
+      const value = (min + (max - min) * fraction).toFixed(2);
+      const before = performance.now();
+      setter.call(slider, value);
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      commit.push(performance.now() - before);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      frame.push(performance.now() - before);
+    }
+    return { commit, frame };
+  });
+  const percentile = (values: number[], p: number) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * p))];
+  const report = {
+    candidates,
+    commitMedian: percentile(timings.commit, 0.5),
+    commitP95: percentile(timings.commit, 0.95),
+    frameMedian: percentile(timings.frame, 0.5),
+    frameP95: percentile(timings.frame, 0.95),
+    frameMax: Math.max(...timings.frame),
+  };
+  console.log(`SLIDER LATENCY ${label === "" ? "" : `${label} `}${JSON.stringify(report)}`);
+  return report;
+}
 
 interface Track {
   left: number;
@@ -211,16 +246,8 @@ test("scrolling under a resting pointer never swaps the inspector", async ({ pag
   await page.waitForTimeout(450);
   const inspector = page.getByTestId("inspector");
   const shown = await inspector.getAttribute("data-candidate");
-  await page.evaluate(() => {
-    const seen = { enter: 0, move: 0 };
-    (window as unknown as { __seen: typeof seen }).__seen = seen;
-    document.addEventListener("pointerenter", () => (seen.enter += 1), true);
-    document.addEventListener("pointermove", () => (seen.move += 1), true);
-  });
   await page.mouse.wheel(0, 500);
   await page.waitForTimeout(700);
-  const seen = await page.evaluate(() => (window as unknown as { __seen: { enter: number; move: number } }).__seen);
-  console.log(`SCROLL UNDER POINTER ${JSON.stringify(seen)}`);
   expect(await inspector.getAttribute("data-candidate")).toBe(shown);
 });
 
@@ -279,14 +306,7 @@ test("a Shift range shrinks back when the focus returns", async ({ page }) => {
 
 test("a focused card the slider hides leaves the inspector and the card keys alone", async ({ page }) => {
   await openWorkbench(page, BASE, await pickAnchor());
-  const setSlider = (fraction: number) =>
-    page.locator("#distance-slider").evaluate((element, f) => {
-      const input = element as HTMLInputElement;
-      const value = (Number(input.min) + (Number(input.max) - Number(input.min)) * f).toFixed(2);
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }, fraction);
-  await setSlider(1);
+  await setSlider(page, 1);
   await page.getByTestId("grid").evaluate((element) => (element.scrollTop = element.scrollHeight));
   await page.waitForTimeout(300);
   const last = page.locator("[data-index]").last();
@@ -299,7 +319,7 @@ test("a focused card the slider hides leaves the inspector and the card keys alo
   page.on("request", (request) => {
     if (request.url().includes("/api/")) requests.push(request.url());
   });
-  await setSlider(0.1);
+  await setSlider(page, 0.1);
   await page.waitForTimeout(300);
   await page.keyboard.press("Space");
   await page.keyboard.press("x");
@@ -346,37 +366,7 @@ test.describe("scale", () => {
     expect(total).toBeGreaterThanOrEqual(10_000);
     await expect(page.getByTestId("candidate-count")).toContainText("candidates");
 
-    const timings = await page.evaluate(async () => {
-      const slider = document.querySelector<HTMLInputElement>("#distance-slider");
-      if (slider === null) throw new Error("no slider");
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-      if (setter === undefined) throw new Error("no value setter");
-      const min = Number(slider.min);
-      const max = Number(slider.max);
-      const commit: number[] = [];
-      const frame: number[] = [];
-      for (let step = 0; step < 60; step += 1) {
-        const fraction = step % 2 === 0 ? 0.35 + (step % 7) * 0.05 : 0.9 - (step % 5) * 0.05;
-        const value = (min + (max - min) * fraction).toFixed(2);
-        const before = performance.now();
-        setter.call(slider, value);
-        slider.dispatchEvent(new Event("input", { bubbles: true }));
-        commit.push(performance.now() - before);
-        await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
-        frame.push(performance.now() - before);
-      }
-      return { commit, frame };
-    });
-    const percentile = (values: number[], p: number) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * p))];
-    const report = {
-      candidates: total,
-      commitMedian: percentile(timings.commit, 0.5),
-      commitP95: percentile(timings.commit, 0.95),
-      frameMedian: percentile(timings.frame, 0.5),
-      frameP95: percentile(timings.frame, 0.95),
-      frameMax: Math.max(...timings.frame),
-    };
-    console.log(`SLIDER LATENCY ${JSON.stringify(report)}`);
+    const report = await measureSliderLatency(page, total, "");
     expect(report.frameP95).toBeLessThan(50);
 
     const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
@@ -411,38 +401,7 @@ test.describe("scale", () => {
     await expect(page.getByTestId("candidate-count")).toContainText("candidates");
     await expect(page.getByTestId("card-sort-value").first()).toContainText("matching");
 
-    const timings = await page.evaluate(async () => {
-      const slider = document.querySelector<HTMLInputElement>("#distance-slider");
-      if (slider === null) throw new Error("no slider");
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-      if (setter === undefined) throw new Error("no value setter");
-      const min = Number(slider.min);
-      const max = Number(slider.max);
-      const commit: number[] = [];
-      const frame: number[] = [];
-      for (let step = 0; step < 60; step += 1) {
-        const fraction = step % 2 === 0 ? 0.35 + (step % 7) * 0.05 : 0.9 - (step % 5) * 0.05;
-        const value = (min + (max - min) * fraction).toFixed(2);
-        const before = performance.now();
-        setter.call(slider, value);
-        slider.dispatchEvent(new Event("input", { bubbles: true }));
-        commit.push(performance.now() - before);
-        await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
-        frame.push(performance.now() - before);
-      }
-      return { commit, frame };
-    });
-    const percentile = (values: number[], p: number) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * p))];
-    const report = {
-      candidates: total,
-      commitMedian: percentile(timings.commit, 0.5),
-      commitP95: percentile(timings.commit, 0.95),
-      frameMedian: percentile(timings.frame, 0.5),
-      frameP95: percentile(timings.frame, 0.95),
-      frameMax: Math.max(...timings.frame),
-    };
-    console.log(`SLIDER LATENCY matching sort ${JSON.stringify(report)}`);
+    const report = await measureSliderLatency(page, total, "matching sort");
     expect(report.frameP95).toBeLessThan(50);
-
   });
 });
