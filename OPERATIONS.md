@@ -157,7 +157,7 @@ Each untrusted input below names the check it gets where it enters, or says it g
   FastAPI and Pydantic check each parameter and body against its declared type and bounds.
   A person, face, or asset id in a request is looked up in the face store before it is used.
   An unknown one answers 404, or is skipped as gone in a merge, and is never sent to Immich.
-  A person or face id that reaches an Immich route path or a query against Immich's database passes `check_uuid()` first.
+  A request's person or face id passes `check_uuid()` before it reaches an Immich route path or a query against Immich's database.
   A merge run id is read only as a decimal number.
   `/img/asset` proxies only assets the face store holds, and the frontend route serves only files inside the static directory.
   A settings change is validated by the `Settings` model before it is written.
