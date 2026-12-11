@@ -19,7 +19,7 @@ The tool has no login of its own, so run it only on a trusted network, behind a 
 
 It runs beside Immich, in Immich's own compose project, and needs three things from it.
 
-- A read-only Postgres role with `SELECT` on `face_search`, `asset_face`, `person`, `asset`, `asset_edit`, and `system_metadata`.
+- A read-only Postgres role with `SELECT` on `face_search`, `asset_face`, `person`, `asset`, and `asset_edit`.
 - An Immich API key with `user.read`, `person.read`, `face.read`, `asset.read`, `asset.view`, and `person.merge`, plus `face.update` to assign loose faces and `asset.download` to zoom to full size.
 - `./config` and `./cache` directories owned by uid 1000, since the container runs as uid 1000 on a read-only root filesystem.
 

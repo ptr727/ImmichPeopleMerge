@@ -266,7 +266,7 @@ One container, one process.
 | --- | --- | --- |
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
-| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. The schema check and `postgres_source` both read through the read-only session it opens. |
 | `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Each id it puts in a path is checked where it enters. `merge` checks a merge's ids as UUIDs, and an asset route serves only a face store asset. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
@@ -388,13 +388,14 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
 ### Database Reads (read-only)
 
 The required schema in `immich_schema` is verified against Immich 3.4.2.
+It lists exactly the columns the queries read, and a test derives that list from the queries.
+The schema check opens its session through the same read-only helper as the face source.
 
 - `face_search("faceId", embedding)`
-- `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "sourceType", "deletedAt", "isVisible", "ownerId")`
-- `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden", "thumbnailPath")`
-- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height, "isEdited")`
+- `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "deletedAt", "isVisible", "ownerId")`
+- `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden")`
+- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height)`
 - `asset_edit("assetId", action, parameters)`
-- `system_metadata(key, value)`, which the schema check requires, though no query reads it.
 
 Every table above is identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column.
 `asset_edit` was compared on 2026-12-10 and the others on 2026-12-06.
@@ -611,7 +612,7 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
   CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
   GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
   GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
-  GRANT SELECT ON face_search, asset_face, person, asset, asset_edit, system_metadata TO peoplemerge_ro;
+  GRANT SELECT ON face_search, asset_face, person, asset, asset_edit TO peoplemerge_ro;
   ```
 
 - **Two keys with separate powers.**
