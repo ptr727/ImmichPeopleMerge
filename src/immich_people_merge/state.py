@@ -36,6 +36,47 @@ MIGRATIONS: list[str] = [
     ALTER TABLE merge_journal ADD COLUMN finished_at TEXT;
     ALTER TABLE merge_journal ADD COLUMN results_json TEXT;
     """,
+    # The Orientation tab's suspect queue, its edit change journal, and its face detection requests.
+    # A run of any kind is a merge_journal row, and every row written before this migration is a merge.
+    """
+    ALTER TABLE merge_journal ADD COLUMN kind TEXT NOT NULL DEFAULT 'merge';
+    CREATE TABLE orientation_suspects (
+        asset_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        pair_asset_id TEXT,
+        proposed_turn INTEGER CHECK (proposed_turn IN (90, 180, 270)),
+        confidence REAL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'dismissed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE asset_edit_changes (
+        id INTEGER PRIMARY KEY,
+        run_id INTEGER REFERENCES merge_journal (id),
+        created_at TEXT,
+        asset_id TEXT NOT NULL,
+        mode TEXT,
+        before_json TEXT,
+        after_json TEXT,
+        baseline_sha256 TEXT,
+        ready_at TEXT,
+        face_ids_json TEXT,
+        outcome TEXT,
+        detail TEXT,
+        undo_of INTEGER REFERENCES asset_edit_changes (id)
+    );
+    CREATE INDEX asset_edit_changes_asset_id ON asset_edit_changes (asset_id, id);
+    CREATE TABLE immich_job_requests (
+        id INTEGER PRIMARY KEY,
+        created_at TEXT,
+        name TEXT,
+        asset_ids_json TEXT,
+        mode TEXT,
+        immich_version TEXT,
+        outcome TEXT,
+        detail TEXT
+    );
+    """,
 ]
 
 

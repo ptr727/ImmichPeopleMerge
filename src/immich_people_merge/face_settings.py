@@ -1,7 +1,6 @@
 """Face Settings explorer: Immich's face options, what they mean, and the gated single-field write."""
 
 import copy
-import hashlib
 import json
 import math
 import threading
@@ -10,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
+from immich_people_merge.fingerprint import fingerprint
 from immich_people_merge.immich_client import ImmichError, has_permission
 from immich_people_merge.state import record_config_change, set_config_change_outcome
 
@@ -251,11 +251,6 @@ def diff(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, object
         for key in sorted(old.keys() | new.keys())
         if old.get(key) != new.get(key)
     ]
-
-
-def fingerprint(document: dict[str, Any]) -> str:
-    """A stable hash of a document, so a confirmation can prove nothing changed since its preview."""
-    return hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def coerce(spec: SettingSpec, value: object) -> object:

@@ -281,8 +281,9 @@ One container, one process.
 | --- | --- | --- |
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
-| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. The schema check and `postgres_source` both read through the read-only session it opens. |
-| `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Each id it puts in a path is checked where it enters. `merge` checks a merge's ids as UUIDs, and an asset route serves only a face store asset or an asset in the orientation queue. |
+| `fingerprint` | exists | The stable hash a write's confirmation compares: the settings write's over the config read, and the Orientation tab's over an asset's edit list (section 14) |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. The Orientation tab's image and edit reads live there too, scoped the same way. The schema check and `postgres_source` both read through the read-only session it opens. |
+| `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. It also holds the Orientation tab's calls: an asset's edits read, replaced, and cleared, the face detection request, and smart search. Each id it puts in a path is checked where it enters. `merge` checks a merge's ids as UUIDs, and an asset route serves only a face store asset or an asset in the orientation queue. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today). The matrix is indexed by face id, with per-face asset id, person id, and box alongside. A `FaceSource` protocol has a `FixtureSource` for tests and the Postgres source below, so most tests need no database. The store adopts a float32 C-contiguous matrix as it is, with spare rows after the used ones. New faces are appended into the spare rows, and vanished faces are swap-removed. The last used row moves into the gap across every per-row array. |
@@ -346,7 +347,7 @@ Migration 3 adds `kind` to `merge_journal` and the Orientation tab's three table
 
 | Table | Columns |
 | --- | --- |
-| `merge_journal` | `id`, `created_at`, `anchor_person_id`, `payload_json`, `outcome`, `mode`, `finished_at`, `results_json` |
+| `merge_journal` | `id`, `created_at`, `anchor_person_id`, `payload_json`, `outcome`, `mode`, `finished_at`, `results_json`, `kind` |
 | `immich_config_changes` | `id`, `created_at`, `path`, `before_json`, `after_json`, `outcome` |
 | `settings_audit` | `id`, `created_at`, `before_json`, `after_json` |
 
@@ -428,8 +429,8 @@ The schema check opens its session through the same read-only helper as the face
 - `asset_edit("assetId", action, parameters)`, and for the Orientation tab also `sequence`
 
 Every table above is identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column.
-The Orientation tab's added columns are not yet compared, and P10 compares them at 3.4.2 and `v4.0.0-rc.1`, the 4.0 tag the tab was read at.
 `asset_edit` was compared on 2026-12-10 and the others on 2026-12-06.
+The Orientation tab's added columns are identical in 3.4.2 and `v4.0.0-rc.1`, the 4.0 tag the tab was read at, compared column by column on 2026-12-11.
 The recognition distance shown as a marker on the slider comes from `GET /admin/config` through `/api/face-settings`, not from the database.
 
 Faces are read with the filter Immich applies to its own person face counts, so the tool's counts match Immich's pages.
@@ -684,7 +685,7 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
   `asset.edit.get` reads an asset's edits, and `asset.edit.create` writes them.
   `asset.edit.delete` removes an asset's only edit, which a turn back to 0 or an undo can need.
   A key without `asset.edit.get`, `asset.edit.create`, or `asset.edit.delete` makes every apply a dry run, and the tab says so.
-  `job.create`, with `asset.update`, sends the face detection request, and a key without them gets the link to Immich instead.
+  `job.create` sends the face detection request, and a key without it gets the link to Immich instead.
 - **Admin key permissions:**
   The key must belong to an admin, since every admin config route and `GET /queues` require one.
   `adminConfig.read` shows live settings.
@@ -1446,7 +1447,8 @@ Read in the server source at v3.4.2 and `v4.0.0-rc.1`, the same at both unless s
   It refuses an empty list with 400, so clearing every edit is `DELETE /assets/{id}/edits` (`asset.edit.delete`), which answers 204.
   The actions are `crop` (`{x, y, width, height}`), `rotate` (`{angle}`, one of 0, 90, 180, 270), and `mirror` (`{axis}`, `horizontal` or `vertical`).
   A crop must come first, and an action may appear once, except two mirrors on different axes.
-  All three routes are owner-only, so a partner's or a shared asset is refused.
+  The two writes are owner-only, so a partner's or a shared asset is refused.
+  The GET checks read access, so it also answers for a partner's or an album-shared asset.
   A write is refused with 400 for a video, a live photo, a panorama, a GIF, an SVG, or an asset without recorded dimensions.
   A trashed asset is not refused, so the tool never offers one.
   The rotate angle is applied clockwise by the image library Immich uses, which no Immich document states, so Tier 2 confirms it (#6).
@@ -1457,7 +1459,8 @@ Read in the server source at v3.4.2 and `v4.0.0-rc.1`, the same at both unless s
   A rotate edit never touches faces.
   Boxes detected before it stay in the unedited preview's space, and faces the detector missed on the sideways image stay missing.
 - **Detecting faces again** is `POST /assets/jobs` with `{assetIds, name: "refresh-faces"}`.
-  It needs `job.create`, and `asset.update` on each asset, and answers 204.
+  It needs `job.create`, and Immich refuses the whole request unless the key's owner owns every asset.
+  That check is ownership alone, never the key's `asset.update` permission, and the request answers 204.
   Detection runs on the edited preview where one exists, else on the unedited one.
   It keeps an existing face, and its person, only where a new box overlaps it with an IoU above 0.5.
   Every other machine-learning face on the asset is deleted with its person assignment.
@@ -1561,7 +1564,7 @@ A crop edit comes first and is in the unedited image's pixels, so it is unaffect
 An angle that comes out at 0 removes the rotate edit, and removing an asset's only edit is a `DELETE`.
 Every other edit is sent back with Immich's own values, as the GET returned them.
 The review also carries each asset's edit fingerprint.
-It is `face_settings.fingerprint`, moved to a module both features share, over the edit list in `sequence` order.
+It is the hash the settings write compares, which the `fingerprint` module holds for both features, over the edit list in `sequence` order.
 Each edit enters it as `action` and `parameters` only, so the database read and Immich's answer give the same fingerprint.
 The apply computes it again from Immich's answer.
 Each card links to the photo in Immich, and the tab shows how many suspects each source and status holds.
@@ -1665,7 +1668,7 @@ The server sends it only for fixed assets whose current change is ready, and ref
 It also refuses with 409 while a merge or orientation run is active, since the detection deletes faces a merge may be moving.
 A live request is refused with 403 on an untested Immich version, read at each request, and a dry run is still allowed.
 It is a dry run where `dry_run` is true.
-A live request is refused with 403 where the key lacks `job.create` or `asset.update`, and each asset offers its link to Immich instead.
+A live request is refused with 403 where the key lacks `job.create`, and each asset offers its link to Immich instead.
 The asset's menu in Immich holds the same action.
 Where Immich does not report the key's permissions, a live request is refused with 403 until that is resolved, as a live merge is.
 The request takes the run manager's slot while it sends its chunks, so no run starts until every chunk has an outcome.
