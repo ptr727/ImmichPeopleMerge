@@ -3,7 +3,7 @@ import { assetUrl, faceUrl, immichLink } from "./api";
 import { WarnIcon } from "./icons";
 import { useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
-import { fitRect, matchingCount } from "./logic";
+import { fitRect, matchingCount, uprightFaces } from "./logic";
 import { candidateLabel, plural } from "./merge";
 import type { AssetFaces, Candidate, Person, PersonFaces } from "./types";
 
@@ -49,22 +49,26 @@ interface PhotoProps {
   candidate: Candidate;
   anchorId: string;
   faces: AssetFaces | null;
+  failed: boolean;
   onOpen: () => void;
 }
 
 // The frame has a fixed ratio, so the photo loading never moves what is below it.
-function SourcePhoto({ candidate, anchorId, faces, onOpen }: PhotoProps) {
+function SourcePhoto({ candidate, anchorId, faces, failed, onOpen }: PhotoProps) {
   const [frame, setFrame] = useState<HTMLDivElement | null>(null);
   const size = useSize(frame);
-  const reference = faces?.faces[0];
+  const upright = faces ? uprightFaces(faces) : null;
+  const reference = upright?.[0];
   const shown = reference ? fitRect(size.width, size.height, reference.image_width, reference.image_height) : null;
+  const assetId = candidate.best_face.asset_id;
+  const src = faces ? assetUrl(assetId, faces) : failed ? assetUrl(assetId) : null;
   return (
     <div>
       <div ref={setFrame} className="relative aspect-3/2 w-full overflow-hidden rounded-md bg-black ring-1 ring-line" data-testid="photo-frame">
-        <img src={assetUrl(candidate.best_face.asset_id)} alt="Source photo" className="h-full w-full object-contain" draggable={false} />
-        {faces && reference && shown && (
+        {src !== null && <img src={src} alt="Source photo" className="h-full w-full object-contain" draggable={false} />}
+        {upright && reference && shown && (
           <div className="absolute inset-0" data-testid="photo-boxes">
-            <FaceOverlay faces={faces.faces} targetId={candidate.best_face.id} anchorId={anchorId} shown={shown} frame={size} />
+            <FaceOverlay faces={upright} targetId={candidate.best_face.id} anchorId={anchorId} shown={shown} frame={size} />
           </div>
         )}
         <button
@@ -137,7 +141,7 @@ export default function Inspector({ candidate, anchor, anchorId, externalUrl, ma
       </section>
       <section aria-label="Source photo">
         <Label>Source photo</Label>
-        <SourcePhoto candidate={candidate} anchorId={anchorId} faces={asset.data} onOpen={onOpenLightbox} />
+        <SourcePhoto candidate={candidate} anchorId={anchorId} faces={asset.data} failed={asset.error !== null} onOpen={onOpenLightbox} />
         <p className="mt-1.5 text-xs text-muted">
           {dateFormat.format(new Date(candidate.photo_date))}, {candidate.face_count} {candidate.face_count === 1 ? "face" : "faces"}
           {candidate.is_hidden ? ", hidden in Immich" : ""}

@@ -111,6 +111,7 @@ class AssetFaces:
     asset_id: str
     photo_date: datetime
     faces: tuple[AssetFace, ...]
+    edit: AssetEdit | None
 
 
 @dataclass(frozen=True)
@@ -618,7 +619,7 @@ class Workbench:
             )
 
     def asset_faces(self, asset_id: str) -> AssetFaces:
-        """Every face on an asset with its person, including loose faces."""
+        """Every face on an asset with its person, including loose faces, and the asset's rotate edit."""
         with self._lock:
             store, _ = self._ready()
             asset_row = self._asset_index.get(asset_id)
@@ -640,7 +641,9 @@ class Workbench:
                         is_hidden=person.is_hidden if person else False,
                     )
                 )
-            return AssetFaces(asset_id, store.assets[asset_row].local_datetime, tuple(faces))
+            return AssetFaces(
+                asset_id, store.assets[asset_row].local_datetime, tuple(faces), store.asset_edits.get(asset_id)
+            )
 
     def _lookup_or_raise(self) -> _Lookup:
         lookup = self._lookup

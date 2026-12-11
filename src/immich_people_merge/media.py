@@ -49,6 +49,11 @@ class CropPlan:
         return f"r{CROP_RULES_VERSION}-{'e' if self.edited else 'u'}{self.angle}"
 
 
+def edit_angle(edit: AssetEdit | None) -> int:
+    """The asset's clockwise rotate edit in degrees, 0 for no edit or for an angle that is not a quarter turn."""
+    return edit.angle if edit is not None and edit.angle in _CLOCKWISE else 0
+
+
 def plan_crop(image_size: tuple[int, int], edit: AssetEdit | None) -> CropPlan:
     """Decide which space a stored box is in from its stored image size and the asset's rotate edit.
 
@@ -58,17 +63,18 @@ def plan_crop(image_size: tuple[int, int], edit: AssetEdit | None) -> CropPlan:
     stored field tells the two spaces apart for a 180 degree edit, so such a box is taken as unedited, as Immich
     itself assumes.
     """
-    if edit is None or edit.angle not in _CLOCKWISE:
+    angle = edit_angle(edit)
+    if edit is None or angle == 0:
         return CropPlan(edited=False, angle=0)
     width, height = image_size
     if (
-        edit.angle in (90, 270)
+        angle in (90, 270)
         and width != height
         and edit.width != edit.height
         and (width > height) == (edit.width > edit.height)
     ):
-        return CropPlan(edited=True, angle=edit.angle)
-    return CropPlan(edited=False, angle=edit.angle)
+        return CropPlan(edited=True, angle=angle)
+    return CropPlan(edited=False, angle=angle)
 
 
 def check_image_size(face_id: str, width: int, height: int) -> None:

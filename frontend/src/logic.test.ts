@@ -25,12 +25,14 @@ import {
   matchingCount,
   cardRows,
   toggled,
+  uprightBox,
+  uprightFaces,
   withIds,
   withoutIds,
   zoomTransform,
   type Filters,
 } from "./logic";
-import type { Candidate, FaceSetting, FaceSettingsDocument } from "./types";
+import type { AssetFaces, Box, Candidate, FaceSetting, FaceSettingsDocument } from "./types";
 
 function candidate(id: string, distance: number, extra: Partial<Candidate> = {}): Candidate {
   return {
@@ -205,6 +207,49 @@ describe("photo geometry", () => {
   it("scales a box by the rendered size over the image size", () => {
     const shown = fitRect(400, 400, 4000, 2000);
     expect(boxRect([1000, 500, 2000, 1500], 4000, 2000, shown)).toEqual({ x: 100, y: 150, w: 100, h: 100 });
+  });
+
+  const box: Box = [40, 30, 120, 90];
+  const turned: [number, Box, number, number][] = [
+    [90, [210, 40, 270, 120], 300, 400],
+    [180, [280, 210, 360, 270], 400, 300],
+    [270, [30, 280, 90, 360], 300, 400],
+  ];
+
+  it("keeps a box as it is on an asset with no rotate edit", () => {
+    expect(uprightBox(box, 400, 300, 0, false)).toEqual({ box, width: 400, height: 300 });
+  });
+
+  it.each(turned)("turns a box from before a %i degree edit clockwise into the edited preview", (angle, edited, width, height) => {
+    expect(uprightBox(box, 400, 300, angle, false)).toEqual({ box: edited, width, height });
+  });
+
+  it.each(turned)("keeps a box detected after a %i degree edit, already in the edited preview, as it is", (angle, edited, width, height) => {
+    expect(uprightBox(edited, width, height, angle, true)).toEqual({ box: edited, width, height });
+  });
+
+  it("turns a box back where it started after four quarter turns", () => {
+    let sized = { box, width: 400, height: 300 };
+    for (let turn = 0; turn < 4; turn += 1) sized = uprightBox(sized.box, sized.width, sized.height, 90, false);
+    expect(sized).toEqual({ box, width: 400, height: 300 });
+  });
+
+  it("puts every face of a rotate-edited asset in the edited preview, from either box space", () => {
+    const face = { person_id: null, name: null, is_hidden: false };
+    const asset: AssetFaces = {
+      asset_id: "asset",
+      photo_date: "2020-01-01T00:00:00",
+      edited: true,
+      edit_angle: 90,
+      faces: [
+        { ...face, id: "before", box, image_width: 400, image_height: 300, box_edited: false },
+        { ...face, id: "after", box: [210, 40, 270, 120], image_width: 300, image_height: 400, box_edited: true },
+      ],
+    };
+    expect(uprightFaces(asset).map(({ id, box, image_width, image_height }) => ({ id, box, image_width, image_height }))).toEqual([
+      { id: "before", box: [210, 40, 270, 120], image_width: 300, image_height: 400 },
+      { id: "after", box: [210, 40, 270, 120], image_width: 300, image_height: 400 },
+    ]);
   });
 
   it("centres the zoomed face in the viewport when the photo has room", () => {

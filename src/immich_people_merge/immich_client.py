@@ -132,9 +132,11 @@ class ImmichClient:
             return ImageBytes(content, response.headers.get("content-type", "application/octet-stream"))
 
     @contextmanager
-    def stream_asset_image(self, asset_id: str, size: str) -> Generator[tuple[str, Iterator[bytes]]]:
-        """Yield the content type and the body chunks of an asset image without holding the whole image."""
-        with self._open_image(asset_id, size) as response:
+    def stream_asset_image(
+        self, asset_id: str, size: str, edited: bool = False
+    ) -> Generator[tuple[str, Iterator[bytes]]]:
+        """Yield the content type and the body chunks of an asset image, the edited one when `edited`, unheld."""
+        with self._open_image(asset_id, size, edited) as response:
             yield response.headers.get("content-type", "application/octet-stream"), response.iter_bytes()
 
     def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
