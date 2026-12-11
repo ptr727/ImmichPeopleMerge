@@ -278,7 +278,7 @@ One container, one process.
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today). The matrix is indexed by face id, with per-face asset id, person id, and box alongside. A `FaceSource` protocol has a `FixtureSource` for tests and the Postgres source below, so most tests need no database. The store adopts a float32 C-contiguous matrix as it is, with spare rows after the used ones. New faces are appended into the spare rows, and vanished faces are swap-removed. The last used row moves into the gap across every per-row array. |
 | `postgres_source` | exists | `PostgresSource(url, owner)`, where the owner is a UUID or a resolver that runs inside the load, the production `FaceSource`. It holds the binary `COPY` reader and the preallocated matrix the faces land in, and it runs the queries in `immich_schema` over a read-only session. |
 | `candidates` | exists | The candidate engine (below) |
-| `merge` | exists | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
+| `merge` | exists | `MergeExecutor` protocol, which `ImmichClient` satisfies for a live run and `DryRunExecutor` for a dry one. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
 
@@ -984,7 +984,7 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    An untested version refuses rather than forcing a dry run.
    So a request meant to merge never quietly becomes a simulation the user has to notice.
    A run that is already a dry run, by setting or by key, is not refused on any version.
-   A dry run uses `DryRunExecutor`, which answers success for every id and calls nothing, and a live run uses `ApiExecutor`.
+   A dry run uses `DryRunExecutor`, which answers success for every id and calls nothing, and a live run uses the `ImmichClient` directly.
    The run records its mode, `live` or `dry_run`, in the journal and in its state.
 3. **The request is classified before any write.**
    Assignments are re-read, and each requested id is checked against them.
@@ -1163,7 +1163,7 @@ It is torn down after the run.
 - The suite is `pytest -m tier2` over `tests/tier2`.
   It is skipped unless the driver's environment is set, so an ordinary `pytest` run never needs Docker.
   The `database_url` and `api_key` fixtures in `tests/tier2/conftest.py` carry `PEOPLEMERGE_TEST_DATABASE_URL` and the tool's key.
-  The suite builds `PostgresSource` with the admin's user id as the owner, and runs its real merge and loose-face assignment through `MergeManager` and `ApiExecutor`.
+  The suite builds `PostgresSource` with the admin's user id as the owner, and runs its real merge and loose-face assignment through `MergeManager` and `ImmichClient`.
   After the merge, a `Workbench` refresh shows the merged people gone and their faces on the anchor.
   The driver also runs the database-gated tests of the ordinary suite against the stack, since they read `PEOPLEMERGE_TEST_DATABASE_URL`.
 - The ranking test searches from each named person at the default cap of 0.6 and measures how many of the identity's other people it finds.

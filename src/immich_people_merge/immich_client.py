@@ -171,6 +171,13 @@ class ImmichClient:
             raise ImmichError(f"Immich returned an unexpected body for {path}")
         return cast("dict[str, Any]", result)
 
+    def _list(self, path: str) -> list[dict[str, Any]]:
+        """GET a body that must be a list, keeping only its object entries."""
+        result = self._request("GET", path)
+        if not isinstance(result, list):
+            raise ImmichError(f"Immich returned an unexpected body for {path}")
+        return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
+
     def _get(self, path: str) -> dict[str, Any]:
         return self._object("GET", path)
 
@@ -213,14 +220,11 @@ class ImmichClient:
     def admin_config_fields(self) -> list[dict[str, Any]] | None:
         """Return each field's value sources and editability, or None where Immich has no such route (3.x)."""
         try:
-            result = self._request("GET", "/api/admin/config/fields")
+            return self._list("/api/admin/config/fields")
         except ImmichError as error:
             if error.status == 404:
                 return None
             raise
-        if not isinstance(result, list):
-            raise ImmichError("Immich returned an unexpected body for /api/admin/config/fields")
-        return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
 
     def update_admin_config(self, config: dict[str, Any]) -> dict[str, Any]:
         """Replace the admin config; Immich takes only the full object."""
@@ -236,10 +240,7 @@ class ImmichClient:
 
     def queues(self) -> list[dict[str, Any]]:
         """Return each queue's name and statistics; needs queue.read on an admin's key."""
-        result = self._request("GET", "/api/queues")
-        if not isinstance(result, list):
-            raise ImmichError("Immich returned an unexpected body for /api/queues")
-        return [cast("dict[str, Any]", item) for item in cast("list[object]", result) if isinstance(item, dict)]
+        return self._list("/api/queues")
 
 
 def _raise_for_status(response: httpx.Response, path: str, *, read: bool = False) -> None:

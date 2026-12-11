@@ -8,7 +8,6 @@ Every write is preceded by a journal row and followed by a re-read of Immich's a
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -37,51 +36,19 @@ class MergeRefused(Exception):  # noqa: N818 - the name is the API's vocabulary 
 
 
 class MergeExecutor(Protocol):
-    """The two writes a merge makes."""
+    """The two writes a merge makes; `ImmichClient` is the live one."""
 
     def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
         """Merge every id after the first into the first and answer each id."""
         ...
 
-    def reassign_face(self, person_id: str, face_id: str) -> None:
-        """Put one face on a person."""
+    def reassign_face(self, person_id: str, face_id: str) -> object:
+        """Put one face on a person; the answer is not read."""
         ...
 
     def close(self) -> None:
         """Release resources."""
         ...
-
-
-class MergeClient(Protocol):
-    """The Immich client surface `ApiExecutor` needs."""
-
-    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
-        """Merge every id after the first into the first."""
-        ...
-
-    def reassign_face(self, person_id: str, face_id: str) -> dict[str, Any]:
-        """Put one face on a person."""
-        ...
-
-    def close(self) -> None:
-        """Release resources."""
-        ...
-
-
-class ApiExecutor:
-    """Sends the writes to Immich."""
-
-    def __init__(self, client: MergeClient) -> None:
-        self._client = client
-
-    def merge_people(self, ids: list[str]) -> list[BulkIdResult]:
-        return self._client.merge_people(ids)
-
-    def reassign_face(self, person_id: str, face_id: str) -> None:
-        self._client.reassign_face(person_id, face_id)
-
-    def close(self) -> None:
-        self._client.close()
 
 
 class DryRunExecutor:
@@ -111,22 +78,39 @@ def _chunk_count(people: int, chunk_size: int) -> int:
     return -(-people // chunk_size)
 
 
-def _initial_results(people: int, faces: int, chunk_size: int, not_attempted: list[dict[str, str]]) -> dict[str, Any]:
-    """The results of a run that has sent nothing yet."""
+def _results_document(
+    totals: tuple[int, int],
+    done: dict[str, int],
+    chunk: dict[str, int],
+    merged: list[dict[str, str]],
+    failed: list[dict[str, str]],
+    not_attempted: list[dict[str, str]],
+    error: str | None,
+) -> dict[str, Any]:
+    """The part of the state document that the journal also stores, which has no in-flight ids."""
     return {
-        "totals": {"people": people, "faces": faces},
-        "done": {"people_merged": 0, "faces_assigned": 0},
-        "chunk": {"index": 0, "count": _chunk_count(people, chunk_size)},
-        "merged": [],
-        "failed": [],
+        "totals": {"people": totals[0], "faces": totals[1]},
+        "done": done,
+        "chunk": chunk,
+        "merged": merged,
+        "failed": failed,
         "not_attempted": not_attempted,
-        "error": None,
-        "in_flight": [],
+        "error": error,
     }
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+def _initial_results(people: int, faces: int, chunk_size: int, not_attempted: list[dict[str, str]]) -> dict[str, Any]:
+    """The results of a run that has sent nothing yet."""
+    document = _results_document(
+        (people, faces),
+        {"people_merged": 0, "faces_assigned": 0},
+        {"index": 0, "count": _chunk_count(people, chunk_size)},
+        [],
+        [],
+        not_attempted,
+        None,
+    )
+    return {**document, "in_flight": []}
 
 
 class MergeRun:
@@ -191,15 +175,15 @@ class MergeRun:
     def results(self) -> dict[str, Any]:
         """The part of the state document that the journal also stores."""
         with self._lock:
-            return {
-                "totals": {"people": len(self._people), "faces": len(self._faces)},
-                "done": dict(self._done),
-                "chunk": dict(self._chunk),
-                "merged": list(self._merged),
-                "failed": list(self._failed),
-                "not_attempted": list(self._not_attempted),
-                "error": self._error,
-            }
+            return _results_document(
+                (len(self._people), len(self._faces)),
+                dict(self._done),
+                dict(self._chunk),
+                list(self._merged),
+                list(self._failed),
+                list(self._not_attempted),
+                self._error,
+            )
 
     def snapshot(self) -> dict[str, Any]:
         """The state document."""
@@ -278,7 +262,7 @@ class MergeRun:
         try:
             finished = state.finish_merge(self._config_dir, self.journal_id, outcome, self.results())
         except Exception as error:  # the journal is the record, so a failure to write it is reported in the document
-            finished = _now()
+            finished = state.now()
             with self._lock:
                 self._error = f"The journal could not be written: {error}"[:500]
         with self._lock:
@@ -539,7 +523,7 @@ class MergeManager:
                 elif known.person_id is not None:
                     skipped.append({"id": item, "kind": "face", "reason": ASSIGNED_SINCE})
             anchor_person = view.people[anchor]
-            started = _now()
+            started = state.now()
             payload: dict[str, Any] = {
                 "time": started,
                 "anchor_id": anchor,
@@ -626,9 +610,7 @@ class MergeManager:
 
 def _people_summary(people: Sequence[MergePerson]) -> list[dict[str, Any]]:
     """The name and feature face of each person in a run, which a report reads once the person has merged away."""
-    return [
-        {"id": person.id, "name": person.name or None, "feature_face_id": person.feature_face_id} for person in people
-    ]
+    return [state.person_summary(person.id, person.name, person.feature_face_id) for person in people]
 
 
 def _journal_document(row: dict[str, Any], people: list[dict[str, Any]] | None) -> dict[str, Any]:
