@@ -1,0 +1,140 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearJsonCache } from "./hooks";
+import Lightbox from "./Lightbox";
+import type { AssetFace, AssetFaces, Box, Candidate } from "./types";
+
+let stageSize = { width: 0, height: 0 };
+
+class SizedObserver {
+  private readonly callback: ResizeObserverCallback;
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+  }
+  observe(): void {
+    this.callback([{ contentRect: stageSize } as ResizeObserverEntry], this as unknown as ResizeObserver);
+  }
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+function serve(asset: AssetFaces | null): void {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() =>
+      Promise.resolve(
+        asset === null
+          ? { ok: false, status: 500, json: () => Promise.resolve({ detail: "Down" }) }
+          : { ok: true, status: 200, json: () => Promise.resolve(structuredClone(asset)) },
+      ),
+    ),
+  );
+}
+
+function candidate(assetId: string): Candidate {
+  return {
+    kind: "face",
+    id: "before",
+    person_id: null,
+    name: null,
+    is_hidden: false,
+    face_count: 1,
+    best_distance: 0.2,
+    best_face: { id: "before", asset_id: assetId, box: [0, 0, 1, 1] },
+    anchor_face_id: "anchor-face",
+    in_cap_count: 1,
+    photo_date: "2020-01-01T00:00:00",
+    co_occurrence: 0,
+    in_cap_distances: [0.2],
+    known_companions: 0,
+  };
+}
+
+function show(assetId: string): void {
+  render(
+    <Lightbox
+      candidate={candidate(assetId)}
+      position={1}
+      total={1}
+      zoomed={false}
+      selected={false}
+      anchorId="anchor"
+      onToggleZoom={vi.fn()}
+      onToggleSelect={vi.fn()}
+      onStep={vi.fn()}
+      onClose={vi.fn()}
+    />,
+  );
+}
+
+const face = (id: string, box: Box, width: number, height: number, boxEdited: boolean): AssetFace => ({
+  id,
+  box,
+  image_width: width,
+  image_height: height,
+  person_id: null,
+  name: null,
+  is_hidden: false,
+  box_edited: boxEdited,
+});
+
+function boxes(): Record<string, [number, number, number, number]> {
+  return Object.fromEntries(
+    screen.getAllByTestId("face-box").map((node) => [
+      node.dataset.faceId,
+      [node.style.left, node.style.top, node.style.width, node.style.height].map((value) => parseFloat(value)),
+    ]),
+  );
+}
+
+beforeEach(() => vi.stubGlobal("ResizeObserver", SizedObserver));
+
+afterEach(() => {
+  cleanup();
+  clearJsonCache();
+  vi.unstubAllGlobals();
+});
+
+const before: Box = [40, 30, 120, 90];
+const edits: [number, Box, number, number][] = [
+  [90, [210, 40, 270, 120], 300, 400],
+  [180, [280, 210, 360, 270], 400, 300],
+  [270, [30, 280, 90, 360], 300, 400],
+];
+
+describe("Lightbox on a rotate-edited asset", () => {
+  it.each(edits)("shows the edited preview of a %i degree edit with boxes from both spaces on the face", async (angle, after, width, height) => {
+    stageSize = { width, height };
+    serve({
+      asset_id: `asset-${angle}`,
+      photo_date: "2020-01-01T00:00:00",
+      edited: true,
+      edit_angle: angle,
+      faces: [face("before", before, 400, 300, false), face("after", after, width, height, true)],
+    });
+    show(`asset-${angle}`);
+    await waitFor(() => expect(screen.getAllByTestId("face-box")).toHaveLength(2));
+    const photo = screen.getByTestId("lightbox-photo");
+    expect(photo.getAttribute("src")).toBe(`/img/asset/asset-${angle}?size=preview&edited=true&a=${angle}`);
+    expect([parseFloat(photo.style.width), parseFloat(photo.style.height)]).toEqual([width, height]);
+    const [x1, y1, x2, y2] = after;
+    const expected = [x1, y1, x2 - x1, y2 - y1];
+    expect(boxes()).toEqual({ before: expected, after: expected });
+  });
+
+  it("shows the unedited preview with the stored box on an asset with no edit", async () => {
+    stageSize = { width: 400, height: 300 };
+    serve({ asset_id: "plain", photo_date: "2020-01-01T00:00:00", edited: false, edit_angle: 0, faces: [face("before", before, 400, 300, false)] });
+    show("plain");
+    await waitFor(() => expect(screen.getAllByTestId("face-box")).toHaveLength(1));
+    expect(screen.getByTestId("lightbox-photo").getAttribute("src")).toBe("/img/asset/plain?size=preview");
+    expect(boxes()).toEqual({ before: [40, 30, 80, 60] });
+  });
+
+  it("falls back to the unedited preview when the asset's faces cannot be read", async () => {
+    serve(null);
+    show("down");
+    await waitFor(() => expect(screen.getByTestId("lightbox-photo").getAttribute("src")).toBe("/img/asset/down?size=preview"));
+    expect(screen.queryAllByTestId("face-box")).toHaveLength(0);
+  });
+});

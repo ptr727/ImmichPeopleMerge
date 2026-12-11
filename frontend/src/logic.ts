@@ -1,4 +1,5 @@
-import type { Candidate, FaceSettingsDocument } from "./types";
+import { assetUrl } from "./api";
+import type { AssetFace, AssetFaces, Box, Candidate, FaceSettingsDocument } from "./types";
 
 export const BAND_WIDTH = 0.05;
 export const IMMICH_DEFAULT_DISTANCE = 0.5;
@@ -303,6 +304,39 @@ export function fitRect(frameWidth: number, frameHeight: number, imageWidth: num
   const w = imageWidth * scale;
   const h = imageHeight * scale;
   return { x: (frameWidth - w) / 2, y: (frameHeight - h) / 2, w, h };
+}
+
+export interface SizedBox {
+  box: Box;
+  width: number;
+  height: number;
+}
+
+export function uprightBox(box: Box, width: number, height: number, angle: number, boxEdited: boolean): SizedBox {
+  const [x1, y1, x2, y2] = box;
+  if (boxEdited) return { box, width, height };
+  switch (angle) {
+    case 90:
+      return { box: [height - y2, x1, height - y1, x2], width: height, height: width };
+    case 180:
+      return { box: [width - x2, height - y2, width - x1, height - y1], width, height };
+    case 270:
+      return { box: [y1, width - x2, y2, width - x1], width: height, height: width };
+    default:
+      return { box, width, height };
+  }
+}
+
+export function uprightFaces(asset: AssetFaces): AssetFace[] {
+  return asset.faces.map((face) => {
+    const upright = uprightBox(face.box, face.image_width, face.image_height, asset.edit_angle, face.box_edited);
+    return { ...face, box: upright.box, image_width: upright.width, image_height: upright.height };
+  });
+}
+
+export function verifyPhoto(assetId: string, asset: AssetFaces | null, failed: boolean): { src: string | null; faces: AssetFace[] | null } {
+  if (asset !== null) return { src: assetUrl(assetId, asset), faces: uprightFaces(asset) };
+  return { src: failed ? assetUrl(assetId) : null, faces: null };
 }
 
 // Maps a stored box, in the original image's pixels, to a rectangle over the rendered image.

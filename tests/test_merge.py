@@ -16,9 +16,11 @@ import pytest
 from fastapi.testclient import TestClient
 from stub_immich import StubImmich
 from support import KEY, URL, library_stub, make_app
+from synthetic import Corpus
 
+from immich_people_merge import state
 from immich_people_merge.immich_client import ImmichClient, ImmichError
-from immich_people_merge.merge import ApiExecutor, DryRunExecutor, MergeRun, _unmerged
+from immich_people_merge.merge import DryRunExecutor, MergeRun, _initial_results, _unmerged
 from immich_people_merge.state import (
     finish_merge,
     get_merge,
@@ -27,7 +29,6 @@ from immich_people_merge.state import (
     save_merge_results,
     start_merge,
 )
-from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import MergeFace, MergePerson, Workbench
 
 Doc = dict[str, Any]
@@ -727,10 +728,10 @@ def test_executors() -> None:
     dry.close()
 
 
-def test_api_executor_sends_both_writes_through_the_client(corpus: Corpus) -> None:
+def test_the_client_sends_both_writes_as_the_executor(corpus: Corpus) -> None:
     stub = library_stub(corpus)
     client = ImmichClient(URL, KEY, transport=stub.transport())
-    executor = ApiExecutor(client)
+    executor = client
     anchor, source = corpus.assignments.people[0].id, corpus.assignments.people[1].id
     assert [(r.id, r.success) for r in executor.merge_people([anchor, source])] == [(anchor, True), (source, True)]
     face = next(f for f in corpus.faces.face_ids if corpus.assignments.face_person.get(f) is None)
@@ -808,18 +809,17 @@ def test_a_journal_write_failure_at_the_start_releases_the_executor(
     assert len(closed) == 3
 
 
-class DroppingExecutor(ApiExecutor):
-    """An executor whose answers omit the last id, as a malformed answer would."""
-
-    def merge_people(self, ids: list[str]) -> list:  # type: ignore[type-arg]
-        return super().merge_people(ids)[:-1]
+def drop_last_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the client's merge answer omit the last id, as a malformed answer would."""
+    real = ImmichClient.merge_people
+    monkeypatch.setattr(ImmichClient, "merge_people", lambda self, ids: real(self, ids)[:-1])
 
 
 def test_an_id_missing_from_immichs_answer_is_failed(
     tmp_path: Path, corpus: Corpus, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     live = Live(tmp_path, corpus)
-    monkeypatch.setattr("immich_people_merge.api.ApiExecutor", DroppingExecutor)
+    drop_last_answer(monkeypatch)
     document = live.run(live.sources[:3])
     assert document["failed"] == [{"id": live.sources[2], "kind": "person", "error": "missing from Immich's answer"}]
     assert document["outcome"] == "partial"
@@ -1002,3 +1002,33 @@ def test_loose_faces_without_person_merge_run_as_a_dry_run(tmp_path: Path, corpu
     assert (document["mode"], document["outcome"]) == ("dry_run", "simulated")
     assert live.writes() == []
     assert live.face_owners(live.loose[:2]) == {None}
+
+
+def test_initial_results_and_a_runs_results_differ_only_by_the_in_flight_key(tmp_path: Path, corpus: Corpus) -> None:
+    initial = _initial_results(3, 2, 2, [{"id": "x", "kind": "person", "reason": "gone"}])
+    assert list(initial) == [
+        "totals",
+        "done",
+        "chunk",
+        "merged",
+        "failed",
+        "not_attempted",
+        "error",
+        "in_flight",
+    ]
+    assert initial["chunk"] == {"index": 0, "count": 2}
+    assert initial["in_flight"] == []
+    live = Live(tmp_path, corpus)
+    document = live.run(live.sources[:2])
+    stored = state.get_merge(tmp_path / "cfg", document["journal_id"])
+    assert stored is not None
+    assert list(stored["results"]) == list(initial)[:-1]
+    assert {key: value for key, value in document.items() if key in initial} == {**stored["results"], "in_flight": []}
+
+
+def test_an_unreadable_key_refuses_a_live_run_with_a_bad_gateway(live: Live) -> None:
+    live.stub.unreachable = True
+    response = live.start(live.sources[:2])
+    assert response.status_code == 502
+    assert response.json()["detail"].startswith("Reading the API key's permissions: ")
+    assert list_merges(live.tmp_path / "cfg") == []

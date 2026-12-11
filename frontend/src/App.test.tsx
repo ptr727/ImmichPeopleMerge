@@ -67,7 +67,7 @@ describe("Status page", () => {
     expect(screen.getByText("Live merges are refused on this Immich version.")).toBeTruthy();
     const notes = screen.getAllByText(/Immich 9\.9\.9 is outside the range this release was tested on/);
     expect(notes.length).toBe(1);
-    expect(notes[0].textContent).toContain("Turn on Dry run in Settings to simulate merges");
+    expect(notes[0].textContent).toContain("Set dry_run to true in config/settings.json to simulate merges");
   });
 
   it("keeps the dry-run badge and the version note when dry run is on and the version is untested", async () => {
@@ -82,7 +82,7 @@ describe("Status page", () => {
     await waitFor(() => expect(screen.getByText(/Immich 9\.9\.9 is outside the range this release was tested on/)).toBeTruthy());
     expect(screen.getByText(/so live merging is refused\. Set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true/)).toBeTruthy();
     expect(screen.queryByText("Merge refused")).toBeNull();
-    expect(screen.getByText(/Dry run is on in Settings/)).toBeTruthy();
+    expect(screen.getByText(/dry_run is true in config\/settings\.json/)).toBeTruthy();
   });
 
   it("names a refused full-access key and an unreadable version", async () => {
@@ -166,7 +166,7 @@ describe("Routing", () => {
           json: () =>
             Promise.resolve(
               url === "/api/store"
-                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 }
+                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null }
                 : light,
             ),
         }),
@@ -180,7 +180,7 @@ describe("Routing", () => {
 
   it("follows a popstate that changes the page", async () => {
     window.location.hash = "#/status";
-    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
+    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null };
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) =>

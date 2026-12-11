@@ -194,6 +194,11 @@ Ideas worth borrowing are the audit log and backup discipline of Face Workbench,
   Every develop image, including the `X.Y.Z-g<sha>` prerelease tags, and every smoke-test image is amd64 only.
   The shared build workflow chooses the platforms.
   The build stages are a Node frontend stage and a Python builder stage on the build platform, then a slim final stage.
+- **The Dockerfile sets the toolchain versions.**
+  Dependabot's Docker updates rewrite only the Dockerfile, so its uv version, Python image, and Node major are the ones that count.
+  `frontend/e2e/run.sh` repeats the uv version and the Python image, and the pull request workflow repeats the Node major.
+  `.python-version`, the `requires-python` floor, and the workflows' `python-versions` repeat the Python minor, the line the tests run on.
+  `tests/test_image_build.py` fails when a copy disagrees with the Dockerfile.
 - **Settings and state live in `/config`.**
   `settings.json` holds the tool's settings and is applied live.
   `state.db` (SQLite) holds the journal and audit tables.
@@ -266,17 +271,19 @@ One container, one process.
 | --- | --- | --- |
 | `config` | exists | Environment and secret files, `Settings` model, and `SettingsStore` with live reload |
 | `state` | exists | SQLite `state.db` creation and schema-versioned migrations |
-| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. |
+| `immich_schema` | exists | The only module containing SQL. Names every table and column read, checks on request that each exists, and reports counts. It also holds the face, count, assignment, people, and person-faces queries that `postgres_source` runs, all scoped to one owner. The schema check and `postgres_source` both read through the read-only session it opens. |
 | `immich_client` | exists | REST client: server version and features, current user, key permissions, admin config, user preferences, and queues, plus `merge_people`, `reassign_face`, and `asset_image` with a streaming variant. Each id it puts in a path is checked where it enters. `merge` checks a merge's ids as UUIDs, and an asset route serves only a face store asset. |
 | `api` | exists | FastAPI routes: `/healthz`, `/api/status`, `/api/settings`, the `/api/face-settings` routes, the workbench routes, the merge routes, and the `/img` routes (HTTP API below), then the built frontend |
 | `face_settings` | exists | The Face Settings explorer (section 6): the covered settings and their text, the document the page shows, and the gated one-field write |
 | `face_store` | exists | Embeddings in memory as one L2-normalized float32 matrix (N x D, with D taken from the data and 512 in Immich today). The matrix is indexed by face id, with per-face asset id, person id, and box alongside. A `FaceSource` protocol has a `FixtureSource` for tests and the Postgres source below, so most tests need no database. The store adopts a float32 C-contiguous matrix as it is, with spare rows after the used ones. New faces are appended into the spare rows, and vanished faces are swap-removed. The last used row moves into the gap across every per-row array. |
 | `postgres_source` | exists | `PostgresSource(url, owner)`, where the owner is a UUID or a resolver that runs inside the load, the production `FaceSource`. It holds the binary `COPY` reader and the preallocated matrix the faces land in, and it runs the queries in `immich_schema` over a read-only session. |
 | `candidates` | exists | The candidate engine (below) |
-| `merge` | exists | `MergeExecutor` protocol with `ApiExecutor` and `DryRunExecutor`. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
+| `merge` | exists | `MergeExecutor` protocol, which `ImmichClient` satisfies for a live run and `DryRunExecutor` for a dry one. It also holds `MergeManager` (validation, classification, one run at a time) and `MergeRun` (the journal-first run on a background thread, chunking, verification, and stop) |
 | `workbench` | exists | The face store, its source, and the candidate engine behind one lock. It holds the load state and the reads the API serializes: people, a person's faces, an asset's faces, and candidate search. Every re-read of assignments also brings the face set up to date. |
 | `media` | exists | Face crops cut from Immich previews and the disk cache that holds them |
-| `synthetic_images` | exists | Procedurally drawn photos for the synthetic corpus, used by the stub Immich |
+
+The synthetic corpus generator and its photo renderer are test code, in `tests/synthetic.py` and `tests/synthetic_images.py`.
+They sit outside the package, so the image never holds them.
 
 The frontend lives in `frontend/` and holds the workbench, people browser, inspector, lightbox, merge dialog, and the Status and Settings pages.
 
@@ -306,6 +313,7 @@ The file form is the documented one.
 
 `settings.json` holds the tool's own settings, validated by pydantic.
 It is created with defaults when absent and written atomically.
+The UI edits only `allow_immich_config_writes`. Every other field, `dry_run` and `default_distance_cap` included, is set by a hand edit, and no environment variable sets any of them.
 It is applied live, with no restart, whether changed from the UI or by a hand edit detected through the file's mtime.
 An unreadable file keeps the last good settings.
 
@@ -388,13 +396,14 @@ The coupling to Immich is kept small and in two files, so a new Immich version i
 ### Database Reads (read-only)
 
 The required schema in `immich_schema` is verified against Immich 3.4.2.
+It lists exactly the columns the queries read, and a test derives that list from the queries.
+The schema check opens its session through the same read-only helper as the face source.
 
 - `face_search("faceId", embedding)`
-- `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "sourceType", "deletedAt", "isVisible", "ownerId")`
-- `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden", "thumbnailPath")`
-- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height, "isEdited")`
+- `asset_face(id, "assetId", "personGroupId", "boundingBoxX1/Y1/X2/Y2", "imageWidth", "imageHeight", "deletedAt", "isVisible", "ownerId")`
+- `person("ownerId", "personGroupId", name, "faceAssetId", "isHidden")`
+- `asset(id, "ownerId", "localDateTime", "deletedAt", visibility, width, height)`
 - `asset_edit("assetId", action, parameters)`
-- `system_metadata(key, value)`, which the schema check requires, though no query reads it.
 
 Every table above is identical in 3.4.2 and `v4.0.0-rc.0`, compared column by column.
 `asset_edit` was compared on 2026-12-10 and the others on 2026-12-06.
@@ -430,9 +439,11 @@ A failed user lookup is never unconfigured, since Immich may simply be starting.
 A face is in the store only if it also has a `face_search` row, which an inner join enforces.
 A face with no embedding, such as one whose source is EXIF, is not in the store.
 The status counts on the Status page stay Immich's own counts, so they can exceed the number of faces the store holds.
+The loading panel's estimate is therefore not the Status page's face count but the load's own: the owner's store face count that the load reads.
 
 Embeddings load once at startup through a binary `COPY` of `embedding::real[]`.
 `PostgresSource` sets the session read-only and counts the store faces first.
+It reports that count to the workbench before reading any row, and `/api/store` carries it as `expected_faces` while the load runs.
 It allocates one float32 matrix of `count + max(1024, count // 100)` rows, and the extra rows are spare capacity.
 The reader parses the array's binary wire format and copies each embedding into its row with numpy, never one Python float per value.
 Every embedding must have the same dimension, or the load fails naming the two dimensions found.
@@ -541,8 +552,14 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A square photo, or an asset with no recorded size, is taken as pre-edit too.
   The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
   Only rotate edits are read, so a box detected after a crop edit is cut from the uncropped preview, off the face, tracked in #85.
-  The verify views show the unedited preview, so a box detected after an edit lands off the face there.
-  Showing them upright on a rotate-edited asset is tracked in #84.
+  The verify views, the inspector and the lightbox, follow the same rules, so they show a rotate-edited photo upright.
+  A box lands off its face there in each case above that cuts a crop wrong.
+  `GET /api/assets/{id}/faces` names the asset's angle and each box's space, which the server decides by the crop's own rules.
+  The views then show the edited preview (`edited=true`) of a rotate-edited asset.
+  A box from before the edit is turned clockwise by the edit's angle to lie on that preview.
+  A box detected after the edit is drawn as it is.
+  The edited preview also carries any crop or mirror edit, which is not read.
+  So on an asset with one beside its rotate edit, the views can draw any of its boxes off the face, tracked in #85.
   These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
 - The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
   It sits in a size-bounded disk cache under `/cache/faces`.
@@ -558,7 +575,11 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A hit refreshes an entry's mtime.
   A second request for a face makes no Immich call.
   A face id not in the store answers 404.
-- `GET /img/asset/{assetId}?size=preview|fullsize` is a streamed proxy.
+- `GET /img/asset/{assetId}?size=preview|fullsize&edited=` is a streamed proxy.
+  `edited` defaults to false and asks Immich for the unedited image, and true asks for the image with the asset's edits applied.
+  The frontend's asset URL also carries the edit's angle as `a`, which the server ignores.
+  It makes a changed angle a new URL, since the proxy lets the browser cache an image for a day.
+  A crop or mirror edit changed later keeps the URL, so the browser can show the earlier preview for that day.
   The browser never talks to Immich, so the API key stays on the server.
   An asset not in the store answers 404, so the browser cannot make the server fetch an arbitrary asset.
   Only `image/jpeg`, `image/png`, `image/webp`, `image/avif`, and `image/gif` are relayed, and any other type answers 502.
@@ -574,21 +595,21 @@ Immich failures on the `/img` routes answer 502 with the failure text.
 
 | Route | Answer |
 | --- | --- |
-| `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, `error`, or `cancelled`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation |
+| `GET /api/store` | The workbench state (`unconfigured`, `loading`, `ready`, `error`, or `cancelled`), its error, and the counts: faces, people, named people, loose faces, dimension, and assignment generation. While loading, `expected_faces` is the number of faces the load reads, once the source has counted them, and `null` before that and outside `loading` |
 | `POST /api/store/cancel` | Body `{}`, a JSON object with no fields, so a cross-site form post is refused with 422. Sets a flag that the load thread checks between its steps (faces, assignments, the store, publishing). It returns the document, which still reads `loading` until the thread notices. A load that saw the flag publishes nothing and the state becomes `cancelled`. Outside `loading` it answers 409. |
 | `POST /api/refresh` | Body `{}`, the same empty JSON object as the cancel request, so a cross-site form post is refused with 422. Re-reads assignments and returns the same document. In the `error` and `cancelled` states it restarts the background load instead and returns the document, which then reads `loading`. In `loading` and `unconfigured` it answers 503. |
 | `GET /api/people?q=&limit=&offset=&named=&hidden=&min_faces=&sort=` | `{total, people}` for people with at least one face, where `total` counts the filtered set and `people` is the page. `q` matches a name substring or an id prefix. `limit` is 1 to 500 with a default of 50, and `offset` is 0 or more. `named` is `named`, `unnamed`, or `all` (default). `hidden` is a bool that defaults to true and means hidden people are included. `min_faces` is 1 or more. `sort=name` (the default) puts named people first by name and then unnamed by face count. `sort=faces` is face count descending with ties by name. Any other value answers 422. Each person has `id`, `name`, `is_hidden`, `face_count`, and `thumbnail_face_id`, which is the feature face when Immich has one, else the first face. |
 | `GET /api/people/{id}` | One person of the same shape |
 | `GET /api/people/{id}/faces?near=&limit=` | `{person_id, total, faces}`, each face with `id`, `asset_id`, `box`, `image_width`, `image_height`, and `photo_date`. Faces are ordered by distance in time from `near`, else by date ascending. |
 | `GET /api/candidates?anchor=&cap=` | The engine's result for the anchor. `cap` defaults to `default_distance_cap` and an explicit one outside 0 to 1 answers 422. The document holds `anchor_id`, `cap`, `method`, `anchor_faces`, `candidate_faces`, `survivors`, `seconds`, `assignment_generation`, and `candidates`. Each is as in the candidate engine's output with ISO 8601 dates, including `in_cap_distances` and `known_companions`. |
-| `GET /api/assets/{id}/faces` | Every face on the asset with its box, image size, person id, name, and hidden flag |
+| `GET /api/assets/{id}/faces` | `{asset_id, photo_date, edited, edit_angle, faces}`. `edit_angle` is the asset's clockwise rotate edit, 0 for none. `edited` says the verify views show the edited preview, which they do for any rotate edit. Each face has its box, image size, person id, name, hidden flag, and `box_edited`, true for a box in the edited preview's space (Images) |
 | `POST /api/merge` | Starts a merge run (Merge Flow). The body is the JSON model `{anchor_id, person_ids, face_ids}`, and the answer is 202 with the run's state document. 422 for an invalid request and 404 when the anchor is gone. 403 when a live request meets a key whose permissions Immich does not report, or an untested Immich version (Compatibility Rules item 6). 403 too when one with faces meets a key lacking `face.update`. 409 while a run is active, and 503 until the store is ready. 502 when a live request finds the key or `IMMICH_URL` unset, or reading the key's permissions fails. |
 | `GET /api/merge/current` | The running run's state document, else 404 |
 | `GET /api/merge/{run_id}` | A run's state document, from memory for a run started since the process began and else from the journal. 404 for an unknown id. |
 | `POST /api/merge/{run_id}/stop` | Body `{}`. Asks the run to stop after its current chunk or face group and answers the state document, which a finished run answers unchanged. 404 for an unknown id. |
 | `GET /api/merges?limit=` | Journal rows newest first as state documents, `limit` 1 to 500 with a default of 50, with no payload |
 | `GET /img/face/{faceId}?s=` | The face crop. `s` is 160 or 320 and any other value answers 422. |
-| `GET /img/asset/{assetId}?size=` | The asset proxy. `size` is `preview` or `fullsize`. |
+| `GET /img/asset/{assetId}?size=&edited=` | The asset proxy. `size` is `preview` or `fullsize`, and `edited` is a bool that defaults to false. |
 
 The merge body and the empty bodies of cancel, refresh, and stop are pydantic models.
 A request whose content type is not JSON is refused with 422 before anything runs.
@@ -611,7 +632,7 @@ Production wiring uses `PostgresSource` once a database URL, an Immich URL, and 
   CREATE ROLE peoplemerge_ro LOGIN PASSWORD '<password>';
   GRANT CONNECT ON DATABASE immich TO peoplemerge_ro;
   GRANT USAGE ON SCHEMA public TO peoplemerge_ro;
-  GRANT SELECT ON face_search, asset_face, person, asset, asset_edit, system_metadata TO peoplemerge_ro;
+  GRANT SELECT ON face_search, asset_face, person, asset, asset_edit TO peoplemerge_ro;
   ```
 
 - **Two keys with separate powers.**
@@ -878,6 +899,8 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
   Leaving a card cancels a pending dwell and keeps what is shown, so moving to the inspector changes nothing.
   Focus changes clear the preview.
   The source photo's boxes are placed by the rendered size over `image_width` and `image_height`, and EXIF is not applied.
+  On a rotate-edited asset the photo is the edited preview and each box is first mapped into it (Images).
+  The photo waits for the asset's faces, which say which preview to show, and falls back to the unedited one when they fail to load.
   Each box's name label takes the first free spot of: above the box, below it, above right-aligned, below right-aligned, inside its top-left corner.
   All spots are kept inside the photo.
   Labels are placed in the order target face, anchor faces, then left to right.
@@ -890,13 +913,14 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
   The `M` key does the same and does nothing with nothing selected.
   Both open the confirmation (see "Merge Flow").
 - **Store states:** `unconfigured` names the reason the server gives.
-  `loading` shows `Busy` ("Indexing faces") with the face count from the status document and the elapsed time.
+  `loading` shows `Busy` ("Indexing faces") with the store's `expected_faces` and the elapsed time, or "every face" until the load has counted them.
   `error` shows the message with a retry that posts `/api/refresh`, which restarts the load and re-reads every face.
   Cancel on the loading panel posts `/api/store/cancel` and waits, as "Cancelling...", until the store reports `cancelled`.
   `cancelled` shows "Loading was cancelled" with a "Load" button that posts `/api/refresh` and so restarts the load.
   A refresh request in flight shows `Busy` whose Cancel aborts the fetch.
   A failed retry shows its own error inside the panel.
-  The server reports no counts while loading, so there is no true progress to show, which is why there is no progress bar.
+  The server reports how many faces the load reads, but not how many it has read so far.
+  So there is no true progress to show, and no progress bar.
 - **Themes:** the `dark` class on the root follows `settings.theme`, and every page paints with semantic color tokens.
 
 ### People Browser
@@ -929,7 +953,7 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    - the anchor's thumbnail, name, and face count.
    - what will be sent, as "N people (F faces) and L loose faces", counting only the selected cards in view.
    - the mode, announced from `/api/status` before the run exists, since the server decides it at the start.
-     In dry run it says why ("Dry run is on in Settings" or "The API key lacks person.merge") and the button reads "Simulate merge".
+     In dry run it says why ("dry_run is true in config/settings.json" or "The API key lacks person.merge") and the button reads "Simulate merge".
      Live, the button reads "Merge N people and L faces".
      With dry run off and the key's permissions unreadable or no key set, no mode is announced, since the permissions are unknown.
      The dialog shows "Merging is off" with how to proceed, and the disabled button reads "Merge".
@@ -960,7 +984,7 @@ Out of view selected cards count as selected, so they are cleared before Esc lea
    An untested version refuses rather than forcing a dry run.
    So a request meant to merge never quietly becomes a simulation the user has to notice.
    A run that is already a dry run, by setting or by key, is not refused on any version.
-   A dry run uses `DryRunExecutor`, which answers success for every id and calls nothing, and a live run uses `ApiExecutor`.
+   A dry run uses `DryRunExecutor`, which answers success for every id and calls nothing, and a live run uses the `ImmichClient` directly.
    The run records its mode, `live` or `dry_run`, in the journal and in its state.
 3. **The request is classified before any write.**
    Assignments are re-read, and each requested id is checked against them.
@@ -1073,7 +1097,7 @@ No test ever writes to a real library.
 
 ### Tier 1: Synthetic Corpus, in Git
 
-A deterministic generator, seeded, committed as code.
+A deterministic generator, seeded, committed as code in `tests/synthetic.py`, with the photos drawn by `tests/synthetic_images.py`.
 Its output is generated at test time rather than committed.
 
 - **Embeddings:** identities placed on the unit sphere with several appearance modes each, split into over-fragmented "people" at controlled distances.
@@ -1139,7 +1163,7 @@ It is torn down after the run.
 - The suite is `pytest -m tier2` over `tests/tier2`.
   It is skipped unless the driver's environment is set, so an ordinary `pytest` run never needs Docker.
   The `database_url` and `api_key` fixtures in `tests/tier2/conftest.py` carry `PEOPLEMERGE_TEST_DATABASE_URL` and the tool's key.
-  The suite builds `PostgresSource` with the admin's user id as the owner, and runs its real merge and loose-face assignment through `MergeManager` and `ApiExecutor`.
+  The suite builds `PostgresSource` with the admin's user id as the owner, and runs its real merge and loose-face assignment through `MergeManager` and `ImmichClient`.
   After the merge, a `Workbench` refresh shows the merged people gone and their faces on the anchor.
   The driver also runs the database-gated tests of the ordinary suite against the stack, since they read `PEOPLEMERGE_TEST_DATABASE_URL`.
 - The ranking test searches from each named person at the default cap of 0.6 and measures how many of the identity's other people it finds.

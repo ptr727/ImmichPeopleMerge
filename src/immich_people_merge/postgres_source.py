@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import numpy as np
-import psycopg
 from numpy.typing import NDArray
 
 from immich_people_merge.face_store import (
@@ -32,6 +31,7 @@ from immich_people_merge.immich_schema import (
     PEOPLE_SQL,
     PERSON_FACES_SQL,
     ROTATE_EDITS_SQL,
+    connect_read_only,
 )
 
 COPY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
@@ -308,22 +308,18 @@ class PostgresSource:
             self._sleep(min(OWNER_LOOKUP_SLICE, remaining))
             checkpoint()
 
-    def _connect(self) -> psycopg.Connection:
-        conn = psycopg.connect(self._url, connect_timeout=5)
-        # One snapshot for every statement of a load, and no write can run in the session.
-        conn.read_only = True
-        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
-        conn.execute("SET TIME ZONE 'UTC'")
-        return conn
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        """Every store face, in a matrix with spare rows after them. `expect` gets the owner's store face count."""
+        return self._read_faces(self._owner_id(checkpoint), checkpoint, expect)
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        """Every store face, in a matrix with spare rows after them."""
-        return self._read_faces(self._owner_id(checkpoint), checkpoint)
-
-    def _read_faces(self, owner: str, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        with self._connect() as conn:
+    def _read_faces(
+        self, owner: str, checkpoint: Callable[[], None], expect: Callable[[int], None] | None
+    ) -> FaceSnapshot:
+        with connect_read_only(self._url) as conn:
             row = conn.execute(FACES_COUNT_SQL, (owner,)).fetchone()
             count = int(row[0]) if row else 0
+            if expect is not None:
+                expect(count)
             with conn.cursor() as cur, cur.copy(FACES_COPY_SQL, (owner,)) as copy:
                 return read_faces(copy, count + spare_capacity(count), checkpoint)
 
@@ -331,7 +327,11 @@ class PostgresSource:
         """The named faces that are still store faces, with no spare rows."""
         ids = list(face_ids)
         owner = self._owner_id(lambda: None)
-        with self._connect() as conn, conn.cursor() as cur, cur.copy(FACES_BY_ID_COPY_SQL, (owner, ids)) as copy:
+        with (
+            connect_read_only(self._url) as conn,
+            conn.cursor() as cur,
+            cur.copy(FACES_BY_ID_COPY_SQL, (owner, ids)) as copy,
+        ):
             return read_faces(copy, len(ids), lambda: None)
 
     def load_person_faces(self, person_ids: Sequence[str]) -> dict[str, list[str]]:
@@ -342,7 +342,7 @@ class PostgresSource:
         ids = list(person_ids)
         owner = self._owner_id(lambda: None)
         faces: dict[str, list[str]] = {person_id: [] for person_id in ids}
-        with self._connect() as conn:
+        with connect_read_only(self._url) as conn:
             for group, face in conn.execute(PERSON_FACES_SQL, (owner, ids)).fetchall():
                 faces[str(group)].append(str(face))
         return faces
@@ -350,7 +350,7 @@ class PostgresSource:
     def load_assignments(self) -> AssignmentSnapshot:
         """The owner's people, the person of every store face, None for a loose one, and the rotate-edited assets."""
         owner = self._owner_id(lambda: None)
-        with self._connect() as conn:
+        with connect_read_only(self._url) as conn:
             people = [
                 PersonRecord(str(group), name or None, bool(hidden), None if feature is None else str(feature))
                 for group, name, hidden, feature in conn.execute(PEOPLE_SQL, (owner,)).fetchall()

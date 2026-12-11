@@ -701,11 +701,7 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
                 <div className="max-w-md space-y-2">
                   <h2 className="text-lg font-semibold">No candidates within {data.cap.toFixed(2)}</h2>
                   <p className="text-sm text-muted">
-                    Raise <code className="rounded bg-raised px-1">default_distance_cap</code> in{" "}
-                    <a href="#/settings" className="text-accent underline">
-                      Settings
-                    </a>{" "}
-                    to search further out.
+                    Raise <code className="rounded bg-raised px-1">default_distance_cap</code> in config/settings.json to search further out.
                   </p>
                 </div>
               </div>
@@ -901,7 +897,6 @@ export default function Workbench({ status }: { status: Status | null }) {
       <StorePanel
         store={store.data}
         fetchError={store.error}
-        expectedFaces={status?.database.counts.faces ?? null}
         refreshing={store.refreshing}
         cancelling={store.cancelling}
         onRetry={store.refresh}

@@ -95,8 +95,11 @@ class AssignmentSnapshot:
 class FaceSource(Protocol):
     """Where a store gets its data: Postgres in production, in-memory snapshots in tests."""
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        """Load every face. `checkpoint` is called every few thousand rows and raises to stop the load."""
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
+        """Load every face. `checkpoint` is called every few thousand rows and raises to stop the load.
+
+        `expect`, where given, is called before the rows are read with the number of faces the load is about to read.
+        """
         ...
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
@@ -135,9 +138,12 @@ class FixtureSource:
         self.spare_rows = spare_rows
         self.outside_store: Mapping[str, str] = outside_store or {}
 
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def load_faces(self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None) -> FaceSnapshot:
         checkpoint()
-        return self._select(list(self.assignments.face_person), self.spare_rows)
+        wanted = list(self.assignments.face_person)
+        if expect is not None:
+            expect(len(wanted))
+        return self._select(wanted, self.spare_rows)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         return self._select(list(face_ids), 0)

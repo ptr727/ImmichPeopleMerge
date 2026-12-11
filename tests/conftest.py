@@ -1,6 +1,5 @@
 import pytest
-
-from immich_people_merge import synthetic
+import synthetic
 
 
 @pytest.fixture(scope="session")

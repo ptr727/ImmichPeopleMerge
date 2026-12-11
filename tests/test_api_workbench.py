@@ -11,15 +11,15 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from stub_immich import STUB_USER_ID, StubImmich
+from stub_immich import STUB_USER_ID, HeldSource, StubImmich
 from support import KEY, URL, library_stub, make_app
+from synthetic import Corpus
+from synthetic_images import identity_look
 
 from immich_people_merge.api import Dependencies
 from immich_people_merge.candidates import CandidateEngine
-from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FaceSource, FaceStore, FixtureSource
+from immich_people_merge.face_store import AssetEdit, AssignmentSnapshot, FaceSnapshot, FaceStore, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
-from immich_people_merge.synthetic import Corpus
-from immich_people_merge.synthetic_images import identity_look
 from immich_people_merge.workbench import Searched, Workbench
 
 
@@ -44,7 +44,9 @@ def test_store_status_and_counts(tmp_path: Path, corpus: Corpus) -> None:
         "loose_faces",
         "dimension",
         "assignment_generation",
+        "expected_faces",
     }
+    assert body["expected_faces"] is None
 
 
 ROUTES = [
@@ -73,11 +75,13 @@ def test_refresh_after_a_failed_load_restarts_it(tmp_path: Path, corpus: Corpus)
     state = {"fail": True}
 
     class Flaky:
-        def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
+        def load_faces(
+            self, checkpoint: Callable[[], None], expect: Callable[[int], None] | None = None
+        ) -> FaceSnapshot:
             if state["fail"]:
                 state["fail"] = False
                 raise RuntimeError("database is gone")
-            return source.load_faces(checkpoint)
+            return source.load_faces(checkpoint, expect)
 
         def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
             return source.load_faces_by_id(face_ids)
@@ -241,9 +245,46 @@ def test_asset_faces(tmp_path: Path, corpus: Corpus) -> None:
     ids = {face["id"] for face in body["faces"]}
     assert faces.face_ids[0] in ids
     face = next(item for item in body["faces"] if item["id"] == faces.face_ids[0])
-    assert set(face) == {"id", "box", "image_width", "image_height", "person_id", "name", "is_hidden"}
+    assert set(face) == {"id", "box", "image_width", "image_height", "person_id", "name", "is_hidden", "box_edited"}
     assert face["person_id"] == corpus.assignments.face_person[faces.face_ids[0]]
+    assert (body["edited"], body["edit_angle"], face["box_edited"]) == (False, 0, False)
     assert client.get("/api/assets/nope/faces").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("angle", "swapped", "box_edited"),
+    [(90, True, False), (90, False, True), (180, False, False), (270, True, False), (270, False, True)],
+)
+def test_asset_faces_names_the_rotate_edit_and_the_space_of_each_box(
+    tmp_path: Path, corpus: Corpus, angle: int, swapped: bool, box_edited: bool
+) -> None:
+    stub = library_stub(corpus)
+    client, workbench = make_app(tmp_path, stub)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    width, height = (int(value) for value in corpus.faces.image_sizes[0])
+    assert width != height
+    assert stub.library is not None
+    stub.library.asset_edits[asset] = AssetEdit(angle, *((height, width) if swapped else (width, height)))
+    workbench.refresh()
+    body = client.get(f"/api/assets/{asset}/faces").json()
+    assert (body["edited"], body["edit_angle"]) == (True, angle)
+    assert {face["box_edited"] for face in body["faces"]} == {box_edited}
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_asset_proxy_relays_the_edited_preview_only_when_asked(tmp_path: Path, corpus: Corpus, edited: bool) -> None:
+    stub = library_stub(corpus)
+    client, _ = make_app(tmp_path, stub)
+    asset = corpus.faces.assets[int(corpus.faces.face_asset[0])].id
+    assert stub.library is not None
+    stub.library.asset_edits[asset] = AssetEdit(90, 1, 2)
+    unedited = decode(client.get(f"/img/asset/{asset}").content)
+    response = client.get(f"/img/asset/{asset}", params={"edited": edited} if edited else {})
+    assert response.status_code == 200
+    calls = [dict(request.url.params) for request in stub.requests if request.url.path.endswith("/thumbnail")]
+    assert calls[-1] == {"size": "preview", "edited": "true" if edited else "false"}
+    width, height = unedited.size
+    assert decode(response.content).size == ((height, width) if edited else (width, height))
 
 
 def decode(content: bytes) -> Image.Image:
@@ -731,29 +772,24 @@ def test_people_filters_combine_with_the_query_and_the_total(tmp_path: Path, cor
     assert body["total"] >= len(body["people"])
 
 
-class GatedSource:
-    """Holds the face load until released."""
-
-    def __init__(self, inner: FaceSource, release: threading.Event) -> None:
-        self.inner, self.release = inner, release
-
-    def load_faces(self, checkpoint: Callable[[], None]) -> FaceSnapshot:
-        self.release.wait(5)
-        return self.inner.load_faces(checkpoint)
-
-    def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
-        return self.inner.load_faces_by_id(face_ids)
-
-    def load_person_faces(self, person_ids: Sequence[str]) -> Mapping[str, Sequence[str]]:
-        return self.inner.load_person_faces(person_ids)
-
-    def load_assignments(self) -> AssignmentSnapshot:
-        return self.inner.load_assignments()
+def test_store_reports_the_count_the_load_reads_while_loading(tmp_path: Path, corpus: Corpus) -> None:
+    release = threading.Event()
+    source = HeldSource(FixtureSource(corpus.faces, corpus.assignments), release, after_count=True)
+    bench = Workbench(source)
+    client, _ = make_app(tmp_path, library_stub(corpus), bench)
+    bench.start()
+    assert source.counted.wait(10)
+    body = client.get("/api/store").json()
+    assert (body["state"], body["expected_faces"]) == ("loading", len(corpus.assignments.face_person))
+    release.set()
+    assert bench.wait(10)
+    body = client.get("/api/store").json()
+    assert (body["state"], body["expected_faces"]) == ("ready", None)
 
 
 def test_store_cancel_reports_cancelled_and_refresh_restarts(tmp_path: Path, corpus: Corpus) -> None:
     release = threading.Event()
-    bench = Workbench(GatedSource(FixtureSource(corpus.faces, corpus.assignments), release))
+    bench = Workbench(HeldSource(FixtureSource(corpus.faces, corpus.assignments), release))
     client, _ = make_app(tmp_path, library_stub(corpus), bench)
     bench.start()
     assert client.get("/api/store").json()["state"] == "loading"
@@ -791,7 +827,7 @@ def test_store_cancel_refuses_a_body_a_cross_site_form_could_send(
     tmp_path: Path, corpus: Corpus, kwargs: dict[str, Any], status: int
 ) -> None:
     release = threading.Event()
-    bench = Workbench(GatedSource(FixtureSource(corpus.faces, corpus.assignments), release))
+    bench = Workbench(HeldSource(FixtureSource(corpus.faces, corpus.assignments), release))
     client, _ = make_app(tmp_path, library_stub(corpus), bench)
     bench.start()
     assert client.post("/api/store/cancel", **kwargs).status_code == status

@@ -52,6 +52,7 @@ jobs:
               - 'src/**'
               - 'tests/stub_*.py'
               - 'tests/support.py'
+              - 'tests/synthetic*.py'
               - 'pyproject.toml'
               - 'uv.lock'
               - '.python-version'
@@ -100,7 +101,8 @@ jobs:
   # The frontend's own gates, which no hub task runs: lint, type check, the vitest suite, and the Playwright specs.
   # The browser specs run through frontend/e2e/run.sh against the small synthetic stub and the two merge stubs, all in containers.
   # The large corpus is skipped, since its scale test and screenshots are judged by eye rather than gated.
-  # It has a path filter of its own, since the specs are served from tests/stub_server.py, tests/stub_immich.py, and tests/support.py, which the release filter leaves out.
+  # It has a path filter of its own, since the specs are served from the stub server, the stub Immich, and the synthetic corpus.
+  # The release filter leaves all of those out.
   frontend:
     name: Frontend tests job
     needs: [changes]

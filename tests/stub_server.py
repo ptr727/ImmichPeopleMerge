@@ -17,10 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
+import synthetic
 import uvicorn
 from stub_immich import KeyRecord, Library, StubImmich
 
-from immich_people_merge import synthetic
 from immich_people_merge.api import Dependencies, create_app
 from immich_people_merge.config import Environment, Settings, SettingsStore
 from immich_people_merge.immich_schema import DatabaseStatus

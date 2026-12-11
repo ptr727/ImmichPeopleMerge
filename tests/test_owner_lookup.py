@@ -6,12 +6,12 @@ from pathlib import Path
 import httpx
 import pytest
 from support import make_env
+from synthetic import Corpus
 
 from immich_people_merge.api import ImmichApi, default_app_dependencies
 from immich_people_merge.face_store import AssignmentSnapshot, FaceSnapshot, FixtureSource
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.postgres_source import PostgresSource
-from immich_people_merge.synthetic import Corpus
 from immich_people_merge.workbench import Workbench
 
 OWNER = "11111111-2222-4333-8444-555555555555"
@@ -42,9 +42,11 @@ class FixtureBacked(PostgresSource):
     corpus: Corpus
     owners_read: list[str]
 
-    def _read_faces(self, owner: str, checkpoint: Callable[[], None]) -> FaceSnapshot:
+    def _read_faces(
+        self, owner: str, checkpoint: Callable[[], None], expect: Callable[[int], None] | None
+    ) -> FaceSnapshot:
         self.owners_read.append(owner)
-        return FixtureSource(self.corpus.faces, self.corpus.assignments).load_faces(checkpoint)
+        return FixtureSource(self.corpus.faces, self.corpus.assignments).load_faces(checkpoint, expect)
 
     def load_faces_by_id(self, face_ids: Sequence[str]) -> FaceSnapshot:
         raise AssertionError("not reached")

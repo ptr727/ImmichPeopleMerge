@@ -70,20 +70,20 @@ export function mergeMode(status: Status): MergeModeInfo {
   const unknown = !settingsDryRun && keyUnknown(status);
   const dryRun = settingsDryRun || (!unknown && !grants(permissions, "person.merge"));
   let reason: string | null = null;
-  if (settingsDryRun) reason = "Dry run is on in Settings.";
+  if (settingsDryRun) reason = "dry_run is true in config/settings.json.";
   else if (dryRun) reason = "The API key lacks person.merge.";
   const check = status.version_check;
-  const remedy = "Turn on Dry run in Settings to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.";
+  const remedy = "Set dry_run to true in config/settings.json to simulate, or set PEOPLEMERGE_ALLOW_UNTESTED_VERSION=true to merge anyway.";
   let blocked: string | null = null;
   if (unknown) {
     const cause = status.key.present
       ? "The API key's permissions could not be read, so whether it holds person.merge is unknown"
       : "No API key is set (set IMMICH_API_KEY or IMMICH_API_KEY_FILE)";
-    blocked = `${cause}, so merging is off until that is resolved. Turn on Dry run in Settings to simulate meanwhile.`;
+    blocked = `${cause}, so merging is off until that is resolved. Set dry_run to true in config/settings.json to simulate meanwhile.`;
   } else if (!dryRun && !check.merge_allowed) {
     blocked = untestedReason(status.immich.version, check, "merging is off", remedy);
   }
-  return { dryRun, reason, canAssignFaces: dryRun || permissions === null || grants(permissions, "face.update"), blocked };
+  return { dryRun, reason, canAssignFaces: dryRun || unknown || grants(permissions, "face.update"), blocked };
 }
 
 // The button text.

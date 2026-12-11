@@ -52,7 +52,7 @@ def open_state(config_dir: Path) -> sqlite3.Connection:
     return conn
 
 
-def _now() -> str:
+def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
@@ -61,7 +61,7 @@ def record_settings_change(config_dir: Path, before: dict[str, Any], after: dict
     with closing(open_state(config_dir)) as conn, conn:
         conn.execute(
             "INSERT INTO settings_audit (created_at, before_json, after_json) VALUES (?, ?, ?)",
-            (_now(), json.dumps(before, sort_keys=True), json.dumps(after, sort_keys=True)),
+            (now(), json.dumps(before, sort_keys=True), json.dumps(after, sort_keys=True)),
         )
 
 
@@ -71,7 +71,7 @@ def record_config_change(config_dir: Path, path: str, before: object, after: obj
         cursor = conn.execute(
             "INSERT INTO immich_config_changes (created_at, path, before_json, after_json, outcome) "
             "VALUES (?, ?, ?, ?, ?)",
-            (_now(), path, json.dumps(before), json.dumps(after), outcome),
+            (now(), path, json.dumps(before), json.dumps(after), outcome),
         )
         return int(cursor.lastrowid or 0)
 
@@ -107,7 +107,7 @@ def start_merge(
     config_dir: Path, anchor_id: str, payload: dict[str, Any], mode: str, results: dict[str, Any]
 ) -> tuple[int, str]:
     """Insert a merge journal row with no outcome and return its id and creation time."""
-    created = _now()
+    created = now()
     with closing(open_state(config_dir)) as conn, conn:
         cursor = conn.execute(
             "INSERT INTO merge_journal (created_at, anchor_person_id, payload_json, outcome, mode, results_json) "
@@ -125,7 +125,7 @@ def save_merge_results(config_dir: Path, journal_id: int, results: dict[str, Any
 
 def finish_merge(config_dir: Path, journal_id: int, outcome: str, results: dict[str, Any]) -> str:
     """Set a journal row's outcome and final results and return its finish time."""
-    finished = _now()
+    finished = now()
     with closing(open_state(config_dir)) as conn, conn:
         conn.execute(
             "UPDATE merge_journal SET outcome = ?, finished_at = ?, results_json = ? WHERE id = ?",
@@ -159,13 +159,13 @@ def interrupt_open_merges(config_dir: Path) -> int:
         open_rows = conn.execute(
             "SELECT id, payload_json, results_json FROM merge_journal WHERE outcome IS NULL"
         ).fetchall()
-        now = _now()
+        finished = now()
         for journal_id, payload_json, results_json in open_rows:
             results: dict[str, Any] = json.loads(results_json)
             results["unsent"] = _unsent_ids(json.loads(payload_json), results)
             conn.execute(
                 "UPDATE merge_journal SET outcome = 'interrupted', finished_at = ?, results_json = ? WHERE id = ?",
-                (now, json.dumps(results), journal_id),
+                (finished, json.dumps(results), journal_id),
             )
         return len(open_rows)
 
@@ -202,6 +202,11 @@ def get_merge(config_dir: Path, journal_id: int) -> dict[str, Any] | None:
     return None if row is None else _merge_row(row)
 
 
+def person_summary(person_id: str, name: str | None, feature_face_id: str | None) -> dict[str, Any]:
+    """The name and feature face of one person in a run; a blank name is None."""
+    return {"id": person_id, "name": name or None, "feature_face_id": feature_face_id}
+
+
 def get_merge_people(config_dir: Path, journal_id: int) -> list[dict[str, Any]]:
     """Return the name and feature face id each person had when the run was confirmed, from the journal payload.
 
@@ -212,7 +217,4 @@ def get_merge_people(config_dir: Path, journal_id: int) -> list[dict[str, Any]]:
     if row is None:
         return []
     people: list[dict[str, Any]] = json.loads(row[0]).get("people", [])
-    return [
-        {"id": person["id"], "name": person["name"] or None, "feature_face_id": person["feature_face_id"]}
-        for person in people
-    ]
+    return [person_summary(person["id"], person["name"], person["feature_face_id"]) for person in people]

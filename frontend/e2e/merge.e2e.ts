@@ -42,7 +42,7 @@ async function faceLabels(page: Page): Promise<string[]> {
   return [...drawn, ...tucked];
 }
 
-const LOADING_STORE = { state: "loading", error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0 };
+const LOADING_STORE = { state: "loading", error: null, faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null };
 
 async function stoppedRun(page: Page, reload: boolean): Promise<void> {
   await putSetting(MERGE, "merge_chunk_size", 1);
@@ -156,7 +156,7 @@ test.describe("merge flow on the dry-run stub", () => {
     await expect(mergeButton(page)).toBeEnabled();
     await page.keyboard.press("m");
     await expect(dialog(page)).toBeVisible();
-    await expect(dialog(page).getByTestId("merge-mode")).toContainText("Dry run is on in Settings");
+    await expect(dialog(page).getByTestId("merge-mode")).toContainText("dry_run is true in config/settings.json");
     await expect(dialog(page).getByRole("button", { name: "Simulate merge" })).toBeVisible();
     await expect(dialog(page).getByTestId("contact-sheet")).toHaveAttribute("data-count", "2");
 

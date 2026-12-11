@@ -66,7 +66,7 @@ const status: Status = {
   database: { reachable: true, schema_ok: true, missing: [], counts: { faces: 100 }, error: null },
 };
 
-const store: StoreStatus = { state: "ready", error: null, faces: 100, people: 10, named_people: 3, loose_faces: 5, dimension: 512, assignment_generation: 1 };
+const store: StoreStatus = { state: "ready", error: null, faces: 100, people: 10, named_people: 3, loose_faces: 5, dimension: 512, assignment_generation: 1, expected_faces: null };
 
 const personOf = (id: string, name: string): Person => ({ id, name, is_hidden: false, face_count: 12, thumbnail_face_id: `${id}-face` });
 
@@ -213,6 +213,16 @@ async function mismatch(server: Omit<Server, "people" | "candidates">): Promise<
   await waitFor(() => expect(screen.getByTestId("anchor-notice").textContent).toContain("Showing results for Person A, loading Person B"));
   return { merges, server: full };
 }
+
+describe("Workbench while the store loads", () => {
+  it("estimates the faces from the load's own count, not the Status page's face count", async () => {
+    const loading: StoreStatus = { ...store, state: "loading", faces: 0, expected_faces: 321 };
+    serve({ people: {}, candidates: {}, stores: [loading, loading] });
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(screen.getByTestId("store-panel").textContent).toContain("Reading about 321 faces into memory."));
+    expect(screen.getByTestId("store-panel").textContent).not.toContain("about 100 faces");
+  });
+});
 
 describe("AnchorView", () => {
   it("keeps the band the A key selected when a Shift range goes on", async () => {

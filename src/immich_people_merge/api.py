@@ -25,8 +25,15 @@ from immich_people_merge.immich_client import (
     has_permission,
 )
 from immich_people_merge.immich_schema import DatabaseStatus, check_database
-from immich_people_merge.media import CACHE_MAX_BYTES, ImageCache, check_image_size, crop_face, plan_crop
-from immich_people_merge.merge import ApiExecutor, MergeEnvironment, MergeManager, MergeRefused
+from immich_people_merge.media import (
+    CACHE_MAX_BYTES,
+    ImageCache,
+    check_image_size,
+    crop_face,
+    edit_angle,
+    plan_crop,
+)
+from immich_people_merge.merge import MergeEnvironment, MergeManager, MergeRefused
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge, write_refusal
@@ -86,8 +93,10 @@ class ImmichApi(SettingsClient, Protocol):
         """Fetch an asset image, the edited one when `edited`."""
         ...
 
-    def stream_asset_image(self, asset_id: str, size: str) -> AbstractContextManager[tuple[str, Iterator[bytes]]]:
-        """Open an asset image as a stream."""
+    def stream_asset_image(
+        self, asset_id: str, size: str, edited: bool = False
+    ) -> AbstractContextManager[tuple[str, Iterator[bytes]]]:
+        """Open an asset image as a stream, the edited one when `edited`."""
         ...
 
     def close(self) -> None:
@@ -115,20 +124,25 @@ class Dependencies:
     cache_max_bytes: int = CACHE_MAX_BYTES
 
 
+def _read_key_info(client: ImmichApi) -> KeyInfo:
+    """Read the key's permissions with a client, closing it; an `ImmichError` is the caller's to map."""
+    try:
+        return client.api_key_info()
+    finally:
+        client.close()
+
+
 def _key_status(deps: Dependencies, key: str | None) -> dict[str, Any]:
     result: dict[str, Any] = {"present": key is not None, "permissions": None, "error": None}
     if key is None or deps.env.immich_url is None:
         return result
-    client = deps.client_factory(deps.env.immich_url, key)
     try:
-        info = client.api_key_info()
+        info = _read_key_info(deps.client_factory(deps.env.immich_url, key))
         result["permissions"] = info.permissions
         if info.permissions is None:
             result["error"] = "Immich did not report permissions for this key"
     except ImmichError as error:
         result["error"] = str(error)
-    finally:
-        client.close()
     return result
 
 
@@ -210,13 +224,10 @@ def _permissions(deps: Dependencies, key: str | None, name: str) -> tuple[list[s
     """A key's permissions, or the reason they could not be read; an unset key or URL is no error here."""
     if key is None or deps.env.immich_url is None:
         return None, None
-    client = deps.client_factory(deps.env.immich_url, key)
     try:
-        return client.api_key_info().permissions, None
+        return _read_key_info(deps.client_factory(deps.env.immich_url, key)).permissions, None
     except ImmichError as error:
         return None, f"Reading the {name}'s permissions: {error}"
-    finally:
-        client.close()
 
 
 def _server_version_or_none(deps: Dependencies) -> str | None:
@@ -392,6 +403,7 @@ def _status_json(status: StoreStatus) -> dict[str, Any]:
         "loose_faces": status.loose_faces,
         "dimension": status.dimension,
         "assignment_generation": status.assignment_generation,
+        "expected_faces": status.expected_faces,
     }
 
 
@@ -425,13 +437,10 @@ def create_app(deps: Dependencies) -> FastAPI:
 
     def key_permissions() -> list[str] | None:
         """The main key's permissions as Immich reports them now."""
-        client = immich_client()
         try:
-            return client.api_key_info().permissions
+            return _read_key_info(immich_client()).permissions
         except ImmichError as error:
             raise MergeRefused(502, f"Reading the API key's permissions: {error}") from error
-        finally:
-            client.close()
 
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
@@ -443,7 +452,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             deps.env.config_dir,
             tool_settings,
             key_permissions,
-            lambda: ApiExecutor(immich_client()),
+            immich_client,
             lambda: _server_version_or_none(deps),
             deps.env.allow_untested_version,
         ),
@@ -628,9 +637,12 @@ def create_app(deps: Dependencies) -> FastAPI:
             result = workbench.asset_faces(asset_id)
         except UnknownIdError as error:
             raise _not_found(error) from error
+        angle = edit_angle(result.edit)
         return {
             "asset_id": result.asset_id,
             "photo_date": result.photo_date.isoformat(),
+            "edited": angle != 0,
+            "edit_angle": angle,
             "faces": [
                 {
                     "id": face.id,
@@ -640,6 +652,7 @@ def create_app(deps: Dependencies) -> FastAPI:
                     "person_id": face.person_id,
                     "name": face.name,
                     "is_hidden": face.is_hidden,
+                    "box_edited": plan_crop((face.image_width, face.image_height), result.edit).edited,
                 }
                 for face in result.faces
             ],
@@ -682,13 +695,13 @@ def create_app(deps: Dependencies) -> FastAPI:
 
     @app.get("/img/asset/{asset_id}")
     def asset_image(  # pyright: ignore[reportUnusedFunction]
-        asset_id: str, size: Literal["preview", "fullsize"] = "preview"
+        asset_id: str, size: Literal["preview", "fullsize"] = "preview", edited: bool = False
     ) -> Response:
         # Only assets the store knows are proxied, so the browser cannot make the server fetch an arbitrary asset.
         if not workbench.has_asset(asset_id):
             raise HTTPException(status_code=404, detail=f"{asset_id} is not in the face store")
         client = immich_client()
-        proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size))
+        proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size, edited))
         try:
             content_type = proxy.open()
             if content_type.split(";")[0].strip().lower() not in DISPLAYABLE_TYPES:

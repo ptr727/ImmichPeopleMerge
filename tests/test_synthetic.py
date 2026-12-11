@@ -1,6 +1,6 @@
 import numpy as np
+import synthetic
 
-from immich_people_merge import synthetic
 from immich_people_merge.face_store import FaceStore
 
 
