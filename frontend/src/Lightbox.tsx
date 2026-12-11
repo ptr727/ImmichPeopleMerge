@@ -1,9 +1,8 @@
 import { useRef, useState } from "react";
-import { assetUrl } from "./api";
 import { CheckIcon } from "./icons";
 import { useFocusTrap, useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
-import { boxRect, fitRect, uprightFaces, zoomTransform } from "./logic";
+import { boxRect, fitRect, verifyPhoto, zoomTransform } from "./logic";
 import { candidateLabel } from "./merge";
 import type { AssetFaces, Candidate } from "./types";
 
@@ -26,8 +25,7 @@ export default function Lightbox({ candidate, position, total, zoomed, selected,
   const size = useSize(stage);
   const assetId = candidate.best_face.asset_id;
   const asset = useJson<AssetFaces>(`/api/assets/${encodeURIComponent(assetId)}/faces`);
-  const src = asset.data ? assetUrl(assetId, asset.data) : asset.error !== null ? assetUrl(assetId) : null;
-  const faces = asset.data ? uprightFaces(asset.data) : null;
+  const { src, faces } = verifyPhoto(assetId, asset.data, asset.error !== null);
   const reference = faces?.[0];
   const shown = reference ? fitRect(size.width, size.height, reference.image_width, reference.image_height) : null;
   const target = faces?.find((face) => face.id === candidate.best_face.id);

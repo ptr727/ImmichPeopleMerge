@@ -545,11 +545,14 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
   A square photo, or an asset with no recorded size, is taken as pre-edit too.
   The size test assumes a crop edit keeps the photo's orientation, and a mirror edit is not applied to the crop.
   Only rotate edits are read, so a box detected after a crop edit is cut from the uncropped preview, off the face, tracked in #85.
-  The verify views, the inspector and the lightbox, follow the same rules, so a rotate-edited photo shows upright there with every box on its face.
+  The verify views, the inspector and the lightbox, follow the same rules.
+  So a photo with only a rotate edit shows upright there with every box on its face.
   `GET /api/assets/{id}/faces` names the asset's angle and each box's space, which the server decides by the crop's own rules.
   The views then show the edited preview (`edited=true`) of a rotate-edited asset.
   A box from before the edit is turned clockwise by the edit's angle to lie on that preview.
   A box detected after the edit is drawn as it is.
+  The edited preview also carries any crop or mirror edit, which is not read.
+  So on an asset with one beside its rotate edit, a box from before the edit is drawn off the face there.
   These rules are 3.4.2's, and a detection on 4.0 stores its box pre-edit, so 4.0 needs the compatibility check in #37.
 - The crop is resized to the requested size with Lanczos and encoded as JPEG at quality 85.
   It sits in a size-bounded disk cache under `/cache/faces`.
@@ -568,7 +571,8 @@ The slider and Immich's "Maximum recognition distance" setting then mean the sam
 - `GET /img/asset/{assetId}?size=preview|fullsize&edited=` is a streamed proxy.
   `edited` defaults to false and asks Immich for the unedited image, and true asks for the image with the asset's edits applied.
   The frontend's asset URL also carries the edit's angle as `a`, which the server ignores.
-  It makes a changed edit a new URL, since the proxy lets the browser cache an image for a day.
+  It makes a changed angle a new URL, since the proxy lets the browser cache an image for a day.
+  A crop or mirror edit changed later keeps the URL, so the browser can show the earlier preview for that day.
   The browser never talks to Immich, so the API key stays on the server.
   An asset not in the store answers 404, so the browser cannot make the server fetch an arbitrary asset.
   Only `image/jpeg`, `image/png`, `image/webp`, `image/avif`, and `image/gif` are relayed, and any other type answers 502.

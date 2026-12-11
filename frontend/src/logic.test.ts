@@ -27,6 +27,7 @@ import {
   toggled,
   uprightBox,
   uprightFaces,
+  verifyPhoto,
   withIds,
   withoutIds,
   zoomTransform,
@@ -250,6 +251,14 @@ describe("photo geometry", () => {
       { id: "before", box: [210, 40, 270, 120], image_width: 300, image_height: 400 },
       { id: "after", box: [210, 40, 270, 120], image_width: 300, image_height: 400 },
     ]);
+  });
+
+  it("waits for the asset's faces before naming a photo, and falls back to the unedited preview when they fail", () => {
+    const asset: AssetFaces = { asset_id: "a", photo_date: "2020-01-01T00:00:00", edited: true, edit_angle: 270, faces: [] };
+    expect(verifyPhoto("a", asset, false)).toEqual({ src: "/img/asset/a?size=preview&edited=true&a=270", faces: [] });
+    expect(verifyPhoto("a", { ...asset, edited: false, edit_angle: 0 }, false).src).toBe("/img/asset/a?size=preview");
+    expect(verifyPhoto("a", null, false)).toEqual({ src: null, faces: null });
+    expect(verifyPhoto("a", null, true)).toEqual({ src: "/img/asset/a?size=preview", faces: null });
   });
 
   it("centres the zoomed face in the viewport when the photo has room", () => {

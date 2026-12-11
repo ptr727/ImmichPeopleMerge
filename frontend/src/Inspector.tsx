@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { assetUrl, faceUrl, immichLink } from "./api";
+import { faceUrl, immichLink } from "./api";
 import { WarnIcon } from "./icons";
 import { useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
-import { fitRect, matchingCount, uprightFaces } from "./logic";
+import { fitRect, matchingCount, verifyPhoto } from "./logic";
 import { candidateLabel, plural } from "./merge";
 import type { AssetFaces, Candidate, Person, PersonFaces } from "./types";
 
@@ -57,11 +57,9 @@ interface PhotoProps {
 function SourcePhoto({ candidate, anchorId, faces, failed, onOpen }: PhotoProps) {
   const [frame, setFrame] = useState<HTMLDivElement | null>(null);
   const size = useSize(frame);
-  const upright = faces ? uprightFaces(faces) : null;
+  const { src, faces: upright } = verifyPhoto(candidate.best_face.asset_id, faces, failed);
   const reference = upright?.[0];
   const shown = reference ? fitRect(size.width, size.height, reference.image_width, reference.image_height) : null;
-  const assetId = candidate.best_face.asset_id;
-  const src = faces ? assetUrl(assetId, faces) : failed ? assetUrl(assetId) : null;
   return (
     <div>
       <div ref={setFrame} className="relative aspect-3/2 w-full overflow-hidden rounded-md bg-black ring-1 ring-line" data-testid="photo-frame">

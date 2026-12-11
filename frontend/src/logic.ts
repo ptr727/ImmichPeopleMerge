@@ -1,3 +1,4 @@
+import { assetUrl } from "./api";
 import type { AssetFace, AssetFaces, Box, Candidate, FaceSettingsDocument } from "./types";
 
 export const BAND_WIDTH = 0.05;
@@ -331,6 +332,11 @@ export function uprightFaces(asset: AssetFaces): AssetFace[] {
     const upright = uprightBox(face.box, face.image_width, face.image_height, asset.edit_angle, face.box_edited);
     return { ...face, box: upright.box, image_width: upright.width, image_height: upright.height };
   });
+}
+
+export function verifyPhoto(assetId: string, asset: AssetFaces | null, failed: boolean): { src: string | null; faces: AssetFace[] | null } {
+  if (asset !== null) return { src: assetUrl(assetId, asset), faces: uprightFaces(asset) };
+  return { src: failed ? assetUrl(assetId) : null, faces: null };
 }
 
 // Maps a stored box, in the original image's pixels, to a rectangle over the rendered image.
