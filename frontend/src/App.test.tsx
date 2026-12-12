@@ -243,6 +243,21 @@ describe("Routing", () => {
     fireEvent.keyDown(card, { key: "2" });
     fireEvent.keyDown(card, { key: "Enter" });
     await waitFor(() => expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(false));
+    // A confirmation left open by going back in the browser's history is gone on return.
+    fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
+    expect(screen.getByRole("dialog", { name: "Confirm turns" })).toBeTruthy();
+    act(() => {
+      window.location.hash = "#/status";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => {
+      window.location.hash = "#/orientation";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply 1 turn" })).toBeTruthy());
+    expect(screen.queryByRole("dialog")).toBeNull();
+
     fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
     const dialog = screen.getByRole("dialog", { name: "Confirm turns" });
     expect(within(dialog).getByTestId("edit-mode").dataset.mode).toBe("dry_run");

@@ -101,7 +101,7 @@ function serve(queue: Suspect[]): Server {
   return server;
 }
 
-function Harness({ onApply, onUndo, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; onUndo?: (suspect: Suspect) => void; shown?: boolean }) {
+function Harness({ onApply = () => {}, onUndo = () => {}, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; onUndo?: (suspect: Suspect) => void; shown?: boolean }) {
   const session = useOrientationSession();
   return shown ? <OrientationPage session={session} externalUrl="http://immich.example.invalid" onApply={onApply} onUndo={onUndo} /> : <p>elsewhere</p>;
 }
@@ -525,18 +525,13 @@ describe("OrientationPage", () => {
     expect(within(card(1)).getByTestId("suspect-status").textContent).toBe("Fixed");
   });
 
-  it("keeps the apply action disabled with its reason until an apply is wired in, then hands it the accepted turns", async () => {
+  it("keeps the apply action disabled until a turn is accepted, then hands it the accepted turns", async () => {
     serve([suspect(1), suspect(2)]);
-    const { unmount } = render(<Harness />);
-    await waitFor(() => expect(card(2)).toBeTruthy());
-    const apply = () => screen.getByRole("button", { name: /^Apply/ });
-    expect((apply() as HTMLButtonElement).disabled).toBe(true);
-    expect(apply().getAttribute("aria-describedby")).toBe("apply-unavailable");
-    unmount();
-
     const onApply = vi.fn();
     render(<Harness onApply={onApply} />);
     await waitFor(() => expect(card(2)).toBeTruthy());
+    const apply = () => screen.getByRole("button", { name: /^Apply/ });
+    expect((apply() as HTMLButtonElement).disabled).toBe(true);
     press(2, "4");
     press(2, "Enter");
     press(1, "2");
@@ -578,14 +573,6 @@ describe("OrientationPage", () => {
     await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toBe("Unpaired. Both copies show pending unless one has a fix, so this one can be turned."));
     expect(server.posts).toEqual([{ url: "/api/orientation/unpair", body: { asset_ids: [suspect(3).asset_id] } }]);
     await waitFor(() => expect(card(3).dataset.status).toBe("pending"));
-  });
-
-  it("offers no undo where none is wired in", async () => {
-    serve([suspect(1, { status: "fixed", undo: { change_id: 4, refused: null } })]);
-    render(<Harness />);
-    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
-    await waitFor(() => expect(card(1)).toBeTruthy());
-    expect(within(card(1)).queryByRole("button", { name: "Undo fix" })).toBeNull();
   });
 
   it("follows a run that is active when the tab opens, holds the apply action meanwhile, and reads the queue again when it ends", async () => {

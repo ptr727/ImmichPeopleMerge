@@ -492,10 +492,9 @@ interface Props {
   session: OrientationSession;
   externalUrl: string | null;
   // Opens the apply confirmation with the accepted turns, in the order they were accepted.
-  // While it is missing, the apply action stays disabled and says why.
-  onApply?: (accepted: ReviewEntry[]) => void;
-  // Opens the undo confirmation for a fixed suspect, and while it is missing no card offers undo.
-  onUndo?: (suspect: Suspect) => void;
+  onApply: (accepted: ReviewEntry[]) => void;
+  // Opens the undo confirmation for a fixed suspect.
+  onUndo: (suspect: Suspect) => void;
 }
 
 export default function OrientationPage({ session, externalUrl, onApply, onUndo }: Props) {
@@ -871,22 +870,16 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
             <button
               type="button"
               className={primaryClass}
-              disabled={onApply === undefined || accepted.length === 0 || runActive}
-              aria-describedby={onApply === undefined || runActive ? "apply-unavailable" : undefined}
-              onClick={() => onApply?.(accepted)}
+              disabled={accepted.length === 0 || runActive}
+              aria-describedby={runActive ? "apply-unavailable" : undefined}
+              onClick={() => onApply(accepted)}
             >
               Apply {plural(accepted.length, "turn", "turns")}
             </button>
-            {onApply === undefined ? (
+            {runActive && (
               <span id="apply-unavailable" className="text-xs text-muted">
-                Applying turns is not in this build yet.
+                Wait until the run ends.
               </span>
-            ) : (
-              runActive && (
-                <span id="apply-unavailable" className="text-xs text-muted">
-                  Wait until the run ends.
-                </span>
-              )
             )}
           </div>
         </div>
@@ -975,7 +968,7 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
                         onPick={onPick}
                         onAccept={onAccept}
                         onDismiss={onDismiss}
-                        onUndo={onUndo ?? null}
+                        onUndo={onUndo}
                         onExplainUndo={onExplainUndo}
                         onUnpair={onUnpair}
                         runActive={runActive}

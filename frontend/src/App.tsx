@@ -28,13 +28,18 @@ const links: { page: Page; label: string; hash: string }[] = [
 
 export default function App() {
   const [page, setPage] = useState<Page>(() => pageFromHash(window.location.hash));
-  const onLocationChange = useCallback(() => setPage(pageFromHash(window.location.hash)), []);
+  // The apply or undo confirmation the tab asked for.
+  const [edit, setEdit] = useState<EditRequest | null>(null);
+  // Leaving the tab, by its links or the browser's history, drops a confirmation left open there.
+  const onLocationChange = useCallback(() => {
+    const next = pageFromHash(window.location.hash);
+    setPage(next);
+    if (next !== "orientation") setEdit(null);
+  }, []);
   const status = useStatus();
   // The tab's filters and its picked and accepted turns outlive a visit to another page.
   const orientation = useOrientationSession();
   const { setRun } = orientation;
-  // The apply or undo confirmation the tab asked for.
-  const [edit, setEdit] = useState<EditRequest | null>(null);
   const onApply = useCallback((accepted: ReviewEntry[]) => setEdit({ kind: "apply", entries: accepted }), []);
   const onUndo = useCallback((suspect: Suspect) => setEdit({ kind: "undo", suspects: [suspect] }), []);
   const closeEdit = useCallback(() => setEdit(null), []);

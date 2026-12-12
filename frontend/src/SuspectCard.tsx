@@ -162,7 +162,7 @@ interface Props {
   onAccept: (suspect: Suspect) => void;
   onDismiss: (suspect: Suspect) => void;
   // A fixed card's undo, null where the tab offers none.
-  onUndo: ((suspect: Suspect) => void) | null;
+  onUndo: (suspect: Suspect) => void;
   // Says why a fixed card's undo is refused.
   onExplainUndo: (suspect: Suspect) => void;
   onUnpair: (suspect: Suspect) => void;
@@ -279,13 +279,13 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
           </span>
         </div>
         <div className="mt-auto flex items-center gap-1.5">
-          {undo !== null && undo.refused === null && props.onUndo !== null ? (
+          {undo !== null && undo.refused === null ? (
             <button
               type="button"
               tabIndex={reachable}
               disabled={busy || props.runActive}
               title={props.runActive ? "An apply or undo run is active" : "Undo this fix, writing back the edits the photo had before it"}
-              onClick={() => props.onUndo?.(suspect)}
+              onClick={() => props.onUndo(suspect)}
               className={`${small} bg-raised text-fg hover:bg-line`}
             >
               Undo fix
