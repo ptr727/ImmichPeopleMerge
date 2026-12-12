@@ -309,7 +309,10 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
               tabIndex={reachable}
               disabled={busy}
               title="Clear the pair link, so this copy can be turned too"
-              onClick={() => props.onUnpair(suspect)}
+              onClick={(event) => {
+                refocus(event);
+                props.onUnpair(suspect);
+              }}
               className={`${small} bg-raised text-fg hover:bg-line`}
             >
               Unpair

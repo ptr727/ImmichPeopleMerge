@@ -570,6 +570,8 @@ describe("OrientationPage", () => {
     expect(screen.getByTestId("orientation-note").textContent).toBe(before);
     expect(within(card(3)).getByRole("button", { name: "Unpair" }).tabIndex).toBe(-1);
     fireEvent.click(within(card(3)).getByRole("button", { name: "Unpair" }));
+    // The button turns disabled while the unpair is out, so its card takes the focus.
+    expect(document.activeElement).toBe(card(3));
     await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toBe("Unpaired. Both copies show pending unless one has a fix, so this one can be turned."));
     expect(server.posts).toEqual([{ url: "/api/orientation/unpair", body: { asset_ids: [suspect(3).asset_id] } }]);
     await waitFor(() => expect(card(3).dataset.status).toBe("pending"));
