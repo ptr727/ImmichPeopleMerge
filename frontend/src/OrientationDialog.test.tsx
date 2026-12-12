@@ -221,7 +221,6 @@ describe("EditConfirm", () => {
     expect(dialog.querySelector('[data-warning="edits"]')).not.toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: "Apply 2 turns" }));
     await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1));
-    expect(onStarted.mock.calls[0][1]).toEqual([id(1), id(2)]);
     expect(calls.find((call) => call.url === "/api/orientation/apply")?.body).toEqual({
       items: [
         { asset_id: id(1), turn: 90, edits_fingerprint: "fp-1" },

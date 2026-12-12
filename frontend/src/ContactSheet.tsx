@@ -6,7 +6,8 @@ import { useSize } from "./hooks";
 import { candidateLabel } from "./merge";
 import type { Candidate } from "./types";
 
-const TILE = 84;
+// The side of a tile, in pixels.
+export const TILE = 84;
 const GAP = 6;
 
 interface SheetProps<T> {

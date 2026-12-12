@@ -178,7 +178,10 @@ describe("Routing", () => {
 
   it("opens the apply confirmation from the Orientation tab with the accepted turns, and starts the run there", async () => {
     window.location.hash = "#/orientation";
-    vi.stubGlobal("ResizeObserver", sizedObserver(() => ({ width: 600, height: 900 })));
+    vi.stubGlobal(
+      "ResizeObserver",
+      sizedObserver(() => ({ width: 600, height: 900 })),
+    );
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
@@ -216,7 +219,8 @@ describe("Routing", () => {
       finished_at: "2026-01-01T00:00:01+00:00",
     };
     const posts: { url: string; body: unknown }[] = [];
-    const reply = (code: number, body: unknown) => Promise.resolve({ ok: code < 300, status: code, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
+    const reply = (code: number, body: unknown) =>
+      Promise.resolve({ ok: code < 300, status: code, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
@@ -245,8 +249,9 @@ describe("Routing", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Simulate 1 turn" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(posts).toEqual([{ url: "/api/orientation/apply", body: { items: [{ asset_id: pending.asset_id, turn: 90, edits_fingerprint: "fp-1" }] } }]);
-    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
     expect(screen.getByTestId("run-headline").textContent).toBe("Simulated turning the photo, nothing was sent to Immich");
+    // A dry run sent nothing, so the accepted turn stays for a live apply.
+    expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted");
   });
 
   it("shows the workbench at the root and applies the theme from the settings", async () => {
@@ -260,7 +265,17 @@ describe("Routing", () => {
           json: () =>
             Promise.resolve(
               url === "/api/store"
-                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null }
+                ? {
+                    state: "unconfigured",
+                    error: "No face source",
+                    faces: 0,
+                    people: 0,
+                    named_people: 0,
+                    loose_faces: 0,
+                    dimension: 0,
+                    assignment_generation: 0,
+                    expected_faces: null,
+                  }
                 : light,
             ),
         }),
@@ -274,12 +289,20 @@ describe("Routing", () => {
 
   it("follows a popstate that changes the page", async () => {
     window.location.hash = "#/status";
-    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null };
+    const unconfigured = {
+      state: "unconfigured",
+      error: "No face source",
+      faces: 0,
+      people: 0,
+      named_people: 0,
+      loose_faces: 0,
+      dimension: 0,
+      assignment_generation: 0,
+      expected_faces: null,
+    };
     vi.stubGlobal(
       "fetch",
-      vi.fn((url: string) =>
-        Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === "/api/store" ? unconfigured : status) }),
-      ),
+      vi.fn((url: string) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === "/api/store" ? unconfigured : status) })),
     );
     render(<App />);
     expect(screen.getByRole("link", { name: "Status" }).getAttribute("aria-current")).toBe("page");

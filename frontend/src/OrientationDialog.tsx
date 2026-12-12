@@ -1,7 +1,7 @@
 // The Orientation tab's apply and undo confirmations, and the panel that follows their run (docs/DESIGN.md section 14, Apply).
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ApiError, getJson, getJsonDetailed, immichLink, messageOf, postJson, suspectImageUrl } from "./api";
-import { TileSheet } from "./ContactSheet";
+import { TILE, TileSheet } from "./ContactSheet";
 import { useMergePolling } from "./hooks";
 import { CheckIcon, WarnIcon } from "./icons";
 import { formatCount, grants, keyUnknown, plural, reasonText, shortId, untestedReason } from "./merge";
@@ -167,8 +167,8 @@ function SheetTile({ suspect, turn }: { suspect: Suspect; turn: number }) {
       <img
         src={suspectImageUrl(suspect)}
         alt={turn === 0 ? photoLabel(suspect) : `${photoLabel(suspect)} turned ${turn}° clockwise`}
-        width={84}
-        height={84}
+        width={TILE}
+        height={TILE}
         decoding="async"
         draggable={false}
         className="block h-full w-full object-contain"
@@ -187,7 +187,7 @@ interface ConfirmProps {
   // Null while the status is still being read, which holds the confirmation back.
   status: Status | null;
   // The run the request started, with the assets it sent.
-  onStarted: (run: OrientationRun, sent: string[]) => void;
+  onStarted: (run: OrientationRun) => void;
   // An Orientation tab run that already held the slot, to follow instead.
   onAttach: (run: OrientationRun) => void;
   onCancel: () => void;
@@ -214,20 +214,17 @@ export function EditConfirm({ request, status, onStarted, onAttach, onCancel }: 
   const send = () => {
     setSending(true);
     setRefusal(null);
-    postJson<OrientationRun>(`/api/orientation/${request.kind}`, requestBody(request)).then(
-      (run) => onStarted(run, requestIds(request)),
-      (error: unknown) => {
-        if (error instanceof ApiError && error.status === 409) {
-          void activeRunText(onAttach).then((found) => {
-            setSending(false);
-            setRefusal(found);
-          });
-          return;
-        }
-        setSending(false);
-        setRefusal({ text: error instanceof ApiError ? error.detail : messageOf(error), attach: null });
-      },
-    );
+    postJson<OrientationRun>(`/api/orientation/${request.kind}`, requestBody(request)).then(onStarted, (error: unknown) => {
+      if (error instanceof ApiError && error.status === 409) {
+        void activeRunText(onAttach).then((found) => {
+          setSending(false);
+          setRefusal(found);
+        });
+        return;
+      }
+      setSending(false);
+      setRefusal({ text: error instanceof ApiError ? error.detail : messageOf(error), attach: null });
+    });
   };
   const sheet = apply ? request.entries.map((entry) => ({ suspect: entry.suspect, turn: entry.turn })) : request.suspects.map((suspect) => ({ suspect, turn: 0 }));
   const what = plural(count, "photo", "photos");

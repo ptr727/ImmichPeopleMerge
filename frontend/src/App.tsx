@@ -4,7 +4,7 @@ import { EditConfirm, type EditRequest } from "./OrientationDialog";
 import OrientationPage, { useOrientationSession } from "./OrientationPage";
 import SettingsPage from "./SettingsPage";
 import StatusPage from "./StatusPage";
-import { drop, type ReviewEntry } from "./SuspectCard";
+import type { ReviewEntry } from "./SuspectCard";
 import type { OrientationRun, Suspect } from "./types";
 import Workbench from "./Workbench";
 import { useStatus } from "./useStatus";
@@ -32,7 +32,7 @@ export default function App() {
   const status = useStatus();
   // The tab's filters and its picked and accepted turns outlive a visit to another page.
   const orientation = useOrientationSession();
-  const { setReview, setRun } = orientation;
+  const { setRun } = orientation;
   // The apply or undo confirmation the tab asked for.
   const [edit, setEdit] = useState<EditRequest | null>(null);
   const onApply = useCallback((accepted: ReviewEntry[]) => setEdit({ kind: "apply", entries: accepted }), []);
@@ -44,14 +44,6 @@ export default function App() {
       setEdit(null);
     },
     [setRun],
-  );
-  // What was sent leaves the review, since the run now holds it.
-  const onStarted = useCallback(
-    (run: OrientationRun, sent: string[]) => {
-      setReview((previous) => drop(previous, sent));
-      onAttach(run);
-    },
-    [setReview, onAttach],
   );
   const theme = status.data?.settings.theme ?? "dark";
 
@@ -89,7 +81,7 @@ export default function App() {
         ) : page === "orientation" ? (
           <>
             <OrientationPage session={orientation} externalUrl={status.data?.immich.external_url ?? null} onApply={onApply} onUndo={onUndo} />
-            {edit !== null && <EditConfirm request={edit} status={status.data ?? null} onStarted={onStarted} onAttach={onAttach} onCancel={closeEdit} />}
+            {edit !== null && <EditConfirm request={edit} status={status.data ?? null} onStarted={onAttach} onAttach={onAttach} onCancel={closeEdit} />}
           </>
         ) : (
           <div className="h-full overflow-y-auto p-6">
