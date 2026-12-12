@@ -1,4 +1,4 @@
-"""FastAPI application: health, status, the workbench and merge routes, images, and the built frontend."""
+"""FastAPI application: health, status, the workbench, merge, and orientation routes, images, and the frontend."""
 
 import threading
 from collections.abc import Callable, Iterator, MutableMapping
@@ -33,7 +33,18 @@ from immich_people_merge.media import (
     edit_angle,
     plan_crop,
 )
-from immich_people_merge.merge import MergeEnvironment, MergeManager, MergeRefused
+from immich_people_merge.merge import MERGE, MergeEnvironment, MergeManager, RunManager, RunRefused
+from immich_people_merge.orientation import (
+    APPLY,
+    UNDO,
+    Orientation,
+    PostgresSuspectReads,
+    ReadFailedError,
+    RunEnvironment,
+    SuspectReads,
+    detection_running,
+)
+from immich_people_merge.orientation_api import build_router
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
 from immich_people_merge.tested_versions import TESTED_HIGHEST, TESTED_LOWEST, format_version, judge, write_refusal
@@ -60,6 +71,8 @@ DISPLAYABLE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/avif", "ima
 # A face crop changes when its asset is rotate-edited in Immich, so a browser revalidates it against its ETag.
 FACE_CACHE_CONTROL = "no-cache"
 ASSET_CACHE_CONTROL = "private, max-age=86400"
+# An asset whose Orientation tab change Immich has not yet redrawn is revalidated, so the old preview is not kept.
+ASSET_REVALIDATE = "no-cache"
 
 
 class ImmichApi(SettingsClient, Protocol):
@@ -99,6 +112,22 @@ class ImmichApi(SettingsClient, Protocol):
         """Open an asset image as a stream, the edited one when `edited`."""
         ...
 
+    def smart_search(self, query: str, size: int, search_filter: dict[str, Any] | None = None) -> list[str]:
+        """The ids of the assets a smart search ranks first."""
+        ...
+
+    def asset_edits(self, asset_id: str) -> list[dict[str, Any]]:
+        """An asset's edits in Immich's sequence order."""
+        ...
+
+    def replace_asset_edits(self, asset_id: str, edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Replace an asset's whole edit list."""
+        ...
+
+    def delete_asset_edits(self, asset_id: str) -> None:
+        """Remove every edit of an asset."""
+        ...
+
     def close(self) -> None:
         """Release resources."""
         ...
@@ -114,7 +143,11 @@ def _default_client(url: str, key: str | None) -> ImmichApi:
 
 @dataclass
 class Dependencies:
-    """Everything the app needs from outside, replaceable in tests."""
+    """Everything the app needs from outside, replaceable in tests.
+
+    `orientation_reads` is the Orientation tab's owner-scoped database reads, None where the database, Immich, or
+    the key is not set.
+    """
 
     env: Environment
     settings: SettingsStore
@@ -122,6 +155,7 @@ class Dependencies:
     database_check: DatabaseCheck = check_database
     workbench: Workbench = field(default_factory=Workbench)
     cache_max_bytes: int = CACHE_MAX_BYTES
+    orientation_reads: SuspectReads | None = None
 
 
 def _read_key_info(client: ImmichApi) -> KeyInfo:
@@ -440,12 +474,13 @@ def create_app(deps: Dependencies) -> FastAPI:
         try:
             return _read_key_info(immich_client()).permissions
         except ImmichError as error:
-            raise MergeRefused(502, f"Reading the API key's permissions: {error}") from error
+            raise RunRefused(502, f"Reading the API key's permissions: {error}") from error
 
     def tool_settings() -> tuple[bool, int]:
         current = deps.settings.get()
         return current.dry_run, current.merge_chunk_size
 
+    runs = RunManager(deps.env.config_dir, [MERGE, APPLY, UNDO])
     merges = MergeManager(
         workbench,
         MergeEnvironment(
@@ -456,7 +491,71 @@ def create_app(deps: Dependencies) -> FastAPI:
             lambda: _server_version_or_none(deps),
             deps.env.allow_untested_version,
         ),
+        runs,
     )
+
+    def face_detection_running() -> bool | None:
+        """Whether the queue status shows face detection running, None where the admin key cannot read queues."""
+        if deps.env.immich_url is None or deps.env.admin_api_key is None:
+            return None
+        client = deps.client_factory(deps.env.immich_url, deps.env.admin_api_key)
+        try:
+            return detection_running(client.queues())
+        except ImmichError:
+            return None
+        finally:
+            client.close()
+
+    def store_reread() -> None:
+        """Read the store's assignments after an apply or undo run, as a merge chunk does, where the store is ready."""
+        if workbench.status().state != "ready":
+            return
+        try:
+            workbench.refresh()
+        except NotReady:
+            return
+
+    queue = (
+        None
+        if deps.orientation_reads is None
+        else Orientation(
+            deps.env.config_dir,
+            deps.orientation_reads,
+            immich_client,
+            RunEnvironment(
+                runs,
+                lambda: deps.settings.get().dry_run,
+                key_permissions,
+                lambda: _server_version_or_none(deps),
+                deps.env.allow_untested_version,
+                deps.env.immich_external_url,
+                face_detection_running,
+                store_reread,
+            ),
+        )
+    )
+
+    def orientation() -> Orientation:
+        if queue is None:
+            raise HTTPException(status_code=503, detail=_unconfigured_reason(deps.env))
+        return queue
+
+    def queued_image(asset_id: str) -> bool:
+        """The asset proxy's queue rule, which reads state.db and the database, so it answers while the store loads."""
+        if queue is None:
+            return False
+        try:
+            return queue.is_queued_image(asset_id)
+        except ReadFailedError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+
+    def asset_cache_control(asset_id: str) -> str:
+        """The proxy's cache header: `no-cache` while the asset's current Orientation tab change awaits its redraw."""
+        if queue is not None and queue.needs_revalidation(asset_id):
+            return ASSET_REVALIDATE
+        return ASSET_CACHE_CONTROL
+
+    app.include_router(build_router(orientation))
 
     @app.exception_handler(NotReady)
     def not_ready(_request: Request, error: NotReady) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
@@ -515,33 +614,37 @@ def create_app(deps: Dependencies) -> FastAPI:
     def start_merge(body: MergeBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         try:
             return merges.start(body.anchor_id, body.person_ids, body.face_ids)
-        except MergeRefused as error:
+        except RunRefused as error:
             raise HTTPException(status_code=error.status, detail=error.detail) from error
 
     @app.get("/api/merge/current")
     def current_merge() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        document = merges.current()
+        document = runs.current()
         if document is None:
-            raise HTTPException(status_code=404, detail="No merge is running")
+            raise HTTPException(status_code=404, detail="No run is active")
         return document
 
     @app.get("/api/merge/{run_id}")
     def get_merge_run(run_id: str) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        document = merges.get(run_id)
+        document = runs.get(run_id)
         if document is None:
-            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a run")
         return document
 
     @app.post("/api/merge/{run_id}/stop")
     def stop_merge_run(run_id: str, _body: EmptyBody) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        document = merges.stop(run_id)
+        document = runs.stop(run_id)
         if document is None:
-            raise HTTPException(status_code=404, detail=f"{run_id} is not a merge run")
+            raise HTTPException(status_code=404, detail=f"{run_id} is not a run")
         return document
 
     @app.get("/api/merges")
-    def list_merges(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
-        return merges.history(limit)
+    def list_merges(  # pyright: ignore[reportUnusedFunction]
+        limit: int = Query(50, ge=1, le=500), kind: str = MERGE.name
+    ) -> list[dict[str, Any]]:
+        if not runs.knows(kind):
+            raise HTTPException(status_code=422, detail=f"{kind} is not a run kind")
+        return runs.history(limit, kind)
 
     @app.get("/api/people")
     def list_people(  # pyright: ignore[reportUnusedFunction]
@@ -697,9 +800,21 @@ def create_app(deps: Dependencies) -> FastAPI:
     def asset_image(  # pyright: ignore[reportUnusedFunction]
         asset_id: str, size: Literal["preview", "fullsize"] = "preview", edited: bool = False
     ) -> Response:
-        # Only assets the store knows are proxied, so the browser cannot make the server fetch an arbitrary asset.
-        if not workbench.has_asset(asset_id):
-            raise HTTPException(status_code=404, detail=f"{asset_id} is not in the face store")
+        """Proxy a face store asset or an image in the orientation queue, and no other asset.
+
+        So the browser cannot make the server fetch an arbitrary asset.
+        """
+        try:
+            in_store = workbench.has_asset(asset_id)
+        except NotReady:
+            if not queued_image(asset_id):
+                raise
+        else:
+            if not in_store and not queued_image(asset_id):
+                raise HTTPException(
+                    status_code=404, detail=f"{asset_id} is not in the face store or the orientation queue"
+                )
+        cache_control = asset_cache_control(asset_id)
         client = immich_client()
         proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size, edited))
         try:
@@ -713,7 +828,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             proxy.close()
             raise
         return _ClosingStreamingResponse(
-            proxy, proxy.chunks(), media_type=content_type, headers={"Cache-Control": ASSET_CACHE_CONTROL}
+            proxy, proxy.chunks(), media_type=content_type, headers={"Cache-Control": cache_control}
         )
 
     static_dir = deps.env.static_dir
@@ -751,22 +866,49 @@ def default_app_dependencies(env: Environment, client_factory: ClientFactory = _
     the workbench stays unconfigured and says which is missing. The owner is looked up when the load runs. An
     Immich that is down at startup therefore delays the load and never leaves the workbench unconfigured.
     """
+    reads = _database_reads(env, client_factory)
     return Dependencies(
         env=env,
         settings=SettingsStore(env.config_dir),
         client_factory=client_factory,
-        workbench=_build_workbench(env, client_factory),
+        workbench=Workbench(None, unconfigured_reason=_unconfigured_reason(env))
+        if reads is None
+        else Workbench(reads[0]),
+        orientation_reads=None if reads is None else reads[1],
     )
 
 
-def _build_workbench(env: Environment, client_factory: ClientFactory) -> Workbench:
+def _unconfigured_reason(env: Environment) -> str:
+    """Why the owner-scoped reads cannot run, naming a missing Immich URL before a missing key."""
     if env.database_url is None:
-        return Workbench(None, unconfigured_reason=NO_DATABASE_URL)
+        return NO_DATABASE_URL
     if env.immich_url is None:
-        return Workbench(None, unconfigured_reason=NO_IMMICH_URL)
+        return NO_IMMICH_URL
     if env.api_key is None:
-        return Workbench(None, unconfigured_reason=NO_OWNER_KEY)
-    return Workbench(PostgresSource(env.database_url, _owner_resolver(env.immich_url, env.api_key, client_factory)))
+        return NO_OWNER_KEY
+    return "The Orientation tab's database reads are not configured"
+
+
+def _database_reads(env: Environment, client_factory: ClientFactory) -> tuple[PostgresSource, SuspectReads] | None:
+    """The face store's source and the Orientation tab's reads, sharing one owner lookup, or None while unconfigured."""
+    if env.database_url is None or env.immich_url is None or env.api_key is None:
+        return None
+    owner = _remembered(_owner_resolver(env.immich_url, env.api_key, client_factory))
+    return PostgresSource(env.database_url, owner), PostgresSuspectReads(env.database_url, owner)
+
+
+def _remembered(resolve: Callable[[], str]) -> Callable[[], str]:
+    """A resolver that keeps the first owner it finds, so the face store and the Orientation tab look it up once."""
+    lock = threading.Lock()
+    found: list[str] = []
+
+    def remembered() -> str:
+        with lock:
+            if not found:
+                found.append(resolve())
+            return found[0]
+
+    return remembered
 
 
 def _owner_resolver(url: str, key: str, client_factory: ClientFactory) -> Callable[[], str]:

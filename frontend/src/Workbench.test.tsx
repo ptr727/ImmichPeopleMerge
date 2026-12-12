@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearJsonCache } from "./hooks";
 import { workbenchHash } from "./people";
 import { IdleObserver } from "./testStubs";
-import type { Candidate, CandidatesResponse, MergeRun, Person, Status, StoreStatus } from "./types";
+import type { ActiveRun, Candidate, CandidatesResponse, MergeRun, OrientationRun, Person, Status, StoreStatus } from "./types";
 import Workbench, { useRoute } from "./Workbench";
 
 beforeEach(() => {
@@ -109,6 +109,7 @@ function run(anchorId: string, state: MergeRun["state"], personIds: readonly str
   return {
     run_id: "run-1",
     journal_id: 1,
+    kind: "merge",
     state,
     mode: "live",
     outcome: done ? "completed" : null,
@@ -125,6 +126,26 @@ function run(anchorId: string, state: MergeRun["state"], personIds: readonly str
   };
 }
 
+function orientationRun(state: OrientationRun["state"]): OrientationRun {
+  return {
+    run_id: "run-2",
+    journal_id: 2,
+    kind: "apply",
+    state,
+    mode: "live",
+    outcome: state === "done" ? "completed" : null,
+    totals: { assets: 1 },
+    done: state === "done" ? 1 : 0,
+    items: [{ asset_id: "asset-1", turn: 90, outcome: state === "done" ? "verified" : null, detail: null, change_id: null }],
+    dry_run_reason: null,
+    error: null,
+    started_at: "2026-01-01T00:00:00+00:00",
+    finished_at: state === "done" ? "2026-01-01T00:01:00+00:00" : null,
+  };
+}
+
+const ORIENTATION_NOTE = "An Orientation tab apply run is active, so no merge can start until it ends.";
+
 // Each answer is a fresh copy, as a parsed response is, so a repeated search yields a new result object.
 const answer = (code: number, body: unknown) =>
   Promise.resolve({ ok: code >= 200 && code < 300, status: code, json: () => Promise.resolve(structuredClone(body)), text: () => Promise.resolve(JSON.stringify(body)) });
@@ -134,8 +155,8 @@ interface Server {
   // An anchor missing here answers when its promise in `later` settles, or never, which holds the search for it in flight.
   candidates: Record<string, CandidatesResponse>;
   later?: Record<string, Promise<CandidatesResponse>>;
-  current?: MergeRun;
-  polled?: MergeRun;
+  current?: ActiveRun;
+  polled?: ActiveRun;
   mergeAnswer?: { code: number; body: unknown };
   // Store states answered before the ready store, one per read.
   stores?: StoreStatus[];
@@ -493,5 +514,32 @@ describe("AnchorView", () => {
     expect(banner.getAttribute("data-run-anchor")).toBe("anchor-x");
     await waitFor(() => expect(banner.textContent).toContain("Merged 2 people into Person X"));
     expect(screen.getByTestId("anchor-identity").textContent).toContain("Person Y");
+  });
+
+  it("attaches no merge view to an orientation run and holds off merging until it ends", async () => {
+    serve({
+      people: { "anchor-y": personOf("anchor-y", "Person Y") },
+      candidates: { "anchor-y": result("anchor-y", ["c0", "c1"]) },
+      current: orientationRun("running"),
+      polled: orientationRun("done"),
+    });
+    window.history.replaceState(null, "", workbenchHash("anchor-y", "unknown"));
+    render(<Workbench status={status} />);
+    expect((await screen.findByTestId("other-run-note")).textContent).toBe(ORIENTATION_NOTE);
+    expect(screen.queryByTestId("merge-headline")).toBeNull();
+    expect((screen.getByTitle(ORIENTATION_NOTE) as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => expect(screen.queryByTestId("other-run-note")).toBeNull(), { timeout: 3000 });
+    expect(screen.queryByTitle(ORIENTATION_NOTE)).toBeNull();
+    expect(screen.queryByTestId("merge-headline")).toBeNull();
+  });
+
+  it("reopens no merge view over the people browser for an orientation run", async () => {
+    serve({ people: {}, candidates: {}, current: orientationRun("running") });
+    window.history.replaceState(null, "", "#/");
+    render(<Workbench status={status} />);
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url) === "/api/merge/current")).toBe(true));
+    await act(async () => new Promise((settle) => setTimeout(settle, 50)));
+    expect(screen.queryByTestId("merge-headline")).toBeNull();
+    expect(screen.queryByTestId("merge-progress-text")).toBeNull();
   });
 });

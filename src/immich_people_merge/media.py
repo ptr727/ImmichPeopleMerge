@@ -21,7 +21,9 @@ EVICT_TO_FRACTION = 0.9
 # Raised whenever the crop rules change, so no cached crop or browser revalidation outlives the rules that made it.
 CROP_RULES_VERSION = 1
 # The transpose that turns an image clockwise by each quarter turn, as Immich turns a rotate edit.
-_CLOCKWISE = {
+# Pillow's transposes turn counterclockwise, so a clockwise quarter turn is its 270 degree one.
+# The crop rules and the Orientation tab's duplicate scan both turn by it.
+CLOCKWISE = {
     90: Image.Transpose.ROTATE_270,
     180: Image.Transpose.ROTATE_180,
     270: Image.Transpose.ROTATE_90,
@@ -51,7 +53,7 @@ class CropPlan:
 
 def edit_angle(edit: AssetEdit | None) -> int:
     """The asset's clockwise rotate edit in degrees, 0 for no edit or for an angle that is not a quarter turn."""
-    return edit.angle if edit is not None and edit.angle in _CLOCKWISE else 0
+    return edit.angle if edit is not None and edit.angle in CLOCKWISE else 0
 
 
 def plan_crop(image_size: tuple[int, int], edit: AssetEdit | None) -> CropPlan:
@@ -113,7 +115,7 @@ def crop_face(
     if inside[0] < inside[2] and inside[1] < inside[3]:
         canvas.paste(image.crop(inside), (inside[0] - left, inside[1] - top))
     if turn:
-        canvas = canvas.transpose(_CLOCKWISE[turn])
+        canvas = canvas.transpose(CLOCKWISE[turn])
     out = io.BytesIO()
     canvas.resize((size, size), Image.Resampling.LANCZOS).save(out, "JPEG", quality=JPEG_QUALITY)
     return out.getvalue()

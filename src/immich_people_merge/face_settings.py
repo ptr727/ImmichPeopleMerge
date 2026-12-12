@@ -1,7 +1,6 @@
 """Face Settings explorer: Immich's face options, what they mean, and the gated single-field write."""
 
 import copy
-import hashlib
 import json
 import math
 import threading
@@ -10,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
+from immich_people_merge.fingerprint import fingerprint
 from immich_people_merge.immich_client import ImmichError, has_permission
 from immich_people_merge.state import record_config_change, set_config_change_outcome
 
@@ -253,11 +253,6 @@ def diff(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, object
     ]
 
 
-def fingerprint(document: dict[str, Any]) -> str:
-    """A stable hash of a document, so a confirmation can prove nothing changed since its preview."""
-    return hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()
-
-
 def coerce(spec: SettingSpec, value: object) -> object:
     """Validate a requested value against the setting's type and bounds."""
     if spec.kind == "bool":
@@ -395,7 +390,7 @@ def _source(state: LockState, spec: SettingSpec) -> str:
     return "unknown"
 
 
-def _queue_rows(queues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def queue_rows(queues: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for queue in queues:
         if queue.get("name") not in WATCHED_QUEUES:
@@ -487,7 +482,7 @@ def build_document(
             "settings": f"{external_url}/admin/system-settings?isOpen=machine-learning",
             "queues": f"{external_url}/admin/queues",
         }
-    rows = None if queues is None else _queue_rows(queues)
+    rows = None if queues is None else queue_rows(queues)
     return {
         "settings": settings,
         "sources_known": lock_state.fields is not None,

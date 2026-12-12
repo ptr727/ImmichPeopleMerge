@@ -25,8 +25,20 @@ REQUIRED: dict[str, list[str]] = {
         "ownerId",
     ],
     "person": ["ownerId", "personGroupId", "name", "faceAssetId", "isHidden"],
-    "asset": ["id", "ownerId", "localDateTime", "deletedAt", "visibility", "width", "height"],
-    "asset_edit": ["assetId", "action", "parameters"],
+    "asset": [
+        "id",
+        "ownerId",
+        "localDateTime",
+        "deletedAt",
+        "visibility",
+        "width",
+        "height",
+        "type",
+        "livePhotoVideoId",
+        "originalFileName",
+        "duplicateId",
+    ],
+    "asset_edit": ["assetId", "action", "parameters", "sequence"],
 }
 
 COLUMNS_SQL = (
@@ -95,6 +107,59 @@ ROTATE_EDITS_SQL: LiteralString = (
     "coalesce(asset.width, 0)::integer, coalesce(asset.height, 0)::integer "
     'FROM asset_edit JOIN asset ON asset.id = asset_edit."assetId" '
     'WHERE asset_edit.action = \'rotate\' AND asset."deletedAt" IS NULL AND asset."ownerId" = %s'
+)
+
+# The owner's images the Orientation tab may queue, the owner being the first parameter.
+# Each is on the timeline, not trashed, and has recorded dimensions.
+# None is a live photo or has a GIF or SVG file name, since Immich refuses an edit to either.
+# The doubled percent sign is a literal one, since every query here runs with parameters.
+_ORIENTATION_IMAGES: LiteralString = (
+    "FROM asset WHERE asset.\"ownerId\" = %s AND asset.type = 'IMAGE' AND asset.visibility = 'timeline' "
+    'AND asset."deletedAt" IS NULL AND asset."livePhotoVideoId" IS NULL AND asset.width > 0 AND asset.height > 0 '
+    "AND lower(asset.\"originalFileName\") NOT LIKE '%%.gif' AND lower(asset.\"originalFileName\") NOT LIKE '%%.svg'"
+)
+_ORIENTATION_COLUMNS: LiteralString = "asset.id::text, asset.width::integer, asset.height::integer"
+
+# The images among the given ids that the Orientation tab may queue, with each one's size after orientation and edits.
+# The parameters are the owner and the asset ids.
+ORIENTATION_ASSETS_SQL: LiteralString = (
+    "SELECT " + _ORIENTATION_COLUMNS + " " + _ORIENTATION_IMAGES + " AND asset.id = ANY(%s::uuid[])"
+)
+
+# Every image the Orientation tab may queue that sits in an Immich duplicate group, with its group, by group.
+# The owner is the only parameter.
+DUPLICATE_IMAGES_SQL: LiteralString = (
+    "SELECT "
+    + _ORIENTATION_COLUMNS
+    + ', asset."duplicateId"::text '
+    + _ORIENTATION_IMAGES
+    + ' AND asset."duplicateId" IS NOT NULL ORDER BY asset."duplicateId", asset.id'
+)
+
+# The edit list of each of the owner's given assets, in Immich's sequence order, which is the order it applies them.
+# The parameters are the owner and the asset ids.
+ASSET_EDITS_SQL: LiteralString = (
+    'SELECT asset_edit."assetId"::text, asset_edit.action::text, asset_edit.parameters '
+    'FROM asset_edit JOIN asset ON asset.id = asset_edit."assetId" '
+    'WHERE asset."ownerId" = %s AND asset_edit."assetId" = ANY(%s::uuid[]) '
+    'ORDER BY asset_edit."assetId", asset_edit.sequence'
+)
+
+# How many faces that are not deleted each of the owner's given assets holds, 0 included.
+# The parameters are the owner and the asset ids.
+ASSET_FACE_COUNTS_SQL: LiteralString = (
+    "SELECT asset.id::text, (SELECT count(*) FROM asset_face "
+    'WHERE asset_face."assetId" = asset.id AND asset_face."deletedAt" IS NULL)::integer '
+    'FROM asset WHERE asset."ownerId" = %s AND asset.id = ANY(%s::uuid[])'
+)
+
+# Each face that is not deleted on the owner's given assets, with the size of the image its box was detected on.
+# The parameters are the owner and the asset ids.
+ASSET_FACES_SQL: LiteralString = (
+    'SELECT asset_face."assetId"::text, asset_face.id::text, asset_face."imageWidth", asset_face."imageHeight" '
+    'FROM asset_face JOIN asset ON asset.id = asset_face."assetId" '
+    'WHERE asset."ownerId" = %s AND asset_face."assetId" = ANY(%s::uuid[]) AND asset_face."deletedAt" IS NULL '
+    'ORDER BY asset_face."assetId", asset_face.id'
 )
 
 COUNTS_SQL: dict[str, LiteralString] = {

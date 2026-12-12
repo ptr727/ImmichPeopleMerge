@@ -243,6 +243,7 @@ export interface RunPerson {
 export interface MergeRun {
   run_id: string;
   journal_id: number;
+  kind: "merge";
   state: "running" | "done";
   mode: MergeMode | null;
   outcome: MergeOutcome | null;
@@ -260,4 +261,118 @@ export interface MergeRun {
   people?: RunPerson[];
   started_at: string;
   finished_at: string | null;
+}
+
+// One asset of an apply or undo run: its outcome, null until it has one, the outcome's detail, and its journaled change.
+export interface OrientationRunItem {
+  asset_id: string;
+  turn?: Turn;
+  edits_fingerprint?: string;
+  outcome: string | null;
+  detail: string | null;
+  change_id: number | null;
+}
+
+// The state document of an Orientation tab apply or undo run, which the merge run routes also answer.
+export interface OrientationRun {
+  run_id: string;
+  journal_id: number;
+  kind: "apply" | "undo";
+  state: "running" | "done";
+  mode: MergeMode | null;
+  outcome: MergeOutcome | null;
+  totals: { assets: number };
+  done: number;
+  items: OrientationRunItem[];
+  dry_run_reason: string | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+// What `GET /api/merge/current` answers: the active run, whatever its kind.
+export type ActiveRun = MergeRun | OrientationRun;
+
+// The Orientation tab (docs/DESIGN.md section 14).
+export type SuspectSource = "duplicates" | "import" | "search" | "flag";
+export type SuspectStatus = "pending" | "dismissed" | "fixed" | "partner fixed";
+export type FaceFilter = "any" | "at-most-one" | "none";
+// A clockwise quarter turn that makes the photo upright as its edited preview shows it.
+export type Turn = 90 | 180 | 270;
+
+// One edit as Immich's `asset_edit` holds it, in `sequence` order.
+export interface AssetEdit {
+  action: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface Suspect {
+  asset_id: string;
+  width: number;
+  height: number;
+  edits: AssetEdit[];
+  edits_fingerprint: string;
+  face_count: number;
+  source: SuspectSource;
+  pair_asset_id: string | null;
+  proposed_turn: Turn | null;
+  confidence: number | null;
+  status: SuspectStatus;
+  // A suspect showing fixed has its fix's undo offer, and any other suspect has null.
+  undo: SuspectUndo | null;
+  created_at: string;
+  updated_at: string;
+}
+
+// A fixed suspect's undo offer: its fix's change, and the reason its undo would be refused as edited-space faces.
+export interface SuspectUndo {
+  change_id: number;
+  refused: string | null;
+}
+
+export interface SuspectsPage {
+  total: number;
+  counts: { source: Record<SuspectSource, number>; status: Record<SuspectStatus, number> };
+  suspects: Suspect[];
+}
+
+export interface SuspectQuery {
+  source: SuspectSource | null;
+  status: SuspectStatus | null;
+  faces: FaceFilter;
+}
+
+export interface ScanResult {
+  pairs: number;
+  added: number;
+  updated: number;
+  kept: number;
+  unscored: number;
+  error: string | null;
+}
+
+export interface SearchResult {
+  results: number;
+  rejected: number;
+  added: number;
+  updated: number;
+  kept: number;
+}
+
+export interface ImportResult {
+  added: number;
+  updated: number;
+  kept: number;
+  rejected: { line: number; asset_id: string; reason: string }[];
+}
+
+export interface StatusChange {
+  changed: string[];
+  skipped: { asset_id: string; status: SuspectStatus | null }[];
+}
+
+// The unpair route's answer: a skipped id had no pair link.
+export interface UnpairResult {
+  changed: string[];
+  skipped: string[];
 }

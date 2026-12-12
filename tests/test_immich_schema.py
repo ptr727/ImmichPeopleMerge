@@ -123,6 +123,9 @@ SQL_WORDS = frozenset(
         "STDOUT",
         "FORMAT",
         "BINARY",
+        "NOT",
+        "LIKE",
+        "lower",
         "count",
         "coalesce",
         "integer",
@@ -166,7 +169,59 @@ def test_a_column_the_queries_read_is_found_whether_quoted_qualified_or_bare() -
 
 
 def test_the_queries_are_collected() -> None:
-    assert {"ROTATE_EDITS_SQL", "PEOPLE_SQL", "FACES_COPY_SQL", "COUNTS_SQL[faces]"} <= set(queries())
+    assert {
+        "ROTATE_EDITS_SQL",
+        "PEOPLE_SQL",
+        "FACES_COPY_SQL",
+        "COUNTS_SQL[faces]",
+        "ORIENTATION_ASSETS_SQL",
+        "DUPLICATE_IMAGES_SQL",
+        "ASSET_EDITS_SQL",
+        "ASSET_FACE_COUNTS_SQL",
+        "ASSET_FACES_SQL",
+    } <= set(queries())
+
+
+def test_the_orientation_tabs_columns_are_required_and_named_when_missing() -> None:
+    orientation = [
+        ("asset", "type"),
+        ("asset", "livePhotoVideoId"),
+        ("asset", "originalFileName"),
+        ("asset", "duplicateId"),
+        ("asset_edit", "sequence"),
+    ]
+    assert find_missing(pair for pair in full_listing() if pair not in orientation) == [
+        "asset.type",
+        "asset.livePhotoVideoId",
+        "asset.originalFileName",
+        "asset.duplicateId",
+        "asset_edit.sequence",
+    ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["ORIENTATION_ASSETS_SQL", "DUPLICATE_IMAGES_SQL", "ASSET_EDITS_SQL", "ASSET_FACE_COUNTS_SQL", "ASSET_FACES_SQL"],
+)
+def test_each_orientation_query_is_scoped_to_one_owner(name: str) -> None:
+    query: str = getattr(immich_schema, name)
+    assert query.count('asset."ownerId" = %s') == 1
+    assert query.index("%s") == query.index('asset."ownerId" = %s') + len('asset."ownerId" = ')
+
+
+@pytest.mark.parametrize("name", ["ORIENTATION_ASSETS_SQL", "DUPLICATE_IMAGES_SQL"])
+def test_an_orientation_image_query_admits_only_an_editable_image_on_the_timeline(name: str) -> None:
+    query: str = getattr(immich_schema, name)
+    for condition in (
+        "asset.type = 'IMAGE'",
+        "asset.visibility = 'timeline'",
+        'asset."deletedAt" IS NULL',
+        'asset."livePhotoVideoId" IS NULL',
+        "asset.width > 0 AND asset.height > 0",
+        """lower(asset."originalFileName") NOT LIKE '%%.gif'""",
+        """lower(asset."originalFileName") NOT LIKE '%%.svg'""",
+    ):
+        assert condition in query
 
 
 def test_required_is_exactly_what_the_queries_read() -> None:

@@ -1,17 +1,35 @@
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
+from immich_people_merge import state
 from immich_people_merge.state import (
     MIGRATIONS,
+    ChangeMark,
+    EditChange,
+    Proposal,
+    add_suspects,
+    asset_changes,
+    change_mark,
     finish_merge,
+    flag_suspect,
     get_merge,
     interrupt_open_merges,
+    is_queued,
     list_merges,
     open_state,
     save_merge_results,
+    set_suspect_status,
     start_merge,
+    suspects,
 )
+
+
+def columns_of(conn: sqlite3.Connection, table: str) -> list[str]:
+    return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
 
 
 def test_migration_is_idempotent(tmp_path: Path) -> None:
@@ -21,14 +39,20 @@ def test_migration_is_idempotent(tmp_path: Path) -> None:
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     conn.close()
     assert versions == list(range(1, len(MIGRATIONS) + 1))
-    assert {"merge_journal", "immich_config_changes", "settings_audit"} <= tables
+    assert {
+        "merge_journal",
+        "immich_config_changes",
+        "settings_audit",
+        "orientation_suspects",
+        "asset_edit_changes",
+        "immich_job_requests",
+    } <= tables
 
 
 def test_migration_two_adds_the_journal_columns(tmp_path: Path) -> None:
-    conn = open_state(tmp_path)
-    columns = [row[1] for row in conn.execute("PRAGMA table_info(merge_journal)")]
-    conn.close()
-    assert columns == [
+    with closing(open_state(tmp_path)) as conn:
+        columns = columns_of(conn, "merge_journal")
+    assert columns[:8] == [
         "id",
         "created_at",
         "anchor_person_id",
@@ -96,3 +120,297 @@ def test_interrupt_sweep_lists_the_faces_and_people_never_sent(tmp_path: Path) -
 def test_interrupt_sweep_leaves_a_missing_database_uncreated(tmp_path: Path) -> None:
     assert interrupt_open_merges(tmp_path / "none") == 0
     assert not (tmp_path / "none").exists()
+
+
+def test_migration_three_adds_the_orientation_tables_and_the_run_kind(tmp_path: Path) -> None:
+    with closing(open_state(tmp_path)) as conn:
+        assert columns_of(conn, "merge_journal")[-1] == "kind"
+        assert columns_of(conn, "orientation_suspects") == [
+            "asset_id",
+            "source",
+            "pair_asset_id",
+            "proposed_turn",
+            "confidence",
+            "status",
+            "created_at",
+            "updated_at",
+        ]
+        assert columns_of(conn, "asset_edit_changes") == [
+            "id",
+            "run_id",
+            "created_at",
+            "asset_id",
+            "mode",
+            "before_json",
+            "after_json",
+            "baseline_sha256",
+            "ready_at",
+            "face_ids_json",
+            "outcome",
+            "detail",
+            "undo_of",
+        ]
+        assert columns_of(conn, "immich_job_requests") == [
+            "id",
+            "created_at",
+            "name",
+            "asset_ids_json",
+            "mode",
+            "immich_version",
+            "outcome",
+            "detail",
+        ]
+
+
+def test_migration_three_makes_every_existing_journal_row_a_merge(tmp_path: Path) -> None:
+    conn = sqlite3.connect(tmp_path / "state.db")
+    conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for version, script in enumerate(MIGRATIONS[:2], start=1):
+        conn.executescript(f"BEGIN;{script}INSERT INTO schema_version (version) VALUES ({version});COMMIT;")
+    conn.execute("INSERT INTO merge_journal (anchor_person_id, payload_json, outcome) VALUES ('a', '{}', 'completed')")
+    conn.execute("INSERT INTO merge_journal (anchor_person_id, payload_json) VALUES ('b', '{}')")
+    conn.commit()
+    conn.close()
+    with closing(open_state(tmp_path)) as upgraded:
+        rows = upgraded.execute("SELECT anchor_person_id, outcome, kind FROM merge_journal ORDER BY id").fetchall()
+        versions = [row[0] for row in upgraded.execute("SELECT version FROM schema_version")]
+    assert rows == [("a", "completed", "merge"), ("b", None, "merge")]
+    assert versions == [1, 2, 3]
+
+
+def test_a_merge_started_after_migration_three_is_a_merge(tmp_path: Path) -> None:
+    journal_id, _ = start_merge(tmp_path, "anchor", {}, "live", {})
+    with closing(open_state(tmp_path)) as conn:
+        assert conn.execute("SELECT kind FROM merge_journal WHERE id = ?", (journal_id,)).fetchone() == ("merge",)
+
+
+def test_a_run_of_another_kind_is_journaled_and_listed_by_its_kind(tmp_path: Path) -> None:
+    merge_id, _ = start_merge(tmp_path, "anchor", {}, "live", {})
+    other_id, _ = start_merge(tmp_path, None, {"items": 1}, "dry_run", {"done": 0}, kind="other")
+    other = get_merge(tmp_path, other_id)
+    assert other is not None
+    assert (other["kind"], other["anchor_id"], other["mode"]) == ("other", None, "dry_run")
+    assert [row["journal_id"] for row in list_merges(tmp_path)] == [merge_id]
+    assert [row["journal_id"] for row in list_merges(tmp_path, kind="other")] == [other_id]
+    assert list_merges(tmp_path, kind="none") == []
+
+
+def test_the_interrupt_sweep_closes_every_kind_by_its_own_hook(tmp_path: Path) -> None:
+    payload = {"people": [{"id": "p1"}], "faces": []}
+    merge_id, _ = start_merge(tmp_path, "a", payload, "live", {})
+    hooked_id, _ = start_merge(tmp_path, None, {"items": ["x"]}, "live", {"done": 1}, kind="hooked")
+    plain_id, _ = start_merge(tmp_path, None, {}, "live", {"done": 2}, kind="plain")
+    seen: list[tuple[int, dict[str, object], dict[str, object]]] = []
+
+    def hook(
+        conn: sqlite3.Connection, journal_id: int, payload: dict[str, object], results: dict[str, object]
+    ) -> dict[str, object]:
+        seen.append((journal_id, payload, results))
+        conn.execute("INSERT INTO settings_audit (created_at, before_json, after_json) VALUES ('t', '{}', '{}')")
+        return {**results, "swept": True}
+
+    assert interrupt_open_merges(tmp_path, {"merge": state.sweep_merge, "hooked": hook}) == 3
+    assert seen == [(hooked_id, {"items": ["x"]}, {"done": 1})]
+    rows = {row["journal_id"]: row for kind in ("merge", "hooked", "plain") for row in list_merges(tmp_path, kind=kind)}
+    assert {journal_id: row["outcome"] for journal_id, row in rows.items()} == dict.fromkeys(
+        (merge_id, hooked_id, plain_id), "interrupted"
+    )
+    assert rows[merge_id]["results"]["unsent"] == [{"id": "p1", "kind": "person"}]
+    assert rows[hooked_id]["results"] == {"done": 1, "swept": True}
+    assert rows[plain_id]["results"] == {"done": 2}
+    with closing(open_state(tmp_path)) as conn:
+        assert conn.execute("SELECT count(*) FROM settings_audit").fetchone() == (1,)
+
+
+def test_the_default_interrupt_sweep_closes_another_kind_without_a_hook(tmp_path: Path) -> None:
+    journal_id, _ = start_merge(tmp_path, None, {"people": [{"id": "p1"}]}, "live", {"done": 3}, kind="other")
+    assert interrupt_open_merges(tmp_path) == 1
+    row = get_merge(tmp_path, journal_id)
+    assert row is not None
+    assert (row["outcome"], row["results"]) == ("interrupted", {"done": 3})
+
+
+def test_the_suspect_queue_stores_only_a_pending_or_dismissed_status_and_a_quarter_turn(tmp_path: Path) -> None:
+    insert = (
+        "INSERT INTO orientation_suspects (asset_id, source, proposed_turn, status, created_at, updated_at) "
+        "VALUES (?, 'flag', ?, ?, 't', 't')"
+    )
+    with closing(open_state(tmp_path)) as conn, conn:
+        conn.execute(insert, ("a", 90, "pending"))
+        conn.execute(insert, ("b", None, "dismissed"))
+        for asset_id, turn, status in (("c", 90, "fixed"), ("d", 45, "pending"), ("e", 0, "pending")):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(insert, (asset_id, turn, status))
+
+
+ASSET_A = "a0000000-0000-4000-8000-000000000001"
+ASSET_B = "b0000000-0000-4000-8000-000000000002"
+ROTATE_90 = [{"action": "rotate", "parameters": {"angle": 90}}]
+
+
+def journal_change(
+    config_dir: Path, asset_id: str, outcome: str, after: object = ROTATE_90, undo_of: int | None = None
+) -> int:
+    """A change row as the apply and undo runs journal it, which a later phase writes."""
+    with closing(open_state(config_dir)) as conn, conn:
+        cursor = conn.execute(
+            "INSERT INTO asset_edit_changes (asset_id, after_json, outcome, undo_of) VALUES (?, ?, ?, ?)",
+            (asset_id, json.dumps(after), outcome, undo_of),
+        )
+        return int(cursor.lastrowid or 0)
+
+
+def no_changes() -> ChangeMark:
+    return ChangeMark(0, frozenset())
+
+
+def test_a_new_proposal_adds_a_pending_row(tmp_path: Path) -> None:
+    counts = add_suspects(tmp_path, [Proposal(ASSET_A, "import", None, 90, 0.5)], set(), no_changes())
+    assert (counts.added, counts.updated, counts.kept) == (1, 0, 0)
+    (row,) = suspects(tmp_path)
+    assert (row.asset_id, row.source, row.proposed_turn, row.confidence, row.status) == (
+        ASSET_A,
+        "import",
+        90,
+        0.5,
+        "pending",
+    )
+    assert is_queued(tmp_path, ASSET_A)
+    assert not is_queued(tmp_path, ASSET_B)
+
+
+def test_a_pending_row_takes_a_turn_only_where_it_has_none_and_with_it_the_source(tmp_path: Path) -> None:
+    add_suspects(tmp_path, [Proposal(ASSET_A, "search")], set(), no_changes())
+    counts = add_suspects(tmp_path, [Proposal(ASSET_A, "import", None, 180, 0.7)], set(), no_changes())
+    assert counts.updated == 1
+    (row,) = suspects(tmp_path)
+    assert (row.source, row.proposed_turn, row.confidence) == ("import", 180, 0.7)
+    counts = add_suspects(tmp_path, [Proposal(ASSET_A, "duplicates", ASSET_B, 270, 0.9)], set(), no_changes())
+    assert counts.updated == 1
+    (row,) = suspects(tmp_path)
+    assert (row.source, row.proposed_turn, row.confidence, row.pair_asset_id) == ("import", 180, 0.7, ASSET_B)
+    counts = add_suspects(tmp_path, [Proposal(ASSET_A, "search")], set(), no_changes())
+    assert (counts.added, counts.updated, counts.kept) == (0, 0, 1)
+
+
+def test_a_source_never_changes_a_dismissed_or_fixed_row(tmp_path: Path) -> None:
+    add_suspects(tmp_path, [Proposal(ASSET_A, "search"), Proposal(ASSET_B, "search")], set(), no_changes())
+    assert set_suspect_status(tmp_path, [ASSET_A], "dismissed", set(), {}, no_changes()) == [ASSET_A]
+    counts = add_suspects(
+        tmp_path,
+        [Proposal(ASSET_A, "import", None, 90, 1.0), Proposal(ASSET_B, "import", None, 90, 1.0)],
+        {ASSET_B},
+        no_changes(),
+    )
+    assert (counts.added, counts.updated, counts.kept) == (0, 0, 2)
+    assert [row.proposed_turn for row in suspects(tmp_path)] == [None, None]
+
+
+def test_a_source_keeps_a_row_that_a_change_journaled_since_its_mark_is_for(tmp_path: Path) -> None:
+    """An apply journaled between a source's read of the edits and its write may land, so the write keeps the row."""
+    add_suspects(tmp_path, [Proposal(ASSET_A, "search"), Proposal(ASSET_B, "search")], set(), no_changes())
+    mark = change_mark(tmp_path)
+    journal_change(tmp_path, ASSET_A, "verified")
+    journal_change(tmp_path, ASSET_B, "simulated")
+    counts = add_suspects(
+        tmp_path, [Proposal(ASSET_A, "import", None, 90, 1.0), Proposal(ASSET_B, "import", None, 90, 1.0)], set(), mark
+    )
+    assert (counts.updated, counts.kept) == (1, 1)
+    assert {row.asset_id: row.proposed_turn for row in suspects(tmp_path)} == {ASSET_A: None, ASSET_B: 90}
+
+
+def test_a_change_still_sent_at_the_mark_keeps_its_row_after_it_finishes(tmp_path: Path) -> None:
+    add_suspects(tmp_path, [Proposal(ASSET_A, "search")], set(), no_changes())
+    change = journal_change(tmp_path, ASSET_A, "sent")
+    mark = change_mark(tmp_path)
+    assert mark == ChangeMark(change, frozenset({ASSET_A}))
+    with closing(open_state(tmp_path)) as conn, conn:
+        conn.execute("UPDATE asset_edit_changes SET outcome = 'not applied' WHERE id = ?", (change,))
+    counts = add_suspects(tmp_path, [Proposal(ASSET_A, "import", None, 90, 1.0)], set(), mark)
+    assert counts.kept == 1
+
+
+def test_a_change_that_finishes_while_the_mark_is_read_cannot_slip_past_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    change = journal_change(tmp_path, ASSET_A, "sent")
+    finished: list[bool] = []
+    real_open = state.open_state
+
+    def finish_between_the_reads(statement: str) -> None:
+        if "outcome = 'sent'" not in statement or finished:
+            return
+        with closing(sqlite3.connect(tmp_path / "state.db", timeout=0)) as other:
+            try:
+                with other:
+                    other.execute("UPDATE asset_edit_changes SET outcome = 'not applied' WHERE id = ?", (change,))
+                finished.append(True)
+            except sqlite3.OperationalError:
+                finished.append(False)
+
+    def traced(config_dir: Path) -> sqlite3.Connection:
+        conn = real_open(config_dir)
+        conn.set_trace_callback(finish_between_the_reads)
+        return conn
+
+    monkeypatch.setattr(state, "open_state", traced)
+    mark = change_mark(tmp_path)
+    assert finished == [False]
+    assert mark == ChangeMark(change, frozenset({ASSET_A}))
+
+
+def test_a_failed_write_rolls_the_whole_source_back(tmp_path: Path) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        add_suspects(
+            tmp_path, [Proposal(ASSET_A, "search"), Proposal(ASSET_B, "import", None, 45, 1.0)], set(), no_changes()
+        )
+    assert suspects(tmp_path) == []
+    add_suspects(tmp_path, [Proposal(ASSET_A, "search"), Proposal(ASSET_B, "search")], set(), no_changes())
+    with pytest.raises(sqlite3.IntegrityError):
+        set_suspect_status(tmp_path, [ASSET_A, ASSET_B], "gone", set(), {}, no_changes())
+    assert {row.status for row in suspects(tmp_path)} == {"pending"}
+
+
+def test_a_flag_adds_a_row_or_returns_one_to_pending_without_its_proposal(tmp_path: Path) -> None:
+    assert flag_suspect(tmp_path, ASSET_A, "flag")
+    add_suspects(tmp_path, [Proposal(ASSET_B, "import", None, 90, 0.4)], set(), no_changes())
+    set_suspect_status(tmp_path, [ASSET_B], "dismissed", set(), {}, no_changes())
+    assert not flag_suspect(tmp_path, ASSET_B, "flag")
+    rows = {row.asset_id: row for row in suspects(tmp_path)}
+    assert (rows[ASSET_A].source, rows[ASSET_A].status, rows[ASSET_A].proposed_turn) == ("flag", "pending", None)
+    assert (rows[ASSET_B].source, rows[ASSET_B].status, rows[ASSET_B].proposed_turn, rows[ASSET_B].confidence) == (
+        "import",
+        "pending",
+        None,
+        None,
+    )
+
+
+def test_a_status_change_skips_a_blocked_asset_and_one_whose_partner_changed_since_the_mark(tmp_path: Path) -> None:
+    add_suspects(tmp_path, [Proposal(ASSET_A, "search"), Proposal(ASSET_B, "search")], set(), no_changes())
+    assert set_suspect_status(tmp_path, [ASSET_A, ASSET_B], "dismissed", {ASSET_A}, {}, no_changes()) == [ASSET_B]
+    assert set_suspect_status(tmp_path, [ASSET_B], "dismissed", set(), {}, no_changes()) == []
+    mark = change_mark(tmp_path)
+    journal_change(tmp_path, ASSET_A, "sent")
+    assert set_suspect_status(tmp_path, [ASSET_B], "pending", set(), {ASSET_B: {ASSET_A}}, mark) == []
+    assert set_suspect_status(tmp_path, [ASSET_B], "pending", set(), {}, mark) == [ASSET_B]
+
+
+def test_landed_changes_are_those_that_may_have_reached_immich_newest_first(tmp_path: Path) -> None:
+    first = journal_change(tmp_path, ASSET_A, "verified")
+    journal_change(tmp_path, ASSET_A, "refused")
+    journal_change(tmp_path, ASSET_A, "simulated")
+    journal_change(tmp_path, ASSET_A, "sent")
+    undo = journal_change(tmp_path, ASSET_A, "verified", [], undo_of=first)
+    second = journal_change(tmp_path, ASSET_A, "unknown", [{"action": "rotate", "parameters": {"angle": 270}}])
+    third = journal_change(tmp_path, ASSET_B, "interrupted")
+
+    def summary(found: dict[str, list[EditChange]]) -> dict[str, list[tuple[int, int | None]]]:
+        return {asset: [(change.id, change.undo_of) for change in changes] for asset, changes in found.items()}
+
+    assert summary(asset_changes(tmp_path)) == {
+        ASSET_A: [(second, None), (undo, first), (first, None)],
+        ASSET_B: [(third, None)],
+    }
+    assert summary(asset_changes(tmp_path, [ASSET_B])) == {ASSET_B: [(third, None)]}
+    assert asset_changes(tmp_path, []) == {}

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { faceUrl, immichLink } from "./api";
+import { faceUrl, flagSideways, immichLink, messageOf } from "./api";
 import { WarnIcon } from "./icons";
 import { useJson, useSize } from "./hooks";
 import FaceOverlay from "./FaceOverlay";
@@ -42,6 +42,55 @@ function Strip({ title, faces, empty }: { title: string; faces: PersonFaces | nu
         {faces !== null && faces.faces.length === 0 && <p className="self-center text-xs text-muted">{empty}</p>}
       </div>
     </section>
+  );
+}
+
+// "Photo is sideways" for one asset.
+// The answer is kept with its asset, so it never shows on the next photo.
+// Each surface holds its own, so a flag made in the lightbox is not shown in the inspector.
+export type FlagState = { kind: "idle" } | { kind: "busy" } | { kind: "done"; added: boolean } | { kind: "failed"; reason: string };
+
+export function useFlagSideways(assetId: string): { state: FlagState; flag: () => void } {
+  const [held, setHeld] = useState<{ assetId: string; state: FlagState }>({ assetId, state: { kind: "idle" } });
+  const state = held.assetId === assetId ? held.state : ({ kind: "idle" } as const);
+  const flag = () => {
+    if (state.kind === "busy") return;
+    setHeld({ assetId, state: { kind: "busy" } });
+    flagSideways(assetId).then(
+      (answer) => setHeld((now) => (now.assetId === assetId ? { assetId, state: { kind: "done", added: answer.added } } : now)),
+      (error: unknown) => setHeld((now) => (now.assetId === assetId ? { assetId, state: { kind: "failed", reason: messageOf(error) } } : now)),
+    );
+  };
+  return { state, flag };
+}
+
+export const flagResult = (state: FlagState): string | null =>
+  state.kind === "done" ? (state.added ? "Flagged. It is on the Orientation tab." : "Already queued. Its proposed turn is cleared.") : null;
+
+function FlagSideways({ assetId }: { assetId: string }) {
+  const { state, flag } = useFlagSideways(assetId);
+  const result = flagResult(state);
+  return (
+    <div className="mt-2 text-xs">
+      <button
+        type="button"
+        onClick={flag}
+        aria-disabled={state.kind === "busy"}
+        className="rounded bg-raised px-2 py-1 font-medium text-fg hover:bg-line focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none aria-disabled:cursor-wait aria-disabled:opacity-60"
+      >
+        {state.kind === "busy" ? "Flagging..." : "Photo is sideways"}
+      </button>
+      {result !== null && (
+        <span role="status" className="ml-2 text-ok-fg">
+          {result}
+        </span>
+      )}
+      {state.kind === "failed" && (
+        <p role="alert" className="mt-1.5 rounded border border-bad-fg bg-bad-bg px-2 py-1.5 text-bad-fg">
+          {state.reason}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -140,6 +189,7 @@ export default function Inspector({ candidate, anchor, anchorId, externalUrl, ma
       <section aria-label="Source photo">
         <Label>Source photo</Label>
         <SourcePhoto candidate={candidate} anchorId={anchorId} faces={asset.data} failed={asset.error !== null} onOpen={onOpenLightbox} />
+        <FlagSideways assetId={candidate.best_face.asset_id} />
         <p className="mt-1.5 text-xs text-muted">
           {dateFormat.format(new Date(candidate.photo_date))}, {candidate.face_count} {candidate.face_count === 1 ? "face" : "faces"}
           {candidate.is_hidden ? ", hidden in Immich" : ""}

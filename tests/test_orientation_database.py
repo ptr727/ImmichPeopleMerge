@@ -1,0 +1,138 @@
+"""The Orientation tab's owner-scoped reads against a scratch schema, when `PEOPLEMERGE_TEST_DATABASE_URL` is set."""
+
+import os
+import uuid
+from collections.abc import Iterator, Sequence
+
+import psycopg
+import pytest
+from psycopg import conninfo, sql
+
+from immich_people_merge.orientation import AssetFace, DuplicateImage, PostgresSuspectReads
+
+DATABASE_URL = os.environ.get("PEOPLEMERGE_TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(DATABASE_URL is None, reason="PEOPLEMERGE_TEST_DATABASE_URL is not set")
+
+SCHEMA_SQL = sql.SQL(
+    """
+CREATE SCHEMA {schema};
+CREATE TABLE {schema}.asset (id uuid PRIMARY KEY, "ownerId" uuid, "localDateTime" timestamptz,
+    "deletedAt" timestamptz, visibility text, width integer, height integer, type text, "livePhotoVideoId" uuid,
+    "originalFileName" text, "duplicateId" uuid);
+CREATE TABLE {schema}.asset_edit (id serial PRIMARY KEY, "assetId" uuid, action text, parameters jsonb,
+    sequence integer);
+CREATE TABLE {schema}.asset_face (id uuid PRIMARY KEY, "assetId" uuid, "deletedAt" timestamptz,
+    "imageWidth" integer, "imageHeight" integer);
+"""
+)
+DROP_SQL = sql.SQL("DROP SCHEMA {schema} CASCADE")
+INSERT_ASSET = sql.SQL(
+    'INSERT INTO {schema}.asset (id, "ownerId", visibility, width, height, type, "originalFileName", '
+    '"duplicateId") VALUES (%s, %s, %s, %s, %s, %s, %s, %s)'
+)
+INSERT_EDIT = sql.SQL(
+    'INSERT INTO {schema}.asset_edit ("assetId", action, parameters, sequence) VALUES (%s, %s, %s::jsonb, %s)'
+)
+INSERT_FACE = sql.SQL(
+    'INSERT INTO {schema}.asset_face (id, "assetId", "deletedAt", "imageWidth", "imageHeight") '
+    "VALUES (%s, %s, %s, 400, 300)"
+)
+UPDATE_ASSET = sql.SQL("UPDATE {schema}.asset SET {column} = %s WHERE id = %s")
+
+
+def asset_id(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+MINE = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
+OTHER = "0d0d0d0d-0d0d-4d0d-8d0d-0d0d0d0d0d0d"
+GROUP = "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e"
+
+
+class Scratch:
+    """A scratch schema read through `PostgresSuspectReads` with a search path naming only it."""
+
+    def __init__(self, url: str) -> None:
+        self.schema = f"peoplemerge_orientation_{uuid.uuid4().hex[:12]}"
+        self.url = url
+        self.options = conninfo.make_conninfo(url, options=f"-c search_path={self.schema}")
+
+    def run(self, template: sql.SQL, params: Sequence[object] | None = None, **names: str) -> None:
+        identifiers = {key: sql.Identifier(value) for key, value in names.items()}
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(template.format(schema=sql.Identifier(self.schema), **identifiers), params)
+
+    def add(
+        self,
+        n: int,
+        owner: str = MINE,
+        size: tuple[int, int] = (400, 300),
+        kind: str = "IMAGE",
+        name: str = "photo.jpg",
+        group: str | None = None,
+    ) -> str:
+        self.run(INSERT_ASSET, (asset_id(n), owner, "timeline", size[0], size[1], kind, name, group))
+        return asset_id(n)
+
+    def reads(self, owner: str = MINE) -> PostgresSuspectReads:
+        return PostgresSuspectReads(self.options, lambda: owner)
+
+
+@pytest.fixture
+def scratch() -> Iterator[Scratch]:
+    assert DATABASE_URL is not None
+    lab = Scratch(DATABASE_URL)
+    lab.run(SCHEMA_SQL)
+    try:
+        yield lab
+    finally:
+        lab.run(DROP_SQL)
+
+
+def test_only_the_owners_editable_images_on_the_timeline_are_admitted(scratch: Scratch) -> None:
+    image = scratch.add(1)
+    others = [
+        scratch.add(2, owner=OTHER),
+        scratch.add(3, kind="VIDEO"),
+        scratch.add(4, name="clip.GIF"),
+        scratch.add(5, name="logo.svg"),
+        scratch.add(6, size=(0, 0)),
+        scratch.add(7),
+        scratch.add(8),
+        scratch.add(9),
+    ]
+    scratch.run(UPDATE_ASSET, ("archive", others[5]), column="visibility")
+    scratch.run(UPDATE_ASSET, ("2024-01-01", others[6]), column="deletedAt")
+    scratch.run(UPDATE_ASSET, (asset_id(3), others[7]), column="livePhotoVideoId")
+    with scratch.reads().open() as session:
+        assert session.admitted([image, *others]) == {image: (400, 300)}
+
+
+def test_the_duplicate_images_edits_and_face_counts_are_the_owners_only(scratch: Scratch) -> None:
+    first = scratch.add(1, size=(400, 300), group=GROUP)
+    second = scratch.add(2, size=(300, 400), group=GROUP)
+    scratch.add(3, owner=OTHER, group=GROUP)
+    scratch.add(4, kind="VIDEO", group=GROUP)
+    theirs = scratch.add(5, owner=OTHER)
+    scratch.run(INSERT_EDIT, (first, "rotate", '{"angle": 90}', 1))
+    scratch.run(INSERT_EDIT, (first, "crop", '{"x": 0, "y": 0, "width": 10, "height": 10}', 0))
+    scratch.run(INSERT_EDIT, (theirs, "rotate", '{"angle": 180}', 0))
+    scratch.run(INSERT_FACE, (asset_id(101), first, None))
+    scratch.run(INSERT_FACE, (asset_id(102), first, None))
+    scratch.run(INSERT_FACE, (asset_id(103), first, "2024-01-01"))
+    scratch.run(INSERT_FACE, (asset_id(104), theirs, None))
+    with scratch.reads().open() as session:
+        assert session.duplicate_images() == [
+            DuplicateImage(first, 400, 300, GROUP),
+            DuplicateImage(second, 300, 400, GROUP),
+        ]
+        assert session.edits([first, second, theirs]) == {
+            first: [
+                {"action": "crop", "parameters": {"x": 0, "y": 0, "width": 10, "height": 10}},
+                {"action": "rotate", "parameters": {"angle": 90}},
+            ]
+        }
+        assert session.face_counts([first, second, theirs]) == {first: 2, second: 0}
+        assert session.faces([first, second, theirs]) == {
+            first: [AssetFace(asset_id(101), 400, 300), AssetFace(asset_id(102), 400, 300)]
+        }

@@ -1,22 +1,11 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearJsonCache } from "./hooks";
 import Inspector from "./Inspector";
+import { serveFlag, sizedObserver } from "./testStubs";
 import type { AssetFace, AssetFaces, Box, Candidate } from "./types";
 
 let frameSize = { width: 0, height: 0 };
-
-class SizedObserver {
-  private readonly callback: ResizeObserverCallback;
-  constructor(callback: ResizeObserverCallback) {
-    this.callback = callback;
-  }
-  observe(): void {
-    this.callback([{ contentRect: frameSize } as ResizeObserverEntry], this as unknown as ResizeObserver);
-  }
-  unobserve(): void {}
-  disconnect(): void {}
-}
 
 function serve(asset: AssetFaces | null): void {
   vi.stubGlobal(
@@ -53,9 +42,11 @@ function candidate(assetId: string): Candidate {
   };
 }
 
-function show(assetId: string): void {
-  render(<Inspector candidate={candidate(assetId)} anchor={null} anchorId="anchor" externalUrl={null} maxDistance={0.5} onOpenLightbox={vi.fn()} />);
-}
+const inspector = (assetId: string) => (
+  <Inspector candidate={candidate(assetId)} anchor={null} anchorId="anchor" externalUrl={null} maxDistance={0.5} onOpenLightbox={vi.fn()} />
+);
+
+const show = (assetId: string) => render(inspector(assetId));
 
 const face = (id: string, box: Box, width: number, height: number, boxEdited: boolean): AssetFace => ({
   id,
@@ -70,7 +61,7 @@ const face = (id: string, box: Box, width: number, height: number, boxEdited: bo
 
 const photo = () => within(screen.getByTestId("photo-frame")).queryByRole("img", { name: "Source photo" });
 
-beforeEach(() => vi.stubGlobal("ResizeObserver", SizedObserver));
+beforeEach(() => vi.stubGlobal("ResizeObserver", sizedObserver(() => frameSize)));
 
 afterEach(() => {
   cleanup();
@@ -103,5 +94,75 @@ describe("Inspector source photo", () => {
     show("down");
     await waitFor(() => expect(photo()?.getAttribute("src")).toBe("/img/asset/down?size=preview"));
     expect(screen.queryAllByTestId("face-box")).toHaveLength(0);
+  });
+});
+
+describe("Inspector flag", () => {
+  const plain: AssetFaces = { asset_id: "plain", photo_date: "2020-01-01T00:00:00", edited: false, edit_angle: 0, faces: [] };
+  const ok = { status: 200, body: { asset_id: "plain", added: true } };
+  const flagButton = () => screen.getByRole("button", { name: /Photo is sideways|Flagging/ });
+
+  it("posts the asset id and says the photo is on the tab", async () => {
+    frameSize = { width: 400, height: 300 };
+    const served = serveFlag(plain, ok);
+    show("plain");
+    fireEvent.click(flagButton());
+    expect((await screen.findByRole("status")).textContent).toBe("Flagged. It is on the Orientation tab.");
+    expect(served.posts).toEqual([{ asset_id: "plain" }]);
+  });
+
+  it("says an already queued photo had its proposal cleared", async () => {
+    frameSize = { width: 400, height: 300 };
+    serveFlag(plain, { status: 200, body: { asset_id: "plain", added: false } });
+    show("plain");
+    fireEvent.click(flagButton());
+    expect((await screen.findByRole("status")).textContent).toContain("proposed turn is cleared");
+  });
+
+  it("shows the reason when the route rejects the asset, and allows another try", async () => {
+    frameSize = { width: 400, height: 300 };
+    const served = serveFlag(plain, { status: 422, body: { detail: "A video is not a photo the read admits" } });
+    show("plain");
+    fireEvent.click(flagButton());
+    expect((await screen.findByRole("alert")).textContent).toBe("A video is not a photo the read admits");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(flagButton().getAttribute("aria-disabled")).toBe("false");
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(served.posts).toHaveLength(2));
+  });
+
+  it("ignores a second click while the flag is in flight and keeps focus on the button", async () => {
+    frameSize = { width: 400, height: 300 };
+    const served = serveFlag(plain, ok, true);
+    show("plain");
+    flagButton().focus();
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Flagging..." }).getAttribute("aria-disabled")).toBe("true"));
+    fireEvent.click(screen.getByRole("button", { name: "Flagging..." }));
+    expect(served.posts).toHaveLength(1);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Flagging..." }));
+    served.release();
+    await screen.findByRole("status");
+  });
+
+  it("keeps the result off the next photo, and drops a late answer for the previous one", async () => {
+    frameSize = { width: 400, height: 300 };
+    const served = serveFlag(plain, ok, true);
+    const view = show("a");
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(served.posts).toHaveLength(1));
+    view.rerender(inspector("b"));
+    expect(flagButton().textContent).toBe("Photo is sideways");
+    fireEvent.click(flagButton());
+    await waitFor(() => expect(served.posts).toHaveLength(2));
+    served.release(1);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(flagButton().textContent).toBe("Flagging...");
+    expect(screen.queryByRole("status")).toBeNull();
+    served.release();
+    await screen.findByRole("status");
+    expect(flagButton().textContent).toBe("Photo is sideways");
   });
 });

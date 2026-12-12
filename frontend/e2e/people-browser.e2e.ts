@@ -20,6 +20,9 @@ async function findPerson(page: Page, base: string, id: string) {
   return searchFor(page, id);
 }
 
+const firstCardFaces = async (page: Page) =>
+  Number(((await personCards(page).first().getAttribute("aria-label")) ?? "").match(/, ([\d,]+) faces?/)?.[1]?.replace(/,/g, ""));
+
 const shownIds = (page: Page, limit: number) =>
   cards(page).evaluateAll((elements, count) => elements.slice(0, count).map((element) => element.getAttribute("data-candidate-id")), limit);
 
@@ -45,7 +48,7 @@ test("the browser lists every person, the controls change the listing, and the t
 
   await page.getByLabel("Min faces").fill("5");
   await expect.poll(fewer).toBe(true);
-  const first = Number(((await personCards(page).first().getAttribute("aria-label")) ?? "").match(/, (\d+) faces?/)?.[1]);
+  const first = await firstCardFaces(page);
   expect(first).toBeGreaterThanOrEqual(5);
   await page.getByLabel("Min faces").fill("1");
   await expect.poll(total).toBe(all);
@@ -53,7 +56,7 @@ test("the browser lists every person, the controls change the listing, and the t
   await page.getByLabel("Sort").selectOption("name");
   await expect.poll(async () => (await personCards(page).first().getAttribute("aria-label")) ?? "").not.toMatch(/^Unnamed/);
   await page.getByLabel("Sort").selectOption("faces");
-  await expect.poll(async () => Number(((await personCards(page).first().getAttribute("aria-label")) ?? "").match(/, (\d+) faces?/)?.[1])).toBeGreaterThanOrEqual(first);
+  await expect.poll(() => firstCardFaces(page)).toBeGreaterThanOrEqual(first);
 
   await page.getByLabel("Search").fill("zzz-no-such-person");
   await expect(page.getByTestId("people-empty")).toBeVisible();
