@@ -1,7 +1,7 @@
 // The Orientation tab's apply and undo confirmations, and the panel that follows their run (docs/DESIGN.md section 14, Apply).
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ApiError, getJson, getJsonDetailed, immichLink, messageOf, postJson, suspectImageUrl } from "./api";
-import { TILE, TileSheet } from "./ContactSheet";
+import { TILE, TileBadge, TileSheet } from "./ContactSheet";
 import { useMergePolling } from "./hooks";
 import { CheckIcon, WarnIcon } from "./icons";
 import { formatCount, grants, keyUnknown, plural, reasonText, shortId, untestedReason } from "./merge";
@@ -17,10 +17,9 @@ export const RESULTS_SHOWN = 500;
 // What a confirmation is asked for: the accepted turns, or the fixes to undo.
 export type EditRequest = { kind: "apply"; entries: readonly ReviewEntry[] } | { kind: "undo"; suspects: readonly Suspect[] };
 
-export const requestIds = (request: EditRequest): string[] =>
-  request.kind === "apply" ? request.entries.map((entry) => entry.suspect.asset_id) : request.suspects.map((suspect) => suspect.asset_id);
-
 const requestSuspects = (request: EditRequest): Suspect[] => (request.kind === "apply" ? request.entries.map((entry) => entry.suspect) : [...request.suspects]);
+
+export const requestIds = (request: EditRequest): string[] => requestSuspects(request).map((suspect) => suspect.asset_id);
 
 export interface EditModeInfo {
   dryRun: boolean;
@@ -171,7 +170,7 @@ function SheetTile({ suspect, turn }: { suspect: Suspect; turn: 0 | Turn }) {
         className="block h-full w-full object-contain"
         style={{ transform: rotation(turn) }}
       />
-      {turn !== 0 && <span className="absolute bottom-0 left-0 rounded-tr bg-black/75 px-1 text-[11px] leading-4 font-semibold text-white tabular-nums">{turn}°</span>}
+      {turn !== 0 && <TileBadge>{turn}°</TileBadge>}
     </>
   );
 }
