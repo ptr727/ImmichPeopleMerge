@@ -615,6 +615,49 @@ describe("OrientationPage", () => {
     expect(screen.queryByTestId("orientation-run")).toBeNull();
   });
 
+  it("drops the turns a live apply spent once it ends, though the pending filter no longer shows those photos", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    const running: OrientationRun = {
+      run_id: "4",
+      journal_id: 4,
+      kind: "apply",
+      state: "running",
+      mode: "live",
+      outcome: null,
+      totals: { assets: 2 },
+      done: 0,
+      items: [suspect(1), suspect(2)].map((item) => ({ asset_id: item.asset_id, outcome: null, detail: null, change_id: null })),
+      dry_run_reason: null,
+      error: null,
+      started_at: "2026-01-01T00:00:00+00:00",
+      finished_at: null,
+    };
+    server.run = running;
+    render(<Harness />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    for (const n of [1, 2]) {
+      press(n, "2");
+      press(n, "Enter");
+    }
+    expect(screen.getByTestId("accepted-count").textContent).toBe("2 turns accepted");
+    server.queue = [suspect(1, { status: "fixed", undo: { change_id: 7, refused: null } }), server.queue[1]];
+    server.run = {
+      ...running,
+      state: "done",
+      outcome: "partial",
+      done: 1,
+      items: [
+        { ...running.items[0], outcome: "verified", change_id: 7 },
+        { ...running.items[1], outcome: "read failed", detail: "Fetching its edited preview: HTTP 404 Not Found" },
+      ],
+    };
+    await waitFor(() => expect(screen.getByTestId("orientation-run").dataset.state).toBe("done"), { timeout: 3000 });
+    // The turned photo leaves the review, and the one the run could not read keeps its turn to try again.
+    await waitFor(() => expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted"));
+    await waitFor(() => expect(document.querySelector(`[data-asset-id="${suspect(1).asset_id}"]`)).toBeNull());
+    expect(card(2).dataset.accepted).toBe("true");
+  });
+
   it("keeps the picked and accepted turns while another page is shown", async () => {
     serve([suspect(1)]);
     render(<Toggle />);

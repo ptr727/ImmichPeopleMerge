@@ -86,7 +86,7 @@ export default function App() {
         ) : page === "orientation" ? (
           <>
             <OrientationPage session={orientation} externalUrl={status.data?.immich.external_url ?? null} onApply={onApply} onUndo={onUndo} />
-            {edit !== null && <EditConfirm request={edit} status={status.data ?? null} onStarted={onAttach} onAttach={onAttach} onCancel={closeEdit} />}
+            {edit !== null && <EditConfirm request={edit} status={status.data ?? null} onStarted={onAttach} onCancel={closeEdit} />}
           </>
         ) : (
           <div className="h-full overflow-y-auto p-6">

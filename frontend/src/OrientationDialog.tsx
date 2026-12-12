@@ -186,14 +186,12 @@ interface ConfirmProps {
   request: EditRequest;
   // Null while the status is still being read, which holds the confirmation back.
   status: Status | null;
-  // The run the request started, with the assets it sent.
+  // The run to follow: the one the request started, or an Orientation tab run that already held the slot.
   onStarted: (run: OrientationRun) => void;
-  // An Orientation tab run that already held the slot, to follow instead.
-  onAttach: (run: OrientationRun) => void;
   onCancel: () => void;
 }
 
-export function EditConfirm({ request, status, onStarted, onAttach, onCancel }: ConfirmProps) {
+export function EditConfirm({ request, status, onStarted, onCancel }: ConfirmProps) {
   const [sending, setSending] = useState(false);
   const [refusal, setRefusal] = useState<{ text: string; attach: (() => void) | null } | null>(null);
   const [detection, setDetection] = useState<boolean | null>(null);
@@ -223,7 +221,7 @@ export function EditConfirm({ request, status, onStarted, onAttach, onCancel }: 
     setRefusal(null);
     postJson<OrientationRun>(`/api/orientation/${request.kind}`, requestBody(request)).then(onStarted, (error: unknown) => {
       if (error instanceof ApiError && error.status === 409) {
-        void activeRunText(onAttach).then((found) => {
+        void activeRunText(onStarted).then((found) => {
           setSending(false);
           setRefusal(found);
         });
@@ -399,6 +397,15 @@ export function outcomeCounts(run: OrientationRun): string {
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   return [...counts].map(([label, count]) => `${formatCount(count)} ${label.charAt(0).toLowerCase()}${label.slice(1)}`).join(", ");
+}
+
+// The outcomes after which an accepted turn can be sent again as it stands: nothing was written, and its card is still current.
+const RETRYABLE = new Set(["read failed", "pending redraw", "detection pending", "not attempted", "refused"]);
+
+// The assets whose accepted turn a live apply that ended has spent, by landing or by finding the card out of date.
+export function spentTurns(run: OrientationRun): string[] {
+  if (run.kind !== "apply" || run.mode !== "live" || run.state !== "done") return [];
+  return run.items.filter((item) => item.outcome === null || !RETRYABLE.has(item.outcome)).map((item) => item.asset_id);
 }
 
 // The items to list: those needing attention first once the run ended, in run order within each.

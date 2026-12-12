@@ -14,6 +14,7 @@ import {
   requestBody,
   runHeadline,
   shownItems,
+  spentTurns,
   type EditRequest,
 } from "./OrientationDialog";
 import { MERGE_POLL_MS } from "./hooks";
@@ -180,6 +181,14 @@ describe("run results", () => {
     expect(runHeadline(run({ outcome: "stopped", items: [item(1, "verified"), item(2, "not attempted", "stopped")] }))).toBe("Stopped: turned 1 of 2 photos");
     expect(outcomeLabel(item(1, "edited-space faces"), "undo")).toBe("Faces in an edited space");
     expect(outcomeLabel(item(1, "something new"), "apply")).toBe("something new");
+    // A live apply that ended spends the turns that landed or found their card out of date, and keeps the ones to try again.
+    const ended = run({
+      outcome: "partial",
+      items: [item(1, "verified"), item(2, "changed"), item(3, "read failed"), item(4, "not attempted", "stopped"), item(5, "partner fixed")],
+    });
+    expect(spentTurns(ended)).toEqual([id(1), id(2), id(5)]);
+    expect(spentTurns({ ...ended, mode: "dry_run" })).toEqual([]);
+    expect(spentTurns({ ...ended, state: "running" })).toEqual([]);
   });
 
   it("lists the photos needing a look first once the run ended, and caps the list", () => {
@@ -215,7 +224,7 @@ describe("EditConfirm", () => {
         request={applying(suspect(1, { edits: [{ action: "crop", parameters: {} }] }), suspect(2))}
         status={status()}
         onStarted={onStarted}
-        onAttach={vi.fn()}
+
         onCancel={vi.fn()}
       />,
     );
@@ -237,9 +246,9 @@ describe("EditConfirm", () => {
 
   it("holds the confirmation back while the mode is unknown or a live run is refused", async () => {
     serve(() => null);
-    const { rerender } = render(<EditConfirm request={applying(suspect(1))} status={null} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
+    const { rerender } = render(<EditConfirm request={applying(suspect(1))} status={null} onStarted={vi.fn()} onCancel={vi.fn()} />);
     expect((screen.getByRole("button", { name: "Reading the mode..." }) as HTMLButtonElement).disabled).toBe(true);
-    rerender(<EditConfirm request={applying(suspect(1))} status={status({ allowed: false })} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
+    rerender(<EditConfirm request={applying(suspect(1))} status={status({ allowed: false })} onStarted={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByTestId("edit-blocked").textContent).toContain("Turning photos is off.");
     expect((screen.getByRole("button", { name: "Reading the queue..." }) as HTMLButtonElement).disabled).toBe(true);
     await waitFor(() => expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(true));
@@ -247,7 +256,7 @@ describe("EditConfirm", () => {
 
   it("waits for the queue read, so a running detection is warned of before the run starts", async () => {
     serve(() => null);
-    render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
+    render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onCancel={vi.fn()} />);
     expect((screen.getByRole("button", { name: "Reading the queue..." }) as HTMLButtonElement).disabled).toBe(true);
     await waitFor(() => expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(false));
     expect(document.querySelector('[data-warning="detection"]')).not.toBeNull();
@@ -257,7 +266,7 @@ describe("EditConfirm", () => {
     const active = run({ kind: "undo", state: "running", outcome: null });
     serve((url) => (url === "/api/orientation/undo" ? answer(409, { detail: "A undo run is active" }) : url === "/api/merge/current" ? answer(200, active) : null));
     const onAttach = vi.fn();
-    render(<EditConfirm request={{ kind: "undo", suspects: [suspect(1, { status: "fixed" })] }} status={status()} onStarted={vi.fn()} onAttach={onAttach} onCancel={vi.fn()} />);
+    render(<EditConfirm request={{ kind: "undo", suspects: [suspect(1, { status: "fixed" })] }} status={status()} onStarted={onAttach} onCancel={vi.fn()} />);
     fireEvent.click(await screen.findByRole("button", { name: "Undo 1 fix" }));
     await waitFor(() => expect(screen.getByTestId("edit-refusal").textContent).toContain("An Orientation tab undo run is active"));
     fireEvent.click(screen.getByRole("button", { name: "Show its progress" }));
@@ -274,7 +283,7 @@ describe("EditConfirm", () => {
           : null,
     );
     const onCancel = vi.fn();
-    render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={onCancel} />);
+    render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onCancel={onCancel} />);
     fireEvent.click(await screen.findByRole("button", { name: "Apply 1 turn" }));
     await waitFor(() => expect(screen.getByTestId("edit-refusal").textContent).toBe("A workbench merge is running, so no photo can be turned until it ends."));
     expect(screen.queryByRole("button", { name: "Show its progress" })).toBeNull();

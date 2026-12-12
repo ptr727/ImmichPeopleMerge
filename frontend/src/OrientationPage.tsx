@@ -8,7 +8,7 @@ import { useSize } from "./hooks";
 import { cardRows, columnsFor, moveFocus, rowIndexOf, stretchedSize, type MoveKey } from "./logic";
 import { plural } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
-import { RunPanel, isOrientationRun, runningRun } from "./OrientationDialog";
+import { RunPanel, isOrientationRun, runningRun, spentTurns } from "./OrientationDialog";
 import ShortcutHelp from "./ShortcutHelp";
 import SuspectCard, {
   CARD_WIDTH,
@@ -553,13 +553,20 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
   }, [setRun]);
 
   // A run that ends changed the queue, so the grid reads it again.
+  // A live apply's spent turns leave the review then, since a read under a status filter may never show those photos again.
   const runState = run === null ? null : `${run.run_id}:${run.state}`;
   const seenRunState = useRef(runState);
   useEffect(() => {
     const before = seenRunState.current;
     seenRunState.current = runState;
-    if (runState !== null && runState !== before && runState.endsWith(":done")) refresh();
-  }, [runState, refresh]);
+    if (runState === null || runState === before || !runState.endsWith(":done")) return;
+    const ended = runRef.current;
+    if (ended !== null) {
+      const spent = spentTurns(ended);
+      if (spent.length > 0) setReview((previous) => drop(previous, spent));
+    }
+    refresh();
+  }, [runState, refresh, setReview]);
 
   const { width } = useSize(scrollEl);
   const columns = width > 0 ? columnsFor(width - PAD * 2, CARD_WIDTH, GAP) : 4;
