@@ -1578,8 +1578,8 @@ Enter on an accepted card un-accepts it.
 Picking another turn, or pressing 1, drops the card's acceptance, so an accepted turn is always the one its card shows.
 Dismissing a card drops its pick.
 So does a fresh read of the queue that shows the suspect no longer pending, or with another edit fingerprint.
-So does the end of a live apply, for each of its photos except the ones it skipped to try again.
-Those are the photos left as read failed, pending redraw, detection pending, not attempted, refused, or not applied.
+So does the end of a live apply, for each of its photos except one where nothing was written and the card is still current.
+Those photos, left as read failed, pending redraw, detection pending, not attempted, refused, or not applied, keep their turns.
 A dry run keeps every turn.
 A turn is relative to the edits it was picked against.
 The tab counts the accepted turns and offers to clear them.
