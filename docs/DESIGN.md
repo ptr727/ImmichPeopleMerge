@@ -1788,7 +1788,7 @@ The routes follow the HTTP API rules in section 5, with JSON bodies only.
 | `POST /api/orientation/flags` | `{asset_id}` adds a workbench flag and answers `{asset_id, added}`. 422 for an id that is not a UUID or an asset the owner-scoped read rejects |
 | `POST /api/orientation/dismiss` | `{asset_ids}` dismisses suspects and answers `{changed, skipped}`, each skipped id with the status it shows, `null` where it is not queued |
 | `POST /api/orientation/restore` | `{asset_ids}` returns dismissed suspects to pending, with the same answer as dismiss |
-| `POST /api/orientation/unpair` | `{asset_ids}` clears the pair link on both rows of each asset's pair and answers `{changed, skipped}`, each skipped id one with no link |
+| `POST /api/orientation/unpair` | `{asset_ids}` clears the pair link on both rows of each asset's pair and answers `{changed, skipped}`. A skipped id had no link |
 | `POST /api/orientation/apply` | `{items: [{asset_id, turn, edits_fingerprint}]}` starts an apply run and answers 202 with its state document. 403 for a live run on an untested version, 409 while any run is active |
 | `POST /api/orientation/undo` | `{asset_ids}` starts an undo run of each asset's fix, with the same answers as apply |
 | `GET /api/orientation/changes?asset_id=&limit=` | Journal rows newest first, with their ids, outcomes, and whether each is an asset's fix. Each also carries its before and after lists, its face ids, `undo_of`, `ready_at`, and whether its redraw expired. `limit` is 1 to 500 with a default of 50 |
