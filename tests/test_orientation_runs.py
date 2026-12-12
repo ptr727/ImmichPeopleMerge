@@ -45,7 +45,7 @@ def asset_id(n: int) -> str:
     return f"00000000-0000-4000-8000-{n:012d}"
 
 
-A, B = asset_id(1), asset_id(2)
+A, B, C = asset_id(1), asset_id(2), asset_id(3)
 
 
 def rotate(angle: int) -> dict[str, Any]:
@@ -459,6 +459,10 @@ def test_the_proxy_revalidates_until_the_redraw_and_for_a_day_after(tmp_path: Pa
     # A read that fails answers no-cache, the side that never keeps a stale preview.
     stub.reads_fail = "the database is down"
     assert harness.queue.needs_revalidation(A)
+    # A change still being written may already be in Immich, before its answer and before any redraw.
+    stub.reads_fail = None
+    state.journal_change(tmp_path, NewChange(None, B, "live", [], ROTATE_90, "x", [], "sent"), clear_proposal=False)
+    assert harness.queue.needs_revalidation(B)
 
 
 def test_partner_fixed_refuses_an_apply_never_an_undo_and_unpair_frees_the_partner(tmp_path: Path) -> None:
@@ -546,18 +550,29 @@ def test_the_startup_sweep_marks_a_sent_change_interrupted(tmp_path: Path) -> No
         None,
         {"items": []},
         "live",
-        {"items": [{"asset_id": A, "outcome": "sent"}, {"asset_id": B, "outcome": None}]},
+        {
+            "items": [
+                {"asset_id": A, "outcome": "sent"},
+                {"asset_id": B, "outcome": None},
+                {"asset_id": C, "outcome": None},
+            ]
+        },
         "apply",
     )
     change_id = state.journal_change(
         tmp_path, NewChange(journal_id, A, "live", [], ROTATE_90, "x", [], "sent"), clear_proposal=True
+    )
+    # The results are saved only now and then, so B's change landed after the last save and only the journal has it.
+    verified = state.journal_change(
+        tmp_path, NewChange(journal_id, B, "live", [], ROTATE_90, "x", [], "verified"), clear_proposal=True
     )
     RunManager(tmp_path, [APPLY, UNDO])
     assert state.list_changes(tmp_path, A, 1)[0].outcome == "interrupted"
     document = RunManager(tmp_path, [APPLY, UNDO]).get(str(journal_id))
     assert document is not None
     assert document["outcome"] == "interrupted"
-    assert [item["outcome"] for item in document["items"]] == ["interrupted", "not attempted"]
+    assert [item["outcome"] for item in document["items"]] == ["interrupted", "verified", "not attempted"]
+    assert [item.get("change_id") for item in document["items"]] == [change_id, verified, None]
     # An interrupted change has landed, so a write that may have reached Immich is still tracked.
     assert state.asset_changes(tmp_path, [A])[A][0].id == change_id
 

@@ -683,20 +683,24 @@ def set_ready(config_dir: Path, change_id: int, *, expired: bool = False) -> tup
     return str(row[0]), REDRAW_EXPIRED in (row[1] or "")
 
 
-def asset_changes(config_dir: Path, asset_ids: Collection[str] | None = None) -> dict[str, list[EditChange]]:
-    """Each asset's landed changes, applies and undos together, newest first, for the given assets or every asset.
+def asset_changes(
+    config_dir: Path, asset_ids: Collection[str] | None = None, outcomes: tuple[str, ...] = LANDED_OUTCOMES
+) -> dict[str, list[EditChange]]:
+    """Each asset's changes whose outcome is in `outcomes`, applies and undos together, newest first.
 
-    A change has landed where its outcome is one of `LANDED_OUTCOMES`, since each may have reached Immich.
+    It reads the given assets, or every asset where none are given.
+    By default it reads the landed changes, whose outcome is one of `LANDED_OUTCOMES`, since each may have reached
+    Immich.
     """
     if asset_ids is not None and not asset_ids:
         return {}
-    outcomes = ", ".join("?" for _ in LANDED_OUTCOMES)
-    query = f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes WHERE outcome IN ({outcomes})"
-    params: tuple[str, ...] = LANDED_OUTCOMES
+    marks = ", ".join("?" for _ in outcomes)
+    query = f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes WHERE outcome IN ({marks})"
+    params: tuple[str, ...] = outcomes
     if asset_ids is not None:
         # One JSON parameter, so a listing of any size stays under SQLite's limit on bound variables.
         query += " AND asset_id IN (SELECT value FROM json_each(?))"
-        params = (*LANDED_OUTCOMES, json.dumps(sorted(set(asset_ids))))
+        params = (*outcomes, json.dumps(sorted(set(asset_ids))))
     with closing(open_state(config_dir)) as conn:
         rows = conn.execute(f"{query} ORDER BY id DESC", params).fetchall()
     found: dict[str, list[EditChange]] = {}
@@ -721,11 +725,18 @@ def list_changes(config_dir: Path, asset_id: str | None, limit: int) -> list[Edi
     return [_change(row) for row in rows]
 
 
-def interrupt_sent_changes(conn: sqlite3.Connection, journal_id: int) -> None:
-    """Set each change a run left `sent` to `interrupted`, in the startup sweep's transaction."""
+def interrupt_sent_changes(conn: sqlite3.Connection, journal_id: int) -> dict[str, tuple[int, str | None, str | None]]:
+    """Set each change a run left `sent` to `interrupted`, in the startup sweep's transaction.
+
+    Answer each change the run journaled, by its asset, as its id, outcome, and detail after that update.
+    """
     conn.execute(
         "UPDATE asset_edit_changes SET outcome = 'interrupted' WHERE run_id = ? AND outcome = 'sent'", (journal_id,)
     )
+    rows = conn.execute(
+        "SELECT asset_id, id, outcome, detail FROM asset_edit_changes WHERE run_id = ? ORDER BY id", (journal_id,)
+    ).fetchall()
+    return {str(asset_id): (int(change_id), outcome, detail) for asset_id, change_id, outcome, detail in rows}
 
 
 def open_detection_requests(config_dir: Path, asset_id: str, since: str | None) -> list[str]:

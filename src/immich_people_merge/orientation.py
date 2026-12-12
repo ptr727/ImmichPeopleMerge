@@ -13,6 +13,7 @@ import json
 import math
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
@@ -71,6 +72,8 @@ REDRAW_WAIT = timedelta(hours=24)
 # How long after a change turns ready the asset proxy still asks the browser to revalidate, its own cache lifetime.
 # So a preview served while an early signal set `ready_at` is not kept past the real redraw.
 REVALIDATE_AFTER_READY = timedelta(days=1)
+# How often a running apply or undo saves its results to its journal row, which every save rewrites whole.
+RESULTS_SAVE_SECONDS = 2.0
 # Where the admin key cannot read queues, how long a detection request holds an asset as `detection pending`.
 DETECTION_FALLBACK = timedelta(hours=1)
 EDIT_PERMISSIONS = ("asset.edit.get", "asset.edit.create", "asset.edit.delete")
@@ -728,7 +731,7 @@ class Orientation:
 
         That holds while the current change, an apply or an undo, is not ready.
         It holds for `REVALIDATE_AFTER_READY` after it turned ready too, so a preview served early is not kept.
-        An expired change ends it.
+        An expired change ends it, and a change still being written, `sent`, starts it before Immich answers.
         The journal is read first, so an asset with no landed change costs no database read.
         Its edits are read from `asset_edit`, never the store, so the rule holds while the store loads or lags.
         A failed read answers `no-cache`, the side that never keeps a stale preview.
@@ -737,9 +740,12 @@ class Orientation:
             canonical = check_uuid(asset_id, "asset id")
         except ValueError:
             return False
-        changes = state.asset_changes(self._config_dir, [canonical]).get(canonical, [])
+        outcomes = (*state.LANDED_OUTCOMES, "sent")
+        changes = state.asset_changes(self._config_dir, [canonical], outcomes).get(canonical, [])
         if not changes:
             return False
+        if any(change.outcome == "sent" for change in changes):
+            return True
         try:
             with self._reads.open() as session:
                 live = session.edits([canonical]).get(canonical, [])
@@ -1237,6 +1243,7 @@ class EditRun(Run):
         self._items = items
         self._reason = dry_run_reason
         self._after_run = after_run
+        self._saved = time.monotonic()
 
     def results(self) -> dict[str, Any]:
         with self._lock:
@@ -1246,10 +1253,17 @@ class EditRun(Run):
         return self.results()
 
     def _set(self, index: int, outcome: str, detail: str | None, change_id: int | None) -> None:
-        """Record an item's outcome and save the results, so a change in flight is in the journal row too."""
+        """Record an item's outcome, and save the results at most every `RESULTS_SAVE_SECONDS`.
+
+        The change journal holds each change before it is sent, so the startup sweep rebuilds what a save missed.
+        """
         with self._lock:
             self._items[index].update(outcome=outcome, detail=detail, change_id=change_id)
-        state.save_merge_results(self._config_dir, self.journal_id, self.results())
+            due = time.monotonic() >= self._saved + RESULTS_SAVE_SECONDS
+            if due:
+                self._saved = time.monotonic()
+        if due:
+            state.save_merge_results(self._config_dir, self.journal_id, self.results())
 
     def _execute(self) -> None:
         for index, item in enumerate(self._items):
@@ -1318,14 +1332,17 @@ def sweep_edit_run(
     """Close an apply or undo row the process did not finish, in the startup sweep's transaction.
 
     Each change it left `sent` becomes `interrupted`, in the journal and in the row's results, since it may have
-    reached Immich. An item it never reached is `not attempted`.
+    reached Immich. The results are saved only now and then, so an item's change in the journal decides its outcome.
+    An item with no change and no saved outcome is `not attempted`.
     """
-    state.interrupt_sent_changes(conn, journal_id)
+    journaled = state.interrupt_sent_changes(conn, journal_id)
     items: list[dict[str, Any]] = []
     for item in cast("list[dict[str, Any]]", results.get("items", [])):
-        if item.get("outcome") == "sent":
-            items.append({**item, "outcome": "interrupted"})
-        elif item.get("outcome") is None:
+        change = journaled.get(str(item.get("asset_id")))
+        if change is not None:
+            change_id, outcome, detail = change
+            items.append({**item, "outcome": outcome, "detail": detail, "change_id": change_id})
+        elif item.get("outcome") in (None, "sent"):
             items.append({**item, "outcome": NOT_ATTEMPTED, "detail": "interrupted"})
         else:
             items.append(item)

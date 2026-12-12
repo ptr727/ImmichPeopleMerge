@@ -1650,6 +1650,8 @@ A failure the run did not expect, after step 5, records that asset's change as `
 A dry run takes steps 1 to 4, reading the edits from `asset_edit` where the key cannot GET them.
 It journals each change as `simulated` and sends nothing.
 At startup, a change still `sent` from a run the process did not finish becomes `interrupted`, as a merge journal row does.
+A run saves its results to its journal row every few seconds rather than per asset, since each save rewrites the row whole.
+The startup sweep rebuilds an unfinished run's items from the changes it journaled, so a save it missed loses no change.
 
 A change has **landed** where its outcome is `verified`, `unknown`, or `interrupted`, since each may have reached Immich.
 **A fixed asset** is one whose edits, read from `asset_edit`, equal the after list of one of its landed applies.
@@ -1758,6 +1760,7 @@ The asset proxy serves an asset whose current change is not yet ready with `Cach
 It does so for a day after that change's `ready_at` too, the proxy's own cache lifetime.
 So a preview served while an early signal set `ready_at` is not kept past the real redraw.
 An expired change ends it.
+A change still `sent` is served with `no-cache` too, since its write may already be in Immich before the run hears back.
 The proxy reads the change journal first, and only for an asset with a landed change reads its edits from `asset_edit`, owner-scoped.
 It never reads the store for this, so the rule holds while the store loads or lags.
 A read that fails answers `no-cache`, the side that never keeps a stale preview.
