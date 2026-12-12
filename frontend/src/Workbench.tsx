@@ -3,7 +3,7 @@ import Busy from "./Busy";
 import CandidateGrid, { DENSITIES, GAP, PAD, type Density, type Reveal } from "./CandidateGrid";
 import DistanceSlider from "./DistanceSlider";
 import { Chip, Segmented, chip } from "./controls";
-import { faceUrl, getJson } from "./api";
+import { faceUrl, getJson, isAbort } from "./api";
 import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
@@ -14,7 +14,7 @@ import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, presetChips, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { clearJsonCache, personLabel, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
+import { MERGE_POLL_MS, clearJsonCache, personLabel, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -40,7 +40,7 @@ import {
   type Row,
   type SortKey,
 } from "./logic";
-import type { Candidate, CandidatesResponse, FaceSettingsDocument, MergeRun, Person, Status } from "./types";
+import type { ActiveRun, Candidate, CandidatesResponse, FaceSettingsDocument, MergeRun, OrientationRun, Person, Status } from "./types";
 
 export const HOVER_DWELL_MS = 300;
 const EMPTY_BOUNDS = { min: 0, max: 0.6, initial: 0.4 };
@@ -104,6 +104,31 @@ const targetIds = (target: ConfirmTarget): Set<string> => new Set([...target.cho
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 const nameOf = (person: Person | null): string => (person ? personName(person) : "...");
+
+// The workbench's merge views attach only to a merge run, so a run of another kind is named and holds off every merge.
+const otherRunText = (run: OrientationRun): string =>
+  `An Orientation tab ${run.kind} run is active, so no merge can start until it ends.`;
+
+// Re-reads a run of another kind until it ends, so the merge it holds off returns without a reload.
+// A failed read keeps the run shown and reads again.
+function useOtherRunWatch(run: OrientationRun | null, setRun: (run: OrientationRun | null) => void): void {
+  useEffect(() => {
+    if (run === null) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      getJson<OrientationRun>(`/api/merge/${encodeURIComponent(run.run_id)}`, controller.signal).then(
+        (next) => setRun(next.state === "running" ? next : null),
+        (failure: unknown) => {
+          if (!isAbort(failure)) setRun({ ...run });
+        },
+      );
+    }, MERGE_POLL_MS);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [run, setRun]);
+}
 
 export function readRoute(): { anchor: string | null; mode: OpenMode } {
   const params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
@@ -375,8 +400,10 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   const onCardLeave = cancelDwell;
   useEffect(() => cancelDwell, [cancelDwell]);
 
+  const [otherRun, setOtherRun] = useState<OrientationRun | null>(null);
+  useOtherRunWatch(otherRun, setOtherRun);
   const mergeInfo = status ? mergeMode(status) : null;
-  const canMerge = counts.visible.length > 0 && mergeInfo !== null;
+  const canMerge = counts.visible.length > 0 && mergeInfo !== null && otherRun === null;
   // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.
   const openConfirm = useCallback(() => {
     if (!canMerge || data === null) return;
@@ -385,12 +412,16 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
     setDialog({ kind: "confirm", target: { anchorId: data.anchor_id, chosen: counts.visible, hiddenSelected, view } });
   }, [canMerge, data, visible, scoped.selected, counts.visible, view]);
 
-  // A run that is still going when the page loads gets its progress view back, whatever anchor is open.
+  // A merge run that is still going when the page loads gets its progress view back, whatever anchor is open.
+  // A run of another kind gets no merge view: it is shown as active, and no merge starts until it ends.
   useEffect(() => {
     const controller = new AbortController();
     // A 404 means no run is going, and any other failure leaves the workbench as it is.
-    getJson<MergeRun>("/api/merge/current", controller.signal).then(
-      (run) => setDialog((previous) => previous ?? { kind: "run", run, readOnly: false }),
+    getJson<ActiveRun>("/api/merge/current", controller.signal).then(
+      (run) => {
+        if (run.kind === "merge") setDialog((previous) => previous ?? { kind: "run", run, readOnly: false });
+        else setOtherRun(run);
+      },
       () => undefined,
     );
     return () => controller.abort();
@@ -648,13 +679,18 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
             type="button"
             onClick={openConfirm}
             disabled={!canMerge}
-            title={canMerge ? "Merge the selected candidates (M)" : "Select candidates to merge"}
+            title={canMerge ? "Merge the selected candidates (M)" : otherRun !== null ? otherRunText(otherRun) : "Select candidates to merge"}
             className="h-9 rounded-md bg-accent px-4 text-sm font-semibold text-on-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45"
           >
             {merge}
           </button>
         </div>
       </div>
+      {otherRun !== null && (
+        <p role="status" className="border-b border-line bg-warn-bg px-3 py-1.5 text-sm text-warn-fg" data-testid="other-run-note">
+          {otherRunText(otherRun)}
+        </p>
+      )}
       {banner !== null && (
         <>
           {banner.run !== null && (
@@ -835,12 +871,18 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   );
 }
 
-// With no anchor open a run that is still going reopens its progress view over the people browser.
+// With no anchor open a merge run that is still going reopens its progress view over the people browser.
+// The people browser offers no merge, so a run of another kind attaches nothing there.
 function AttachedRun({ onMerged, refresh }: { onMerged: () => void; refresh: () => Promise<RefreshResult> }) {
   const [run, setRun] = useState<MergeRun | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    getJson<MergeRun>("/api/merge/current", controller.signal).then(setRun, () => undefined);
+    getJson<ActiveRun>("/api/merge/current", controller.signal).then(
+      (found) => {
+        if (found.kind === "merge") setRun(found);
+      },
+      () => undefined,
+    );
     return () => controller.abort();
   }, []);
   if (run === null) return null;

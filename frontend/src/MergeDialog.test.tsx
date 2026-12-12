@@ -45,6 +45,7 @@ const info: ConfirmInfo = {
 const running: MergeRun = {
   run_id: "9",
   journal_id: 9,
+  kind: "merge",
   state: "running",
   mode: "live",
   outcome: null,
@@ -99,6 +100,28 @@ describe("MergeDialog", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" })));
     await waitFor(() => expect(screen.getByTestId("merge-refusal").textContent).toContain("A merge is already running"));
     expect(screen.getByRole("button", { name: "Show the running merge" })).toBeTruthy();
+  });
+
+  it("names an orientation run rather than opening a merge view for it", async () => {
+    const apply = { run_id: "2", journal_id: 2, kind: "apply", state: "running", mode: "live", outcome: null, items: [] };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        url === "/api/merge/current"
+          ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(apply), text: () => Promise.resolve(JSON.stringify(apply)) })
+          : Promise.resolve({ ok: false, status: 409, text: () => Promise.resolve(JSON.stringify({ detail: "An apply run is active" })) }),
+      ),
+    );
+    const onClose = vi.fn();
+    render(<MergeDialog confirm={info} initialRun={null} lookup={new Map()} onClose={onClose} />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Merge 1 person" })));
+    await act(async () => fireEvent.click(await screen.findByRole("button", { name: "Show the running merge" })));
+    await waitFor(() =>
+      expect(screen.getByTestId("merge-refusal").textContent).toBe("An Orientation tab apply run is active, so no merge can start until it ends."),
+    );
+    expect(screen.queryByRole("button", { name: "Show the running merge" })).toBeNull();
+    expect(screen.queryByTestId("merge-progress-text")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("explains an untested Immich version and disables the live merge button", () => {

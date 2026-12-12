@@ -50,6 +50,7 @@ function run(extra: Partial<MergeRun> = {}): MergeRun {
   return {
     run_id: "7",
     journal_id: 7,
+    kind: "merge",
     state: "done",
     mode: "live",
     outcome: "completed",

@@ -229,6 +229,7 @@ for (const size of sizes) {
       const run = (extra: Record<string, unknown>) => ({
         run_id: "9001",
         journal_id: 9001,
+        kind: "merge",
         state: "running",
         mode: "live",
         outcome: null,

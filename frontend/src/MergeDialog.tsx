@@ -21,7 +21,7 @@ import {
   type MergeModeInfo,
 } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
-import type { Candidate, MergeRun, RunPerson } from "./types";
+import type { ActiveRun, Candidate, MergeRun, RunPerson } from "./types";
 
 const ROW = 44;
 
@@ -62,8 +62,15 @@ function Confirm({ info, onStarted, onCancel, onNotReady }: { info: ConfirmInfo;
       if (error instanceof ApiError && error.status === 503) onNotReady?.();
     });
   };
+  // Only a merge run opens the merge progress view; a run of another kind is named instead, and offers no view.
   const showRunning = () => {
-    getJson<MergeRun>("/api/merge/current").then(onStarted, (error: unknown) => setRefusal({ status: null, detail: messageOf(error) }));
+    getJson<ActiveRun>("/api/merge/current").then(
+      (run) => {
+        if (run.kind === "merge") onStarted(run);
+        else setRefusal({ status: null, detail: `An Orientation tab ${run.kind} run is active, so no merge can start until it ends.` });
+      },
+      (error: unknown) => setRefusal({ status: null, detail: messageOf(error) }),
+    );
   };
 
   return (
