@@ -132,6 +132,7 @@ export function describeSuspect(suspect: Suspect, entry: ReviewEntry | undefined
   parts.push(plural(suspect.face_count, "face", "faces"));
   if (suspect.edits.length > 0) parts.push(`edits: ${describeEdits(suspect.edits)}`);
   if (suspect.status !== "pending") parts.push(statusLabel(suspect.status).toLowerCase());
+  if (suspect.status === "fixed" && suspect.undo !== null && suspect.undo.refused !== null) parts.push("undo refused");
   return parts.join(", ");
 }
 
@@ -160,6 +161,13 @@ interface Props {
   onPick: (suspect: Suspect, angle: 0 | Turn) => void;
   onAccept: (suspect: Suspect) => void;
   onDismiss: (suspect: Suspect) => void;
+  // A fixed card's undo, null where the tab offers none.
+  onUndo: ((suspect: Suspect) => void) | null;
+  // Says why a fixed card's undo is refused.
+  onExplainUndo: (suspect: Suspect) => void;
+  onUnpair: (suspect: Suspect) => void;
+  // While an apply or undo run is active, no undo can start.
+  runActive: boolean;
   onFocus: (index: number) => void;
   onKey: (event: React.KeyboardEvent, index: number, suspect: Suspect) => void;
 }
@@ -181,6 +189,9 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
   const image = suspectImageUrl(suspect);
   const restorable = suspect.status === "dismissed";
   const dismissable = suspect.status === "pending" || restorable;
+  const undo = suspect.status === "fixed" ? suspect.undo : null;
+  // A control past the card itself, so the Tab key reaches it from the focused card.
+  const reachable = focused ? 0 : -1;
   return (
     <div
       role="gridcell"
@@ -251,9 +262,7 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
             {confidence !== null && <span className="text-muted tabular-nums"> {confidence}</span>}
             {suspect.pair_asset_id !== null && <span className="text-muted"> pair</span>}
           </span>
-          <span className="shrink-0 text-muted tabular-nums">
-            {plural(suspect.face_count, "face", "faces")}
-          </span>
+          <span className="shrink-0 text-muted tabular-nums">{plural(suspect.face_count, "face", "faces")}</span>
         </div>
         <div className="flex items-center gap-2 truncate text-muted">
           {suspect.status !== "pending" && (
@@ -266,21 +275,55 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
           </span>
         </div>
         <div className="mt-auto flex items-center gap-1.5">
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-pressed={accepted}
-            disabled={!turnable || entry === undefined}
-            title={entry === undefined ? "Pick a turn first, with 2, 3, or 4" : accepted ? "Enter: un-accept this turn" : "Enter: accept this turn"}
-            onClick={(event) => {
-              props.onAccept(suspect);
-              refocus(event);
-            }}
-            className={`${small} inline-flex items-center gap-1 ${accepted ? "bg-accent text-on-accent" : "bg-raised text-fg hover:bg-line"}`}
-          >
-            {accepted && <CheckIcon />}
-            {accepted ? `Accepted ${entry.turn}°` : entry === undefined ? "Accept" : `Accept ${entry.turn}°`}
-          </button>
+          {undo !== null && undo.refused === null && props.onUndo !== null ? (
+            <button
+              type="button"
+              tabIndex={reachable}
+              disabled={busy || props.runActive}
+              title={props.runActive ? "An apply or undo run is active" : "Undo this fix, writing back the edits the photo had before it"}
+              onClick={() => props.onUndo?.(suspect)}
+              className={`${small} bg-raised text-fg hover:bg-line`}
+            >
+              Undo fix
+            </button>
+          ) : undo !== null && undo.refused !== null ? (
+            <button
+              type="button"
+              tabIndex={reachable}
+              title="Show why this fix cannot be undone here"
+              onClick={() => props.onExplainUndo(suspect)}
+              className={`${small} bg-warn-bg text-warn-fg hover:opacity-90`}
+            >
+              Undo refused
+            </button>
+          ) : suspect.status === "partner fixed" ? (
+            <button
+              type="button"
+              tabIndex={reachable}
+              disabled={busy}
+              title="Clear the pair link, so this copy can be turned too"
+              onClick={() => props.onUnpair(suspect)}
+              className={`${small} bg-raised text-fg hover:bg-line`}
+            >
+              Unpair
+            </button>
+          ) : (
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-pressed={accepted}
+              disabled={!turnable || entry === undefined}
+              title={entry === undefined ? "Pick a turn first, with 2, 3, or 4" : accepted ? "Enter: un-accept this turn" : "Enter: accept this turn"}
+              onClick={(event) => {
+                props.onAccept(suspect);
+                refocus(event);
+              }}
+              className={`${small} inline-flex items-center gap-1 ${accepted ? "bg-accent text-on-accent" : "bg-raised text-fg hover:bg-line"}`}
+            >
+              {accepted && <CheckIcon />}
+              {accepted ? `Accepted ${entry.turn}°` : entry === undefined ? "Accept" : `Accept ${entry.turn}°`}
+            </button>
+          )}
           <button
             type="button"
             tabIndex={-1}

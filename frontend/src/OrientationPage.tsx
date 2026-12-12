@@ -8,6 +8,7 @@ import { useSize } from "./hooks";
 import { cardRows, columnsFor, moveFocus, rowIndexOf, stretchedSize, type MoveKey } from "./logic";
 import { plural } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
+import { RunPanel, isOrientationRun, runningRun } from "./OrientationDialog";
 import ShortcutHelp from "./ShortcutHelp";
 import SuspectCard, {
   CARD_WIDTH,
@@ -33,7 +34,22 @@ import SuspectCard, {
   type ReviewEntry,
 } from "./SuspectCard";
 import { missingPages, pagesForRange } from "./people";
-import type { FaceFilter, ImportResult, ScanResult, SearchResult, StatusChange, Suspect, SuspectQuery, SuspectSource, SuspectStatus, SuspectsPage, Turn } from "./types";
+import type {
+  ActiveRun,
+  FaceFilter,
+  ImportResult,
+  OrientationRun,
+  ScanResult,
+  SearchResult,
+  StatusChange,
+  Suspect,
+  SuspectQuery,
+  SuspectSource,
+  SuspectStatus,
+  SuspectsPage,
+  Turn,
+  UnpairResult,
+} from "./types";
 
 const AHEAD = 40;
 export const SEARCH_PRESETS = ["a photo rotated sideways", "an upside-down photo"] as const;
@@ -52,12 +68,16 @@ export interface OrientationSession {
   setFocusIndex: (index: number) => void;
   // The grid's scroll offset, so coming back finds the same place.
   scroll: MutableRefObject<number>;
+  // The tab's apply or undo run, running or ended, until the user closes its results.
+  run: OrientationRun | null;
+  setRun: Dispatch<SetStateAction<OrientationRun | null>>;
 }
 
 export function useOrientationSession(): OrientationSession {
   const [query, setQueryState] = useState<SuspectQuery>(DEFAULT_SUSPECT_QUERY);
   const [review, setReview] = useState<Review>(EMPTY_REVIEW);
   const [focusIndex, setFocusIndex] = useState(0);
+  const [run, setRun] = useState<OrientationRun | null>(null);
   const scroll = useRef(0);
   const queryRef = useRef(query);
   const setQuery = useCallback((patch: Partial<SuspectQuery>) => {
@@ -70,7 +90,7 @@ export function useOrientationSession(): OrientationSession {
     setFocusIndex(0);
     setQueryState(next);
   }, []);
-  return { query, setQuery, review, setReview, focusIndex, setFocusIndex, scroll };
+  return { query, setQuery, review, setReview, focusIndex, setFocusIndex, scroll, run, setRun };
 }
 
 interface Listing {
@@ -481,10 +501,13 @@ interface Props {
   // Opens the apply confirmation with the accepted turns, in the order they were accepted.
   // While it is missing, the apply action stays disabled and says why.
   onApply?: (accepted: ReviewEntry[]) => void;
+  // Opens the undo confirmation for a fixed suspect, and while it is missing no card offers undo.
+  onUndo?: (suspect: Suspect) => void;
 }
 
-export default function OrientationPage({ session, externalUrl, onApply }: Props) {
-  const { query, setQuery, review, setReview, focusIndex: wantedFocus, setFocusIndex, scroll } = session;
+export default function OrientationPage({ session, externalUrl, onApply, onUndo }: Props) {
+  const { query, setQuery, review, setReview, focusIndex: wantedFocus, setFocusIndex, scroll, run, setRun } = session;
+  const runActive = runningRun(run);
   const [version, setVersion] = useState(0);
   const refresh = useCallback(() => setVersion((previous) => previous + 1), []);
   const listing = useSuspects(query, version);
@@ -518,6 +541,33 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     const read = [...pages.values()].flat();
     if (read.length > 0) setReview((previous) => reconcile(previous, read));
   }, [pages, setReview]);
+
+  // A run started before this visit, or before a reload, is followed here too.
+  const runRef = useRef(run);
+  useEffect(() => {
+    runRef.current = run;
+  });
+  useEffect(() => {
+    if (runRef.current !== null) return;
+    const controller = new AbortController();
+    getJsonDetailed<ActiveRun>("/api/merge/current", controller.signal).then(
+      (found) => {
+        if (isOrientationRun(found)) setRun((previous) => previous ?? found);
+      },
+      // No run is active, or the read failed, and either way there is nothing to follow.
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [setRun]);
+
+  // A run that ends changed the queue, so the grid reads it again.
+  const runState = run === null ? null : `${run.run_id}:${run.state}`;
+  const seenRunState = useRef(runState);
+  useEffect(() => {
+    const before = seenRunState.current;
+    seenRunState.current = runState;
+    if (runState !== null && runState !== before && runState.endsWith(":done")) refresh();
+  }, [runState, refresh]);
 
   const { width } = useSize(scrollEl);
   const columns = width > 0 ? columnsFor(width - PAD * 2, CARD_WIDTH, GAP) : 4;
@@ -715,6 +765,34 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     [setReview, refresh, patch, release, refusedWhileBusy, scrollEl],
   );
 
+  const onUnpair = useCallback(
+    (suspect: Suspect) => {
+      if (refusedWhileBusy(suspect)) return;
+      const id = suspect.asset_id;
+      busyRef.current = new Set(busyRef.current).add(id);
+      setBusyIds((previous) => new Set(previous).add(id));
+      setNote(null);
+      postJson<UnpairResult>("/api/orientation/unpair", { asset_ids: [id] })
+        .then(
+          (result) => {
+            setNote(result.changed.includes(id) ? "Unpaired. Both copies show pending unless one has a fix, so this one can be turned." : "Not changed: it has no pair link now.");
+            holds.current.set(id, versionRef.current + 1);
+            refresh();
+          },
+          (error: unknown) => setNote(`Unpair failed: ${messageOf(error)}`),
+        )
+        .finally(() => {
+          if (!holds.current.has(id)) release(id);
+        });
+    },
+    [refresh, release, refusedWhileBusy],
+  );
+
+  const onExplainUndo = useCallback((suspect: Suspect) => {
+    const refused = suspect.undo?.refused ?? null;
+    if (refused !== null) setNote(`Undo is refused. ${refused}`);
+  }, []);
+
   const moveTo = useCallback(
     (next: number) => {
       pendingFocus.current = next;
@@ -801,16 +879,22 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
             <button
               type="button"
               className={primaryClass}
-              disabled={onApply === undefined || accepted.length === 0}
-              aria-describedby={onApply === undefined ? "apply-unavailable" : undefined}
+              disabled={onApply === undefined || accepted.length === 0 || runActive}
+              aria-describedby={onApply === undefined || runActive ? "apply-unavailable" : undefined}
               onClick={() => onApply?.(accepted)}
             >
               Apply {plural(accepted.length, "turn", "turns")}
             </button>
-            {onApply === undefined && (
+            {onApply === undefined ? (
               <span id="apply-unavailable" className="text-xs text-muted">
                 Applying turns is not in this build yet.
               </span>
+            ) : (
+              runActive && (
+                <span id="apply-unavailable" className="text-xs text-muted">
+                  Wait until the run ends.
+                </span>
+              )
             )}
           </div>
         </div>
@@ -825,6 +909,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
           </p>
         )}
       </div>
+      {run !== null && <RunPanel run={run} externalUrl={externalUrl} onState={setRun} onClose={() => setRun(null)} />}
       <div className="relative min-h-0 flex-1">
         {listing.error !== null && total === null && (
           <div role="alert" className="m-6 max-w-xl rounded-lg border border-bad-fg bg-bad-bg p-4 text-sm text-bad-fg" data-testid="suspects-error">
@@ -890,6 +975,10 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
                         onPick={onPick}
                         onAccept={onAccept}
                         onDismiss={onDismiss}
+                        onUndo={onUndo ?? null}
+                        onExplainUndo={onExplainUndo}
+                        onUnpair={onUnpair}
+                        runActive={runActive}
                         onFocus={onFocus}
                         onKey={onKey}
                       />

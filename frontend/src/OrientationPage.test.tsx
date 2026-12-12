@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SUSPECT_QUERY, type ReviewEntry } from "./SuspectCard";
 import OrientationPage, { suspectAt, useOrientationSession, useSuspects } from "./OrientationPage";
 import { sizedObserver } from "./testStubs";
-import type { Suspect, SuspectSource, SuspectStatus } from "./types";
+import type { OrientationRun, Suspect, SuspectSource, SuspectStatus } from "./types";
 
 function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
   return {
@@ -19,6 +19,7 @@ function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
     proposed_turn: 90,
     confidence: 0.9 - n / 100,
     status: "pending",
+    undo: null,
     created_at: "2026-01-01T00:00:00+00:00",
     updated_at: "2026-01-01T00:00:00+00:00",
     ...patch,
@@ -37,11 +38,13 @@ interface Server {
   postGate: Promise<void> | null;
   // A dismiss or restore changes nothing and reports each suspect's current status, while it is set.
   refuse: boolean;
+  // What `GET /api/merge/current` and the run's own read answer, and 404 while it is null.
+  run: OrientationRun | null;
 }
 
 function serve(queue: Suspect[]): Server {
-  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null, refuse: false };
-  const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
+  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null, refuse: false, run: null };
+  const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string, init?: RequestInit) => {
@@ -49,6 +52,11 @@ function serve(queue: Suspect[]): Server {
       if (init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { asset_ids: string[] };
         server.posts.push({ url: parsed.pathname, body });
+        if (parsed.pathname === "/api/orientation/unpair") {
+          const changed = body.asset_ids.filter((id) => server.queue.some((item) => item.asset_id === id && item.pair_asset_id !== null));
+          server.queue = server.queue.map((item) => (changed.includes(item.asset_id) ? { ...item, pair_asset_id: null, status: "pending" } : item));
+          return answer({ changed, skipped: body.asset_ids.filter((id) => !changed.includes(id)) });
+        }
         const answerPost = () => {
           const target: SuspectStatus = parsed.pathname.endsWith("/dismiss") ? "dismissed" : "pending";
           if (server.refuse) {
@@ -60,6 +68,9 @@ function serve(queue: Suspect[]): Server {
           return answer({ changed, skipped: [] });
         };
         return server.postGate === null ? answerPost() : server.postGate.then(answerPost);
+      }
+      if (parsed.pathname.startsWith("/api/merge/")) {
+        return server.run === null ? Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('{"detail":"No run is active"}') }) : answer(server.run);
       }
       server.gets.push(parsed);
       if (server.gate !== null) {
@@ -90,9 +101,9 @@ function serve(queue: Suspect[]): Server {
   return server;
 }
 
-function Harness({ onApply, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; shown?: boolean }) {
+function Harness({ onApply, onUndo, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; onUndo?: (suspect: Suspect) => void; shown?: boolean }) {
   const session = useOrientationSession();
-  return shown ? <OrientationPage session={session} externalUrl="http://immich.example.invalid" onApply={onApply} /> : <p>elsewhere</p>;
+  return shown ? <OrientationPage session={session} externalUrl="http://immich.example.invalid" onApply={onApply} onUndo={onUndo} /> : <p>elsewhere</p>;
 }
 
 function Toggle() {
@@ -525,6 +536,81 @@ describe("OrientationPage", () => {
       [suspect(2).asset_id, 270],
       [suspect(1).asset_id, 90],
     ]);
+  });
+
+  it("offers undo on a fixed card, says why a refused one has none, and unpairs a partner-fixed card", async () => {
+    const reason = "Immich detected face f1 on the edited photo. Change it in Immich's own editor";
+    const server = serve([
+      suspect(1, { status: "fixed", undo: { change_id: 4, refused: null } }),
+      suspect(2, { status: "fixed", undo: { change_id: 5, refused: reason } }),
+      suspect(3, { status: "partner fixed", pair_asset_id: suspect(1).asset_id }),
+    ]);
+    const onUndo = vi.fn();
+    render(<Harness onUndo={onUndo} />);
+    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
+    await waitFor(() => expect(card(3)).toBeTruthy());
+    fireEvent.click(within(card(1)).getByRole("button", { name: "Undo fix" }));
+    expect(onUndo).toHaveBeenCalledWith(server.queue[0]);
+    expect(within(card(2)).queryByRole("button", { name: "Undo fix" })).toBeNull();
+    expect(card(2).getAttribute("aria-label")).toContain("undo refused");
+    fireEvent.click(within(card(2)).getByRole("button", { name: "Undo refused" }));
+    expect(screen.getByTestId("orientation-note").textContent).toBe(`Undo is refused. ${reason}`);
+
+    // The focused card's own control is reached with Tab, and the others' are not.
+    expect(within(card(1)).getByRole("button", { name: "Undo fix" }).tabIndex).toBe(0);
+    expect(within(card(3)).getByRole("button", { name: "Unpair" }).tabIndex).toBe(-1);
+    fireEvent.click(within(card(3)).getByRole("button", { name: "Unpair" }));
+    await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toBe("Unpaired. Both copies show pending unless one has a fix, so this one can be turned."));
+    expect(server.posts).toEqual([{ url: "/api/orientation/unpair", body: { asset_ids: [suspect(3).asset_id] } }]);
+    await waitFor(() => expect(card(3).dataset.status).toBe("pending"));
+  });
+
+  it("offers no undo where none is wired in", async () => {
+    serve([suspect(1, { status: "fixed", undo: { change_id: 4, refused: null } })]);
+    render(<Harness />);
+    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
+    await waitFor(() => expect(card(1)).toBeTruthy());
+    expect(within(card(1)).queryByRole("button", { name: "Undo fix" })).toBeNull();
+  });
+
+  it("follows a run that is active when the tab opens, holds the apply action meanwhile, and reads the queue again when it ends", async () => {
+    const server = serve([suspect(1), suspect(2, { status: "fixed", undo: { change_id: 4, refused: null } })]);
+    const running: OrientationRun = {
+      run_id: "3",
+      journal_id: 3,
+      kind: "apply",
+      state: "running",
+      mode: "live",
+      outcome: null,
+      totals: { assets: 1 },
+      done: 0,
+      items: [{ asset_id: suspect(1).asset_id, outcome: null, detail: null, change_id: null }],
+      dry_run_reason: null,
+      error: null,
+      started_at: "2026-01-01T00:00:00+00:00",
+      finished_at: null,
+    };
+    server.run = running;
+    render(<Harness onApply={vi.fn()} onUndo={vi.fn()} />);
+    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("orientation-run").dataset.state).toBe("running"));
+    press(1, "2");
+    press(1, "Enter");
+    expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("Wait until the run ends.")).toBeTruthy();
+    expect((within(card(2)).getByRole("button", { name: "Undo fix" }) as HTMLButtonElement).disabled).toBe(true);
+
+    const reads = server.gets.length;
+    server.queue = [suspect(1, { status: "fixed", undo: { change_id: 6, refused: null } }), server.queue[1]];
+    server.run = { ...running, state: "done", outcome: "completed", done: 1, items: [{ ...running.items[0], outcome: "verified", change_id: 6 }] };
+    await waitFor(() => expect(screen.getByTestId("orientation-run").dataset.state).toBe("done"), { timeout: 3000 });
+    await waitFor(() => expect(server.gets.length).toBeGreaterThan(reads));
+    await waitFor(() => expect(card(1).dataset.status).toBe("fixed"));
+    // A fresh read that shows the photo fixed drops its accepted turn.
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByTestId("orientation-run")).toBeNull();
   });
 
   it("keeps the picked and accepted turns while another page is shown", async () => {

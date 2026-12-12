@@ -181,3 +181,16 @@ export async function openOrientation(page: Page, base: string): Promise<void> {
   await page.goto(`${base}/#/orientation`);
   await suspectCards(page).first().waitFor();
 }
+
+// Picks a turn on a card with its key, 2 to 4, and accepts it with Enter.
+export async function acceptTurn(page: Page, n: number, key: "2" | "3" | "4"): Promise<void> {
+  await suspectCard(page, n).focus();
+  await page.keyboard.press(key);
+  await page.keyboard.press("Enter");
+}
+
+// The tab's panel of its apply or undo run.
+export const orientationRun = (page: Page) => page.getByTestId("orientation-run");
+
+// One photo's row in the run's results.
+export const runItem = (page: Page, n: number) => orientationRun(page).locator(`[data-testid="run-item"][data-run-asset="${orientationAsset(n)}"]`);

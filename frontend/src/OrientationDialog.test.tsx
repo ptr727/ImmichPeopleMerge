@@ -1,0 +1,303 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  EditConfirm,
+  RESULTS_SHOWN,
+  RunPanel,
+  confirmLabel,
+  editMode,
+  editWarnings,
+  editedSpaceStored,
+  outcomeCounts,
+  outcomeDetail,
+  outcomeLabel,
+  requestBody,
+  runHeadline,
+  shownItems,
+  type EditRequest,
+} from "./OrientationDialog";
+import { MERGE_POLL_MS } from "./hooks";
+import { IdleObserver } from "./testStubs";
+import type { OrientationRun, OrientationRunItem, Status, Suspect } from "./types";
+
+const EDITS = ["asset.edit.get", "asset.edit.create", "asset.edit.delete"];
+
+function status(patch: { dryRun?: boolean; permissions?: string[] | null; present?: boolean; version?: string | null; allowed?: boolean } = {}): Status {
+  return {
+    tool: { version: "1.2.3", config_dir: "/config", settings_error: null },
+    settings: { schema_version: 1, default_distance_cap: 0.6, merge_chunk_size: 50, dry_run: patch.dryRun ?? false, theme: "dark", allow_immich_config_writes: false },
+    immich: { url: "http://immich.example.invalid", external_url: null, reachable: true, version: patch.version === undefined ? "3.4.2" : patch.version, error: null },
+    key: { present: patch.present ?? true, permissions: patch.permissions === undefined ? ["asset.read", ...EDITS] : patch.permissions, error: null },
+    admin_key: { present: false, permissions: null, error: null },
+    modes: { merge_enabled: true, settings_readable: false, settings_writable: false },
+    version_check: { tested_lowest: "3.4.2", tested_highest: "4.0.0", in_range: patch.allowed ?? true, override: false, merge_allowed: patch.allowed ?? true },
+    database: { reachable: true, schema_ok: true, missing: [], counts: {}, error: null },
+  };
+}
+
+const id = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
+  return {
+    asset_id: id(n),
+    width: 400,
+    height: 300,
+    edits: [],
+    edits_fingerprint: `fp-${n}`,
+    face_count: 0,
+    source: "import",
+    pair_asset_id: null,
+    proposed_turn: 90,
+    confidence: 0.8,
+    status: "pending",
+    undo: null,
+    created_at: "2026-01-01T00:00:00+00:00",
+    updated_at: "2026-01-01T00:00:00+00:00",
+    ...patch,
+  };
+}
+
+const applying = (...suspects: Suspect[]): EditRequest => ({ kind: "apply", entries: suspects.map((item) => ({ suspect: item, turn: 90, accepted: true })) });
+
+function item(n: number, outcome: string | null, detail: string | null = null): OrientationRunItem {
+  return { asset_id: id(n), outcome, detail, change_id: outcome === null ? null : n };
+}
+
+function run(patch: Partial<OrientationRun> = {}): OrientationRun {
+  const items = patch.items ?? [item(1, "verified"), item(2, "verified")];
+  return {
+    run_id: "7",
+    journal_id: 7,
+    kind: "apply",
+    state: "done",
+    mode: "live",
+    outcome: "completed",
+    totals: { assets: items.length },
+    done: items.length,
+    items,
+    dry_run_reason: null,
+    error: null,
+    started_at: "2026-01-01T00:00:00+00:00",
+    finished_at: "2026-01-01T00:00:01+00:00",
+    ...patch,
+  };
+}
+
+// A fetch answer both readers take: getJson reads json(), and the detailed readers read text().
+const answer = (status: number, body: unknown) => Promise.resolve({ ok: status < 300, status, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", IdleObserver);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("editMode", () => {
+  it("is live with every edit permission on a tested version", () => {
+    expect(editMode(status())).toEqual({ dryRun: false, reason: null, blocked: null });
+  });
+
+  it("names the setting before the key, and the key's missing permissions after it", () => {
+    expect(editMode(status({ dryRun: true, permissions: [] }))).toEqual({ dryRun: true, reason: "dry_run is true in config/settings.json.", blocked: null });
+    const missing = editMode(status({ permissions: ["asset.edit.get", "asset.edit.create"] }));
+    expect(missing.dryRun).toBe(true);
+    expect(missing.reason).toBe("The API key lacks asset.edit.delete. Without it a fix to a photo with no edits could never be undone, so no fix is made live.");
+    expect(editMode(status({ permissions: ["asset.edit.delete"] })).reason).toBe("The API key lacks asset.edit.get and asset.edit.create.");
+    expect(editMode(status({ permissions: ["all"] })).dryRun).toBe(false);
+  });
+
+  it("refuses a live run where the key is unknown or the version untested, and never a dry run", () => {
+    expect(editMode(status({ permissions: null })).blocked).toMatch(/^The API key's permissions could not be read, so whether it holds asset.edit.get, asset.edit.create, and asset.edit.delete is unknown/);
+    expect(editMode(status({ present: false, permissions: null })).blocked).toMatch(/^No API key is set/);
+    expect(editMode(status({ allowed: false, version: "5.0.0" })).blocked).toMatch(/^Immich 5.0.0 is outside the range this release was tested on \(3.4.2 to 4.0.0\), so turning photos is off\./);
+    expect(editMode(status({ dryRun: true, permissions: null, allowed: false })).blocked).toBeNull();
+  });
+});
+
+describe("editWarnings", () => {
+  const live = { dryRun: false, reason: null, blocked: null };
+
+  it("warns about other edits, and about both copies of a pair only on a live run", () => {
+    const first = suspect(1, { pair_asset_id: id(2), edits: [{ action: "crop", parameters: {} }] });
+    const second = suspect(2, { pair_asset_id: id(1) });
+    const found = editWarnings(applying(first, second), live, false, "3.4.2");
+    expect(found.map((warning) => warning.key)).toEqual(["edits", "pair"]);
+    expect(found[0].text).toBe("1 photo has other edits in Immich. The turn is added to them rather than replacing them.");
+    expect(found[0].items).toEqual(["Photo 000001 (crop)"]);
+    expect(found[1].items).toEqual(["Photo 000002"]);
+    expect(editWarnings(applying(first, second), { ...live, dryRun: true }, false, "3.4.2").map((warning) => warning.key)).toEqual(["edits"]);
+  });
+
+  it("warns while face detection runs, and about faces on a rotated photo only from 4.0.0", () => {
+    const rotated = suspect(3, { edits: [{ action: "rotate", parameters: { angle: 90 } }], face_count: 2, status: "fixed" });
+    const undo: EditRequest = { kind: "undo", suspects: [rotated] };
+    expect(editWarnings(undo, live, true, "3.4.2").map((warning) => warning.key)).toEqual(["detection"]);
+    expect(editWarnings(undo, live, null, "v4.0.0-rc.1").map((warning) => warning.key)).toEqual(["edited-faces"]);
+    expect(editedSpaceStored(null)).toBe(false);
+    expect(editedSpaceStored("3.4.2")).toBe(false);
+    expect(editedSpaceStored("4.1.0")).toBe(true);
+  });
+});
+
+describe("requests and labels", () => {
+  it("sends each accepted turn with the fingerprint its card showed, and an undo's asset ids", () => {
+    expect(requestBody(applying(suspect(1)))).toEqual({ items: [{ asset_id: id(1), turn: 90, edits_fingerprint: "fp-1" }] });
+    expect(requestBody({ kind: "undo", suspects: [suspect(2)] })).toEqual({ asset_ids: [id(2)] });
+    const mode = editMode(status());
+    expect(confirmLabel(applying(suspect(1), suspect(2)), mode)).toBe("Apply 2 turns");
+    expect(confirmLabel({ kind: "undo", suspects: [suspect(2)] }, { ...mode, dryRun: true })).toBe("Simulate undoing 1 fix");
+  });
+});
+
+describe("run results", () => {
+  it("says what the run did, in words for each outcome", () => {
+    expect(runHeadline(run())).toBe("Turned all 2 photos");
+    expect(runHeadline(run({ kind: "undo", items: [item(1, "verified")] }))).toBe("Undid the fix of the photo");
+    expect(runHeadline(run({ mode: "dry_run", outcome: "simulated", items: [item(1, "simulated")] }))).toBe("Simulated turning the photo, nothing was sent to Immich");
+    const partial = run({ outcome: "partial", items: [item(1, "verified"), item(2, "partner fixed", "Its pair partner has a fix"), item(3, "not attempted", "stopped")] });
+    expect(runHeadline(partial)).toBe("Turned 1 of 3 photos, 2 need a look");
+    expect(outcomeCounts(partial)).toBe("1 turned, 1 partner fixed, 1 not attempted");
+    expect(outcomeDetail(partial.items[2])).toBe("Not reached, the run was stopped");
+    expect(runHeadline(run({ state: "running", outcome: null, done: 1, items: [item(1, "verified"), item(2, null)] }))).toBe("Turning photos: 1 of 2 photos");
+    expect(runHeadline(run({ outcome: "stopped", items: [item(1, "verified"), item(2, "not attempted", "stopped")] }))).toBe("Stopped: turned 1 of 2 photos");
+    expect(outcomeLabel(item(1, "edited-space faces"), "undo")).toBe("Faces in an edited space");
+    expect(outcomeLabel(item(1, "something new"), "apply")).toBe("something new");
+  });
+
+  it("lists the photos needing a look first once the run ended, and caps the list", () => {
+    const ended = run({ outcome: "partial", items: [item(1, "verified"), item(2, "changed")] });
+    expect(shownItems(ended).map((entry) => entry.asset_id)).toEqual([id(2), id(1)]);
+    expect(shownItems({ ...ended, state: "running" }).map((entry) => entry.asset_id)).toEqual([id(1), id(2)]);
+    const many = run({ items: Array.from({ length: RESULTS_SHOWN + 5 }, (_, n) => item(n + 1, "verified")) });
+    expect(shownItems(many)).toHaveLength(RESULTS_SHOWN);
+  });
+});
+
+describe("EditConfirm", () => {
+  function serve(handler: (url: string, init?: RequestInit) => Promise<unknown> | null) {
+    const calls: { url: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        calls.push({ url, body: init?.body === undefined ? undefined : JSON.parse(String(init.body)) });
+        const handled = handler(url, init);
+        if (handled !== null) return handled;
+        if (url === "/api/face-settings") return answer(200, { queues: [{ name: "faceDetection", active: 1, waiting: 0, paused: false, running: true }] });
+        return answer(404, { detail: "not here" });
+      }),
+    );
+    return calls;
+  }
+
+  it("shows the mode, the warnings, and a tile per photo, and starts the run with what was accepted", async () => {
+    const calls = serve((url) => (url === "/api/orientation/apply" ? answer(202, run({ state: "running", outcome: null })) : null));
+    const onStarted = vi.fn();
+    render(
+      <EditConfirm
+        request={applying(suspect(1, { edits: [{ action: "crop", parameters: {} }] }), suspect(2))}
+        status={status()}
+        onStarted={onStarted}
+        onAttach={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Confirm turns" });
+    expect(within(dialog).getByTestId("edit-mode").dataset.mode).toBe("live");
+    expect(within(dialog).getByTestId("edit-summary").textContent).toBe("2 photos will be turned by the turn each card shows.");
+    expect(within(dialog).getByTestId("contact-sheet").dataset.count).toBe("2");
+    await waitFor(() => expect(dialog.querySelector('[data-warning="detection"]')).not.toBeNull());
+    expect(dialog.querySelector('[data-warning="edits"]')).not.toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Apply 2 turns" }));
+    await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1));
+    expect(onStarted.mock.calls[0][1]).toEqual([id(1), id(2)]);
+    expect(calls.find((call) => call.url === "/api/orientation/apply")?.body).toEqual({
+      items: [
+        { asset_id: id(1), turn: 90, edits_fingerprint: "fp-1" },
+        { asset_id: id(2), turn: 90, edits_fingerprint: "fp-2" },
+      ],
+    });
+  });
+
+  it("holds the confirmation back while the mode is unknown or a live run is refused", () => {
+    serve(() => null);
+    const { rerender } = render(<EditConfirm request={applying(suspect(1))} status={null} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
+    expect((screen.getByRole("button", { name: "Reading the mode..." }) as HTMLButtonElement).disabled).toBe(true);
+    rerender(<EditConfirm request={applying(suspect(1))} status={status({ allowed: false })} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.getByTestId("edit-blocked").textContent).toContain("Turning photos is off.");
+    expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("names the run that holds the slot, and follows an Orientation tab run instead", async () => {
+    const active = run({ kind: "undo", state: "running", outcome: null });
+    serve((url) => (url === "/api/orientation/undo" ? answer(409, { detail: "A undo run is active" }) : url === "/api/merge/current" ? answer(200, active) : null));
+    const onAttach = vi.fn();
+    render(<EditConfirm request={{ kind: "undo", suspects: [suspect(1, { status: "fixed" })] }} status={status()} onStarted={vi.fn()} onAttach={onAttach} onCancel={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Undo 1 fix" }));
+    await waitFor(() => expect(screen.getByTestId("edit-refusal").textContent).toContain("An Orientation tab undo run is active"));
+    fireEvent.click(screen.getByRole("button", { name: "Show its progress" }));
+    expect(onAttach).toHaveBeenCalledWith(active);
+  });
+
+  it("says a workbench merge holds the slot, and shows any other refusal in the server's words", async () => {
+    let refusal = 409;
+    serve((url) =>
+      url === "/api/orientation/apply" ? answer(refusal, { detail: refusal === 409 ? "A merge run is active" : "Immich 9.0.0 is untested" }) : url === "/api/merge/current" ? answer(200, { kind: "merge" }) : null,
+    );
+    const onCancel = vi.fn();
+    render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
+    await waitFor(() => expect(screen.getByTestId("edit-refusal").textContent).toBe("A workbench merge is running, so no photo can be turned until it ends."));
+    expect(screen.queryByRole("button", { name: "Show its progress" })).toBeNull();
+    refusal = 403;
+    fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
+    await waitFor(() => expect(screen.getByTestId("edit-refusal").textContent).toBe("Immich 9.0.0 is untested"));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("RunPanel", () => {
+  it("polls a running run, stops it, and offers Close once it ended", async () => {
+    vi.useFakeTimers();
+    const started = run({ state: "running", outcome: null, done: 0, items: [item(1, null), item(2, null)] });
+    const ended = run({ outcome: "stopped", items: [item(1, "verified"), item(2, "not attempted", "stopped")] });
+    const posts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          posts.push(url);
+          return answer(200, { ...started, done: 1, items: [item(1, "verified"), item(2, null)] });
+        }
+        return answer(200, ended);
+      }),
+    );
+    const onState = vi.fn();
+    const onClose = vi.fn();
+    const { rerender } = render(<RunPanel run={started} externalUrl="http://immich.example.invalid" onState={onState} onClose={onClose} />);
+    expect(screen.getByTestId("run-headline").textContent).toBe("Turning photos: 0 of 2 photos");
+    expect(screen.getAllByTestId("run-item").map((row) => row.dataset.outcome)).toEqual(["", ""]);
+    fireEvent.click(screen.getByRole("button", { name: "Stop after this photo" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(posts).toEqual(["/api/merge/7/stop"]);
+    expect(onState).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MERGE_POLL_MS);
+    });
+    expect(onState).toHaveBeenLastCalledWith(ended);
+    rerender(<RunPanel run={ended} externalUrl="http://immich.example.invalid" onState={onState} onClose={onClose} />);
+    expect(screen.getByTestId("run-headline").textContent).toBe("Stopped: turned 1 of 2 photos");
+    const rows = screen.getAllByTestId("run-item");
+    expect(rows[0].textContent).toContain("Not reached, the run was stopped");
+    expect(within(rows[0]).getByRole("link", { name: "Open in Immich" }).getAttribute("href")).toBe(`http://immich.example.invalid/photos/${id(2)}`);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

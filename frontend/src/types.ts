@@ -318,7 +318,8 @@ export interface Suspect {
   proposed_turn: Turn | null;
   confidence: number | null;
   status: SuspectStatus;
-  undo?: SuspectUndo | null;
+  // A suspect showing fixed has its fix's undo offer, and any other suspect has null.
+  undo: SuspectUndo | null;
   created_at: string;
   updated_at: string;
 }
@@ -368,4 +369,10 @@ export interface ImportResult {
 export interface StatusChange {
   changed: string[];
   skipped: { asset_id: string; status: SuspectStatus | null }[];
+}
+
+// The unpair route's answer: a skipped id had no pair link.
+export interface UnpairResult {
+  changed: string[];
+  skipped: string[];
 }

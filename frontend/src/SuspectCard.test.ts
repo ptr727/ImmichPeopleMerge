@@ -28,6 +28,7 @@ function suspect(id: string, patch: Partial<Suspect> = {}): Suspect {
     proposed_turn: 90,
     confidence: 0.8,
     status: "pending",
+    undo: null,
     created_at: "2026-01-01T00:00:00+00:00",
     updated_at: "2026-01-01T00:00:00+00:00",
     ...patch,

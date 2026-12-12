@@ -1,6 +1,22 @@
 import { expect, test, type Page } from "@playwright/test";
 import { BASE, LARGE, OUT, SMALL } from "./env";
-import { candidatesOf, cards, openBrowser, openOrientation, orientationAsset, orientationFilter, personCards, pickAnchor, revealAndSelect, setSlider, suspectCard, useTheme } from "./helpers";
+import {
+  acceptTurn,
+  candidatesOf,
+  cards,
+  openBrowser,
+  openOrientation,
+  orientationAsset,
+  orientationFilter,
+  orientationRun,
+  personCards,
+  pickAnchor,
+  revealAndSelect,
+  setSlider,
+  suspectCard,
+  suspectCards,
+  useTheme,
+} from "./helpers";
 
 const sizes = [
   { name: "1280x720", width: 1280, height: 720 },
@@ -33,6 +49,33 @@ async function settle(page: Page, problems: string[]): Promise<void> {
 
 const shot = async (page: Page, size: string, theme: string, state: string) =>
   page.screenshot({ path: `${OUT}/${size}/${theme}/${state}.png`, fullPage: false });
+
+// An apply run's state document, for the screenshots that serve one rather than start a run.
+function applyDocument(state: "running" | "done", items: { n: number; turn: number; outcome: string | null; detail?: string }[]) {
+  const settled = items.filter((item) => item.outcome !== null);
+  return {
+    run_id: "41",
+    journal_id: 41,
+    kind: "apply",
+    state,
+    mode: "live",
+    outcome: state === "running" ? null : "partial",
+    totals: { assets: items.length },
+    done: settled.length,
+    items: items.map((item, index) => ({
+      asset_id: orientationAsset(item.n),
+      turn: item.turn,
+      edits_fingerprint: "synthetic",
+      outcome: item.outcome,
+      detail: item.detail ?? null,
+      change_id: item.outcome === null ? null : 100 + index,
+    })),
+    dry_run_reason: null,
+    error: null,
+    started_at: "2026-01-01T00:00:00+00:00",
+    finished_at: state === "running" ? null : "2026-01-01T00:00:09+00:00",
+  };
+}
 
 // Watches the images a page loads, and records each that fails.
 function watchImages(page: Page): string[] {
@@ -355,6 +398,64 @@ for (const size of sizes) {
       await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
       await take("31-orientation-shortcut-help");
       await page.keyboard.press("Escape");
+
+      // The apply and undo shots serve their run documents, so the small stub's queue is left as it was.
+      await page.route("**/api/face-settings", (route) =>
+        route.fulfill({ json: { settings: [], sources_known: true, config_file: false, queues: [{ name: "faceDetection", active: 1, waiting: 12, paused: false, running: true }], recognition_running: true, links: null, errors: [] } }),
+      );
+      await useTheme(page, theme, { live: true });
+      // A reload drops the turns accepted above, and reads the status again in live mode.
+      await page.reload();
+      await suspectCards(page).first().waitFor();
+      await acceptTurn(page, 1, "2");
+      await acceptTurn(page, 2, "3");
+      await acceptTurn(page, 3, "4");
+      await acceptTurn(page, 6, "2");
+      await page.getByRole("button", { name: "Apply 4 turns" }).click();
+      await page.getByRole("dialog", { name: "Confirm turns" }).getByTestId("edit-warnings").waitFor();
+      await settle(page, problems);
+      await take("34-orientation-apply-confirm");
+
+      const planned = [
+        { n: 1, turn: 90 },
+        { n: 2, turn: 180 },
+        { n: 3, turn: 270 },
+        { n: 6, turn: 90 },
+      ];
+      const running = applyDocument("running", planned.map((item, index) => ({ ...item, outcome: index < 2 ? "verified" : null })));
+      const ended = applyDocument("done", [
+        { ...planned[0], outcome: "verified" },
+        { ...planned[1], outcome: "changed", detail: "Its edits are no longer the ones its card showed" },
+        { ...planned[2], outcome: "read failed", detail: "Fetching its edited preview: HTTP 404 Not Found" },
+        { ...planned[3], outcome: "refused", detail: "Immich answered 400: Editing is not supported for this asset" },
+      ]);
+      let served: object = running;
+      await page.route("**/api/orientation/apply", (route) => route.fulfill({ status: 202, json: running }));
+      await page.route("**/api/merge/41", (route) => route.fulfill({ json: served }));
+      await page.getByRole("dialog", { name: "Confirm turns" }).getByRole("button", { name: "Apply 4 turns" }).click();
+      await orientationRun(page).waitFor();
+      await settle(page, problems);
+      await take("35-orientation-apply-progress");
+      served = ended;
+      await expect(orientationRun(page)).toHaveAttribute("data-state", "done", { timeout: 10_000 });
+      await settle(page, problems);
+      await take("36-orientation-apply-results");
+      await orientationRun(page).getByRole("button", { name: "Close" }).click();
+      await page.unroute("**/api/orientation/apply");
+      await page.unroute("**/api/merge/41");
+
+      await orientationFilter(page, "Status", /^Fixed/);
+      await suspectCard(page, 8).getByRole("button", { name: "Undo fix" }).click();
+      await page.getByRole("dialog", { name: "Confirm undo" }).getByTestId("contact-sheet").waitFor();
+      await settle(page, problems);
+      await take("37-orientation-undo-confirm");
+      await page.keyboard.press("Escape");
+      await suspectCard(page, 16).getByRole("button", { name: "Undo refused" }).click();
+      await page.getByTestId("orientation-note").waitFor();
+      await settle(page, problems);
+      await take("38-orientation-undo-refused");
+      await orientationFilter(page, "Status", /^Pending/);
+      await page.unroute("**/api/face-settings");
 
       await page.route("**/api/orientation/suspects?**", (route) =>
         route.fulfill({ json: { total: 0, counts: { source: { duplicates: 0, import: 0, search: 0, flag: 0 }, status: { pending: 0, dismissed: 0, fixed: 0, "partner fixed": 0 } }, suspects: [] } }),
