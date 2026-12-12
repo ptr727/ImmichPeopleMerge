@@ -172,6 +172,7 @@ describe("run results", () => {
     expect(outcomeCounts(partial)).toBe("1 turned, 1 partner fixed, 1 not attempted");
     // A name inside a label keeps its capital.
     expect(outcomeCounts(run({ items: [item(1, "refused", "Immich answered 400"), item(2, "pending redraw")] }))).toBe("1 refused by Immich, 1 waiting for Immich's redraw");
+    expect(outcomeCounts(run({ items: [item(1, "mismatch")] }))).toBe("1 Immich holds other edits");
     // A label holds no comma, so the summary's commas only part the outcomes.
     expect(outcomeCounts(run({ items: [item(1, "verified"), item(2, "unknown"), item(3, "interrupted")] }))).toBe(
       "1 turned, 1 unknown (may have landed), 1 interrupted (may have landed)",

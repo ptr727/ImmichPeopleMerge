@@ -381,7 +381,9 @@ export function outcomeCounts(run: OrientationRun): string {
     const label = outcomeLabel(item, run.kind);
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
-  return [...counts].map(([label, count]) => `${formatCount(count)} ${label.charAt(0).toLowerCase()}${label.slice(1)}`).join(", ");
+  // A label is lowercased to run on in the sentence, except where it starts with the name Immich.
+  const phrase = (label: string): string => (label.startsWith("Immich") ? label : `${label.charAt(0).toLowerCase()}${label.slice(1)}`);
+  return [...counts].map(([label, count]) => `${formatCount(count)} ${phrase(label)}`).join(", ");
 }
 
 // The outcomes after which an accepted turn can be sent again as it stands: nothing was written, and its card is still current.
