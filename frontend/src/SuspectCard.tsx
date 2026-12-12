@@ -161,7 +161,7 @@ interface Props {
   onPick: (suspect: Suspect, angle: 0 | Turn) => void;
   onAccept: (suspect: Suspect) => void;
   onDismiss: (suspect: Suspect) => void;
-  // A fixed card's undo, null where the tab offers none.
+  // Opens the undo confirmation for a fixed card.
   onUndo: (suspect: Suspect) => void;
   // Says why a fixed card's undo is refused.
   onExplainUndo: (suspect: Suspect) => void;
