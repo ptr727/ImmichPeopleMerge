@@ -576,14 +576,15 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
   const focusIndex = Math.min(wantedFocus, Math.max(0, count - 1));
   const focusRow = rowIndexOf(rows, focusIndex);
 
-  // Starting or attaching a run disables the button that opened its confirmation, so the focus the confirmation hands
-  // back lands on the page. The grid's focused card takes it instead, so the keys keep working.
+  // Starting or attaching a run disables the button that opened its confirmation, and closing a run's panel removes the
+  // button that closed it, so either way the focus lands on the page. The grid's focused card takes it instead, so the
+  // keys keep working.
   const runId = run?.run_id ?? null;
   const seenRunId = useRef(runId);
   useEffect(() => {
     if (runId === seenRunId.current) return;
     seenRunId.current = runId;
-    if (runId === null || document.activeElement !== document.body) return;
+    if (document.activeElement !== document.body) return;
     const card = scrollEl?.querySelector<HTMLElement>(`[data-index="${focusIndex}"]`);
     (card ?? scrollEl)?.focus({ preventScroll: true });
   }, [runId, scrollEl, focusIndex]);

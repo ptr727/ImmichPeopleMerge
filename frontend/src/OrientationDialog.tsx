@@ -94,11 +94,10 @@ export function editWarnings(request: EditRequest, mode: EditModeInfo, detection
       );
     }
     // A live run turns the first copy of a pair, then refuses the second as partner fixed.
-    const ids = new Set(suspects.map((suspect) => suspect.asset_id));
     const seen = new Set<string>();
     const seconds = suspects.filter((suspect) => {
       seen.add(suspect.asset_id);
-      return suspect.pair_asset_id !== null && ids.has(suspect.pair_asset_id) && seen.has(suspect.pair_asset_id);
+      return suspect.pair_asset_id !== null && seen.has(suspect.pair_asset_id);
     });
     if (seconds.length > 0 && !mode.dryRun) {
       found.push(
@@ -380,7 +379,7 @@ export function runHeadline(run: OrientationRun): string {
     case "interrupted":
       return `Interrupted: ${did.toLowerCase()} ${formatCount(good)} of ${plural(total, "photo", "photos")}${sent}`;
     case "failed":
-      return `The run failed after ${formatCount(good)} of ${plural(total, "photo", "photos")}`;
+      return `Failed: ${did.toLowerCase()} ${formatCount(good)} of ${plural(total, "photo", "photos")}${sent}`;
     default:
       return `${did} ${formatCount(good)} of ${plural(total, "photo", "photos")}${sent}, ${plural(total - good, "needs", "need")} a look`;
   }

@@ -264,6 +264,8 @@ test.describe("Orientation tab", () => {
     await expect(run.getByTestId("run-headline")).toHaveText("Turned all 5 photos");
     for (const n of [1, 2, 3, 4, 5]) await expect(runItem(page, n)).toHaveAttribute("data-outcome", "verified");
     await run.getByRole("button", { name: "Close" }).click();
+    // Closing the panel removes the focused button, so the grid's card takes the focus back.
+    await expect(page.locator('[role="gridcell"][data-index]:focus')).toHaveCount(1);
 
     await orientationFilter(page, "Status", /^Fixed/);
     await expect(suspectCard(page, 2)).toHaveAttribute("data-status", "fixed");

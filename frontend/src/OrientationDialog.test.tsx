@@ -179,6 +179,7 @@ describe("run results", () => {
     expect(outcomeDetail(item(5, "not attempted", "interrupted"))).toBe("Not reached, the app stopped during the run");
     expect(runHeadline(run({ state: "running", outcome: null, done: 1, items: [item(1, "verified"), item(2, null)] }))).toBe("Turning photos: 1 of 2 photos");
     expect(runHeadline(run({ outcome: "stopped", items: [item(1, "verified"), item(2, "not attempted", "stopped")] }))).toBe("Stopped: turned 1 of 2 photos");
+    expect(runHeadline(run({ outcome: "failed", items: [item(1, "verified"), item(2, "read failed"), item(3, "unknown")] }))).toBe("Failed: turned 1 of 3 photos");
     expect(outcomeLabel(item(1, "edited-space faces"), "undo")).toBe("Faces in an edited space");
     expect(outcomeLabel(item(1, "something new"), "apply")).toBe("something new");
     // A live apply that ended spends the turns that landed or found their card out of date, and keeps the ones to try again.
