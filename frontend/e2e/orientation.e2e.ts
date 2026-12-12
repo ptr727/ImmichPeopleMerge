@@ -249,6 +249,8 @@ test.describe("Orientation tab", () => {
     await expect(run).toHaveAttribute("data-state", "running");
     await expect(run.getByRole("button", { name: "Stop after this photo" })).toBeVisible();
     await expect(run.getByRole("progressbar", { name: "Run progress" })).toBeVisible();
+    // The run disables the button that opened the confirmation, so the grid's card takes the focus back.
+    await expect(page.locator('[role="gridcell"][data-index]:focus')).toHaveCount(1);
 
     // The workbench names the run and offers no merge until it ends.
     await page.getByRole("link", { name: "Workbench" }).click();

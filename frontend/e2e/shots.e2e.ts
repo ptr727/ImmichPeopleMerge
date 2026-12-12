@@ -457,11 +457,15 @@ for (const size of sizes) {
       await orientationFilter(page, "Status", /^Pending/);
       await page.unroute("**/api/face-settings");
 
+      // A reload drops the note and the turns the shots above left, and reads the status again in dry-run mode.
+      await useTheme(page, theme);
       await page.route("**/api/orientation/suspects?**", (route) =>
         route.fulfill({ json: { total: 0, counts: { source: { duplicates: 0, import: 0, search: 0, flag: 0 }, status: { pending: 0, dismissed: 0, fixed: 0, "partner fixed": 0 } }, suspects: [] } }),
       );
-      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.reload();
       await page.getByTestId("suspects-empty").waitFor();
+      await expect(page.getByTestId("orientation-note")).toHaveCount(0);
+      await expect(page.getByTestId("accepted-count")).toHaveText("0 turns accepted");
       await take("32-orientation-empty");
       await page.unroute("**/api/orientation/suspects?**");
 
