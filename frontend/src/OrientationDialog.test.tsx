@@ -167,6 +167,8 @@ describe("run results", () => {
     const partial = run({ outcome: "partial", items: [item(1, "verified"), item(2, "partner fixed", "Its pair partner has a fix"), item(3, "not attempted", "stopped")] });
     expect(runHeadline(partial)).toBe("Turned 1 of 3 photos, 2 need a look");
     expect(outcomeCounts(partial)).toBe("1 turned, 1 partner fixed, 1 not attempted");
+    // A name inside a label keeps its capital.
+    expect(outcomeCounts(run({ items: [item(1, "refused", "Immich answered 400"), item(2, "pending redraw")] }))).toBe("1 refused by Immich, 1 waiting for Immich's redraw");
     expect(outcomeDetail(partial.items[2])).toBe("Not reached, the run was stopped");
     expect(outcomeDetail(item(4, "not attempted", "earlier_failure"))).toBe("Not reached, an earlier photo failed");
     expect(outcomeDetail(item(5, "not attempted", "interrupted"))).toBe("Not reached, the app stopped during the run");
@@ -229,13 +231,22 @@ describe("EditConfirm", () => {
     });
   });
 
-  it("holds the confirmation back while the mode is unknown or a live run is refused", () => {
+  it("holds the confirmation back while the mode is unknown or a live run is refused", async () => {
     serve(() => null);
     const { rerender } = render(<EditConfirm request={applying(suspect(1))} status={null} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
     expect((screen.getByRole("button", { name: "Reading the mode..." }) as HTMLButtonElement).disabled).toBe(true);
     rerender(<EditConfirm request={applying(suspect(1))} status={status({ allowed: false })} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByTestId("edit-blocked").textContent).toContain("Turning photos is off.");
-    expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Reading the queue..." }) as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(true));
+  });
+
+  it("waits for the queue read, so a running detection is warned of before the run starts", async () => {
+    serve(() => null);
+    render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={vi.fn()} />);
+    expect((screen.getByRole("button", { name: "Reading the queue..." }) as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(document.querySelector('[data-warning="detection"]')).not.toBeNull();
   });
 
   it("names the run that holds the slot, and follows an Orientation tab run instead", async () => {
@@ -243,7 +254,7 @@ describe("EditConfirm", () => {
     serve((url) => (url === "/api/orientation/undo" ? answer(409, { detail: "A undo run is active" }) : url === "/api/merge/current" ? answer(200, active) : null));
     const onAttach = vi.fn();
     render(<EditConfirm request={{ kind: "undo", suspects: [suspect(1, { status: "fixed" })] }} status={status()} onStarted={vi.fn()} onAttach={onAttach} onCancel={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Undo 1 fix" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Undo 1 fix" }));
     await waitFor(() => expect(screen.getByTestId("edit-refusal").textContent).toContain("An Orientation tab undo run is active"));
     fireEvent.click(screen.getByRole("button", { name: "Show its progress" }));
     expect(onAttach).toHaveBeenCalledWith(active);
@@ -260,7 +271,7 @@ describe("EditConfirm", () => {
     );
     const onCancel = vi.fn();
     render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={onCancel} />);
-    fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Apply 1 turn" }));
     await waitFor(() => expect(screen.getByTestId("edit-refusal").textContent).toBe("A workbench merge is running, so no photo can be turned until it ends."));
     expect(screen.queryByRole("button", { name: "Show its progress" })).toBeNull();
     refusal = 403;

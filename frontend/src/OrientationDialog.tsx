@@ -6,8 +6,8 @@ import { useMergePolling } from "./hooks";
 import { CheckIcon, WarnIcon } from "./icons";
 import { formatCount, grants, keyUnknown, plural, reasonText, shortId, untestedReason } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
-import { describeEdits, type ReviewEntry } from "./SuspectCard";
-import type { ActiveRun, FaceSettingsDocument, OrientationRun, OrientationRunItem, Status, Suspect } from "./types";
+import { describeEdits, rotation, type ReviewEntry } from "./SuspectCard";
+import type { ActiveRun, FaceSettingsDocument, OrientationRun, OrientationRunItem, Status, Suspect, Turn } from "./types";
 
 export const EDIT_PERMISSIONS = ["asset.edit.get", "asset.edit.create", "asset.edit.delete"] as const;
 const SHOWN_ITEMS = 5;
@@ -161,7 +161,7 @@ async function activeRunText(onAttach: (run: OrientationRun) => void): Promise<{
   }
 }
 
-function SheetTile({ suspect, turn }: { suspect: Suspect; turn: number }) {
+function SheetTile({ suspect, turn }: { suspect: Suspect; turn: 0 | Turn }) {
   return (
     <>
       <img
@@ -172,7 +172,7 @@ function SheetTile({ suspect, turn }: { suspect: Suspect; turn: number }) {
         decoding="async"
         draggable={false}
         className="block h-full w-full object-contain"
-        style={{ transform: `rotate(${turn}deg)` }}
+        style={{ transform: rotation(turn) }}
       />
       {turn !== 0 && <span className="absolute bottom-0 left-0 rounded-tr bg-black/75 px-1 text-[11px] leading-4 font-semibold text-white tabular-nums">{turn}°</span>}
     </>
@@ -180,7 +180,7 @@ function SheetTile({ suspect, turn }: { suspect: Suspect; turn: number }) {
 }
 
 const sheetKey = (entry: { suspect: Suspect }): string => entry.suspect.asset_id;
-const sheetTile = (entry: { suspect: Suspect; turn: number }): ReactNode => <SheetTile suspect={entry.suspect} turn={entry.turn} />;
+const sheetTile = (entry: { suspect: Suspect; turn: 0 | Turn }): ReactNode => <SheetTile suspect={entry.suspect} turn={entry.turn} />;
 
 interface ConfirmProps {
   request: EditRequest;
@@ -197,6 +197,8 @@ export function EditConfirm({ request, status, onStarted, onAttach, onCancel }: 
   const [sending, setSending] = useState(false);
   const [refusal, setRefusal] = useState<{ text: string; attach: (() => void) | null } | null>(null);
   const [detection, setDetection] = useState<boolean | null>(null);
+  // The queue read decides the detection warning, so the run waits for it to answer or fail.
+  const [queueRead, setQueueRead] = useState(false);
   const mode = status === null ? null : editMode(status);
   const count = requestIds(request).length;
   const apply = request.kind === "apply";
@@ -204,8 +206,13 @@ export function EditConfirm({ request, status, onStarted, onAttach, onCancel }: 
   useEffect(() => {
     const controller = new AbortController();
     getJson<FaceSettingsDocument>("/api/face-settings", controller.signal).then(
-      (document) => setDetection(document.queues === null ? null : document.queues.some((queue) => queue.name === "faceDetection" && queue.running)),
-      () => setDetection(null),
+      (document) => {
+        setDetection(document.queues === null ? null : document.queues.some((queue) => queue.name === "faceDetection" && queue.running));
+        setQueueRead(true);
+      },
+      () => {
+        if (!controller.signal.aborted) setQueueRead(true);
+      },
     );
     return () => controller.abort();
   }, []);
@@ -226,7 +233,9 @@ export function EditConfirm({ request, status, onStarted, onAttach, onCancel }: 
       setRefusal({ text: error instanceof ApiError ? error.detail : messageOf(error), attach: null });
     });
   };
-  const sheet = apply ? request.entries.map((entry) => ({ suspect: entry.suspect, turn: entry.turn })) : request.suspects.map((suspect) => ({ suspect, turn: 0 }));
+  const sheet: { suspect: Suspect; turn: 0 | Turn }[] = apply
+    ? request.entries.map((entry) => ({ suspect: entry.suspect, turn: entry.turn }))
+    : request.suspects.map((suspect) => ({ suspect, turn: 0 }));
   const what = plural(count, "photo", "photos");
 
   return (
@@ -238,8 +247,8 @@ export function EditConfirm({ request, status, onStarted, onAttach, onCancel }: 
           <button type="button" onClick={onCancel} disabled={sending} className={buttonClass}>
             Cancel
           </button>
-          <button type="button" onClick={send} disabled={sending || mode === null || mode.blocked !== null} className={primaryClass}>
-            {sending ? "Starting..." : mode === null ? "Reading the mode..." : confirmLabel(request, mode)}
+          <button type="button" onClick={send} disabled={sending || mode === null || mode.blocked !== null || !queueRead} className={primaryClass}>
+            {sending ? "Starting..." : mode === null ? "Reading the mode..." : !queueRead ? "Reading the queue..." : confirmLabel(request, mode)}
           </button>
         </>
       }
@@ -389,7 +398,7 @@ export function outcomeCounts(run: OrientationRun): string {
     const label = outcomeLabel(item, run.kind);
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
-  return [...counts].map(([label, count]) => `${formatCount(count)} ${label.toLowerCase()}`).join(", ");
+  return [...counts].map(([label, count]) => `${formatCount(count)} ${label.charAt(0).toLowerCase()}${label.slice(1)}`).join(", ");
 }
 
 // The items to list: those needing attention first once the run ended, in run order within each.

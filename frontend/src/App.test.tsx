@@ -246,7 +246,7 @@ describe("Routing", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
     const dialog = screen.getByRole("dialog", { name: "Confirm turns" });
     expect(within(dialog).getByTestId("edit-mode").dataset.mode).toBe("dry_run");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Simulate 1 turn" }));
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Simulate 1 turn" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(posts).toEqual([{ url: "/api/orientation/apply", body: { items: [{ asset_id: pending.asset_id, turn: 90, edits_fingerprint: "fp-1" }] } }]);
     expect(screen.getByTestId("run-headline").textContent).toBe("Simulated turning the photo, nothing was sent to Immich");

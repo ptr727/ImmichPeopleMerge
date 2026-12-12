@@ -707,6 +707,39 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
     [setReview, refusedWhileBusy],
   );
 
+  // Sends one card's dismiss, restore, or unpair. The card stays busy until the read that shows the answer lands, and
+  // a focused card the answer takes out of the grid hands the focus to the card that takes its place.
+  const sendForCard = useCallback(
+    <T,>(id: string, url: string, action: string, onAnswer: (result: T) => void) => {
+      busyRef.current = new Set(busyRef.current).add(id);
+      setBusyIds((previous) => new Set(previous).add(id));
+      setNote(null);
+      postJson<T>(url, { asset_ids: [id] })
+        .then(
+          (result) => {
+            // The read that refresh() below starts, the first one to show the answered status.
+            const until = versionRef.current + 1;
+            // The card is found by its asset, since a read that landed while the request was out can have moved it.
+            const drawn = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
+            if (drawn?.contains(document.activeElement)) {
+              // A second request answered before the first one's read lands joins it, and the later read decides both.
+              const cards = new Map(refocusAt.current?.cards ?? []);
+              cards.set(id, Number(drawn.dataset.index));
+              refocusAt.current = { cards, last: id, until };
+            }
+            onAnswer(result);
+            holds.current.set(id, until);
+            refresh();
+          },
+          (error: unknown) => setNote(`${action} failed: ${messageOf(error)}`),
+        )
+        .finally(() => {
+          if (!holds.current.has(id)) release(id);
+        });
+    },
+    [refresh, release, scrollEl],
+  );
+
   const onDismiss = useCallback(
     (suspect: Suspect) => {
       if (refusedWhileBusy(suspect)) return;
@@ -716,69 +749,35 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
         return;
       }
       const id = suspect.asset_id;
-      busyRef.current = new Set(busyRef.current).add(id);
-      setBusyIds((previous) => new Set(previous).add(id));
-      setNote(null);
-      postJson<StatusChange>(`/api/orientation/${restoring ? "restore" : "dismiss"}`, { asset_ids: [id] })
-        .then(
-          (result) => {
-            // The read that refresh() below starts, the first one to show the answered status.
-            const until = versionRef.current + 1;
-            // The card is found by its asset, since a read that landed while the request was out can have moved it.
-            const drawn = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
-            if (drawn?.contains(document.activeElement)) {
-              // A second dismiss answered before the first one's read lands joins it, and the later read decides both.
-              const cards = new Map(refocusAt.current?.cards ?? []);
-              cards.set(id, Number(drawn.dataset.index));
-              refocusAt.current = { cards, last: id, until };
-            }
-            if (result.changed.includes(id)) {
-              patch(id, restoring ? "pending" : "dismissed");
-              setReview((previous) => drop(previous, [id]));
-              setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
-            } else {
-              const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
-              setNote(
-                shown === null
-                  ? "Not changed: the photo is no longer in the queue."
-                  : shown === suspect.status
-                    ? "Not changed: the photo or its pair partner changed while the request was out. Try again once the queue is read again."
-                    : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
-              );
-            }
-            holds.current.set(id, until);
-            refresh();
-          },
-          (error: unknown) => setNote(`${restoring ? "Restore" : "Dismiss"} failed: ${messageOf(error)}`),
-        )
-        .finally(() => {
-          if (!holds.current.has(id)) release(id);
-        });
+      sendForCard<StatusChange>(id, `/api/orientation/${restoring ? "restore" : "dismiss"}`, restoring ? "Restore" : "Dismiss", (result) => {
+        if (result.changed.includes(id)) {
+          patch(id, restoring ? "pending" : "dismissed");
+          setReview((previous) => drop(previous, [id]));
+          setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
+          return;
+        }
+        const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
+        setNote(
+          shown === null
+            ? "Not changed: the photo is no longer in the queue."
+            : shown === suspect.status
+              ? "Not changed: the photo or its pair partner changed while the request was out. Try again once the queue is read again."
+              : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
+        );
+      });
     },
-    [setReview, refresh, patch, release, refusedWhileBusy, scrollEl],
+    [setReview, patch, refusedWhileBusy, sendForCard],
   );
 
   const onUnpair = useCallback(
     (suspect: Suspect) => {
       if (refusedWhileBusy(suspect)) return;
       const id = suspect.asset_id;
-      busyRef.current = new Set(busyRef.current).add(id);
-      setBusyIds((previous) => new Set(previous).add(id));
-      setNote(null);
-      postJson<UnpairResult>("/api/orientation/unpair", { asset_ids: [id] })
-        .then(
-          (result) => {
-            setNote(result.changed.includes(id) ? "Unpaired. Both copies show pending unless one has a fix, so this one can be turned." : "Not changed: it has no pair link now.");
-            holds.current.set(id, versionRef.current + 1);
-            refresh();
-          },
-          (error: unknown) => setNote(`Unpair failed: ${messageOf(error)}`),
-        )
-        .finally(() => {
-          if (!holds.current.has(id)) release(id);
-        });
+      sendForCard<UnpairResult>(id, "/api/orientation/unpair", "Unpair", (result) =>
+        setNote(result.changed.includes(id) ? "Unpaired. Both copies show pending unless one has a fix, so this one can be turned." : "Not changed: it has no pair link now."),
+      );
     },
-    [refresh, release, refusedWhileBusy],
+    [refusedWhileBusy, sendForCard],
   );
 
   const onExplainUndo = useCallback((suspect: Suspect) => {
