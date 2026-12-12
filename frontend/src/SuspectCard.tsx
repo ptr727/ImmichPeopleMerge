@@ -135,7 +135,7 @@ export function describeSuspect(suspect: Suspect, entry: ReviewEntry | undefined
   parts.push(plural(suspect.face_count, "face", "faces"));
   if (suspect.edits.length > 0) parts.push(`edits: ${describeEdits(suspect.edits)}`);
   if (suspect.status !== "pending") parts.push(statusLabel(suspect.status).toLowerCase());
-  if (suspect.status === "fixed" && suspect.undo !== null && suspect.undo.refused !== null) parts.push("undo refused");
+  if (suspect.undo !== null && suspect.undo.refused !== null) parts.push("undo refused");
   return parts.join(", ");
 }
 
@@ -192,7 +192,7 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
   const image = suspectImageUrl(suspect);
   const restorable = suspect.status === "dismissed";
   const dismissable = suspect.status === "pending" || restorable;
-  const undo = suspect.status === "fixed" ? suspect.undo : null;
+  const undo = suspect.undo;
   // A control past the card itself, so the Tab key reaches it from the focused card.
   const reachable = focused ? 0 : -1;
   return (

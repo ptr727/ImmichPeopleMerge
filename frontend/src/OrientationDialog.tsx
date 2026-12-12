@@ -213,7 +213,7 @@ export function EditConfirm({ request, status, onStarted, onCancel }: ConfirmPro
         return;
       }
       setSending(false);
-      setRefusal({ text: error instanceof ApiError ? error.detail : messageOf(error), attach: null });
+      setRefusal({ text: messageOf(error), attach: null });
     });
   };
   const sheet: { suspect: Suspect; turn: 0 | Turn }[] = apply
