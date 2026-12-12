@@ -26,6 +26,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from immich_people_merge import state
+from immich_people_merge.face_settings import _queue_rows
 from immich_people_merge.face_store import AssetEdit
 from immich_people_merge.fingerprint import edits_fingerprint
 from immich_people_merge.immich_client import ImageBytes, ImmichError, check_uuid, has_permission
@@ -38,10 +39,10 @@ from immich_people_merge.immich_schema import (
     connect_read_only,
 )
 from immich_people_merge.media import CLOCKWISE, plan_crop
-from immich_people_merge.merge import Mode, Run, RunKind, RunManager, RunRefused
+from immich_people_merge.merge import EARLIER_FAILURE, Mode, Run, RunKind, RunManager, RunRefused
 from immich_people_merge.postgres_source import OwnerLookupError
 from immich_people_merge.state import EditChange, NewChange, Proposal, Suspect
-from immich_people_merge.tested_versions import judge, parse_version
+from immich_people_merge.tested_versions import parse_version, write_refusal
 
 Source = Literal["duplicates", "import", "search", "flag"]
 Status = Literal["pending", "dismissed", "fixed", "partner fixed"]
@@ -236,17 +237,12 @@ class PostgresSuspectReads:
             raise ReadFailedError(f"Reading Immich's database failed: {type(error).__name__}") from error
 
 
-def fixed_assets(applies: Mapping[str, list[tuple[int, Edits]]], edits: Mapping[str, Edits]) -> set[str]:
-    """The assets whose live edits equal the after list of one of their landed applies.
+def fixed_assets(changes: Mapping[str, Sequence[EditChange]], edits: Mapping[str, Edits]) -> set[str]:
+    """The assets in `changes` that have a fix, by `fix_of`.
 
-    `edits` holds the live edits of every asset in `applies` that has any, and an asset it lacks has none.
+    `edits` holds the live edits of every asset in `changes` that has any, and an asset it lacks has none.
     """
-    fixed: set[str] = set()
-    for asset_id, landed in applies.items():
-        live = edits_fingerprint(edits.get(asset_id, []))
-        if any(edits_fingerprint(after) == live for _, after in landed):
-            fixed.add(asset_id)
-    return fixed
+    return {asset_id for asset_id, mine in changes.items() if fix_of(mine, edits.get(asset_id, [])) is not None}
 
 
 def pair_partners(rows: Sequence[Suspect]) -> dict[str, set[str]]:
@@ -349,16 +345,9 @@ def edited_space_faces(
     return [face.face_id for face in faces if plan_crop((face.width, face.height), edit).edited]
 
 
-def detection_running(queues: Sequence[Mapping[str, Any]]) -> bool:
+def detection_running(queues: list[dict[str, Any]]) -> bool:
     """Whether Immich's queue status shows face detection running, active or waiting."""
-    for queue in queues:
-        if queue.get("name") != "faceDetection":
-            continue
-        raw = queue.get("statistics")
-        stats = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
-        if int(cast("int", stats.get("active", 0)) or 0) > 0 or int(cast("int", stats.get("waiting", 0)) or 0) > 0:
-            return True
-    return False
+    return any(row["running"] for row in _queue_rows(queues) if row["name"] == "faceDetection")
 
 
 def _gray_square(image: Image.Image) -> NDArray[np.float32]:
@@ -589,14 +578,10 @@ class Orientation:
         self._scan_lock = threading.Lock()
 
     def _fixed(self, session: SuspectSession, asset_ids: set[str]) -> set[str]:
-        applies = {
-            asset_id: landed
-            for asset_id, landed in state.landed_applies(self._config_dir).items()
-            if asset_id in asset_ids
-        }
-        if not applies:
+        changes = state.asset_changes(self._config_dir, asset_ids)
+        if not changes:
             return set()
-        return fixed_assets(applies, session.edits(sorted(applies)))
+        return fixed_assets(changes, session.edits(sorted(changes)))
 
     def is_queued_image(self, asset_id: str) -> bool:
         """Whether the asset is in the queue and still an image the owner-scoped read admits, for the asset proxy."""
@@ -779,8 +764,6 @@ class Orientation:
         """Start an apply run of each asset's turn, checked against the edit fingerprint its card showed."""
         environment = self._run_environment()
         ids = _unique_ids([asset_id for asset_id, _, _ in items])
-        if any(turn not in TURNS for _, turn, _ in items):
-            raise SuspectError(422, "Each turn must be 90, 180, or 270")
         work = [
             {"asset_id": asset_id, "turn": turn, "edits_fingerprint": fingerprint}
             for asset_id, (_, turn, fingerprint) in zip(ids, items, strict=True)
@@ -828,9 +811,9 @@ class Orientation:
                 mode, reason = "dry_run", f"The API key lacks {', '.join(missing)}."
         version = environment.server_version()
         if mode == "live":
-            verdict = judge(version, environment.allow_untested_version)
-            if not verdict.writes_allowed:
-                raise RunRefused(403, verdict.refusal())
+            refusal = write_refusal(lambda: version, environment.allow_untested_version)
+            if refusal is not None:
+                raise RunRefused(403, refusal)
         items = [{**entry, "outcome": None, "detail": None, "change_id": None} for entry in work]
         payload = {"time": state.now(), "mode": mode, "dry_run_reason": reason, "version": version, "items": work}
         client = self._client()
@@ -937,11 +920,7 @@ class Orientation:
         if space:
             return EDITED_SPACE_FACES, self._space_reason(asset_id, space)
         if work.kind == APPLY_KIND:
-            applies = {
-                partner: [(change.id, change.after) for change in changes.get(partner, []) if change.undo_of is None]
-                for partner in partners
-            }
-            fixed = fixed_assets(applies, edits)
+            fixed = fixed_assets({partner: changes.get(partner, []) for partner in partners}, edits)
             if fixed:
                 return PARTNER_FIXED, f"Its pair partner {', '.join(sorted(fixed))} has a fix"
         if self._detection_pending(work, asset_id, current):
@@ -1166,8 +1145,6 @@ def _suspect_json(
 
 def _unique_ids(asset_ids: Sequence[str]) -> list[str]:
     ids = _check_ids(asset_ids)
-    if not ids:
-        raise SuspectError(422, "Name at least one asset")
     if len(set(ids)) != len(ids):
         raise SuspectError(422, "An asset appears more than once")
     return ids
@@ -1307,7 +1284,7 @@ class EditRun(Run):
             detail = f"unverified: {type(error).__name__}: {error}"[:500]
             state.set_change_outcome(self._config_dir, change_id, "unknown", detail)
             self._set(index, "unknown", detail, change_id)
-        self._skip_rest("earlier_failure")
+        self._skip_rest(EARLIER_FAILURE)
 
     def _skip_rest(self, reason: str) -> None:
         with self._lock:

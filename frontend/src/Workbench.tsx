@@ -3,18 +3,18 @@ import Busy from "./Busy";
 import CandidateGrid, { DENSITIES, GAP, PAD, type Density, type Reveal } from "./CandidateGrid";
 import DistanceSlider from "./DistanceSlider";
 import { Chip, Segmented, chip } from "./controls";
-import { faceUrl, getJson, isAbort } from "./api";
+import { faceUrl, getJson } from "./api";
 import { PanelIcon } from "./icons";
 import Inspector from "./Inspector";
 import Lightbox from "./Lightbox";
 import MergeBanner from "./MergeBanner";
-import MergeDialog, { type ConfirmInfo } from "./MergeDialog";
+import MergeDialog, { otherRunText, type ConfirmInfo } from "./MergeDialog";
 import { formatCount, mergeLabel, mergeMode, plural, pruneMerged } from "./merge";
 import PeopleBrowser, { usePeopleBrowser } from "./PeopleBrowser";
 import { modeFrom, presetChips, workbenchHash, type OpenMode } from "./people";
 import ShortcutHelp from "./ShortcutHelp";
 import StorePanel from "./StorePanel";
-import { MERGE_POLL_MS, clearJsonCache, personLabel, personName, useCandidates, useJson, useLocationChange, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
+import { clearJsonCache, personLabel, personName, useCandidates, useJson, useLocationChange, useMergePolling, usePerson, useSize, useStore, type RefreshResult } from "./hooks";
 import {
   applyRange,
   bandRange,
@@ -104,31 +104,6 @@ const targetIds = (target: ConfirmTarget): Set<string> => new Set([...target.cho
 const NO_LOOKUP: ReadonlyMap<string, Candidate> = new Map();
 
 const nameOf = (person: Person | null): string => (person ? personName(person) : "...");
-
-// The workbench's merge views attach only to a merge run, so a run of another kind is named and holds off every merge.
-const otherRunText = (run: OrientationRun): string =>
-  `An Orientation tab ${run.kind} run is active, so no merge can start until it ends.`;
-
-// Re-reads a run of another kind until it ends, so the merge it holds off returns without a reload.
-// A failed read keeps the run shown and reads again.
-function useOtherRunWatch(run: OrientationRun | null, setRun: (run: OrientationRun | null) => void): void {
-  useEffect(() => {
-    if (run === null) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      getJson<OrientationRun>(`/api/merge/${encodeURIComponent(run.run_id)}`, controller.signal).then(
-        (next) => setRun(next.state === "running" ? next : null),
-        (failure: unknown) => {
-          if (!isAbort(failure)) setRun({ ...run });
-        },
-      );
-    }, MERGE_POLL_MS);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [run, setRun]);
-}
 
 export function readRoute(): { anchor: string | null; mode: OpenMode } {
   const params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
@@ -401,7 +376,9 @@ function AnchorView({ status, anchorId, mode, onChangePerson, onMerged, refresh,
   useEffect(() => cancelDwell, [cancelDwell]);
 
   const [otherRun, setOtherRun] = useState<OrientationRun | null>(null);
-  useOtherRunWatch(otherRun, setOtherRun);
+  // The merge views attach only to a merge run, so a run of another kind is polled until it ends, holding off every merge.
+  const onOtherState = useCallback((run: ActiveRun) => setOtherRun(run.kind !== "merge" && run.state === "running" ? run : null), []);
+  useMergePolling(otherRun?.run_id ?? null, onOtherState);
   const mergeInfo = status ? mergeMode(status) : null;
   const canMerge = counts.visible.length > 0 && mergeInfo !== null && otherRun === null;
   // The merge target is the anchor of the result on screen, never the URL's, so no result means no merge.

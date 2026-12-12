@@ -9,15 +9,16 @@ from immich_people_merge import state
 from immich_people_merge.state import (
     MIGRATIONS,
     ChangeMark,
+    EditChange,
     Proposal,
     add_suspects,
+    asset_changes,
     change_mark,
     finish_merge,
     flag_suspect,
     get_merge,
     interrupt_open_merges,
     is_queued,
-    landed_applies,
     list_merges,
     open_state,
     save_merge_results,
@@ -395,15 +396,21 @@ def test_a_status_change_skips_a_blocked_asset_and_one_whose_partner_changed_sin
     assert set_suspect_status(tmp_path, [ASSET_B], "pending", set(), {}, mark) == [ASSET_B]
 
 
-def test_landed_applies_are_the_changes_that_may_have_reached_immich_newest_first(tmp_path: Path) -> None:
+def test_landed_changes_are_those_that_may_have_reached_immich_newest_first(tmp_path: Path) -> None:
     first = journal_change(tmp_path, ASSET_A, "verified")
     journal_change(tmp_path, ASSET_A, "refused")
     journal_change(tmp_path, ASSET_A, "simulated")
     journal_change(tmp_path, ASSET_A, "sent")
-    journal_change(tmp_path, ASSET_A, "verified", [], undo_of=first)
+    undo = journal_change(tmp_path, ASSET_A, "verified", [], undo_of=first)
     second = journal_change(tmp_path, ASSET_A, "unknown", [{"action": "rotate", "parameters": {"angle": 270}}])
     third = journal_change(tmp_path, ASSET_B, "interrupted")
-    assert landed_applies(tmp_path) == {
-        ASSET_A: [(second, [{"action": "rotate", "parameters": {"angle": 270}}]), (first, ROTATE_90)],
-        ASSET_B: [(third, ROTATE_90)],
+
+    def summary(found: dict[str, list[EditChange]]) -> dict[str, list[tuple[int, int | None]]]:
+        return {asset: [(change.id, change.undo_of) for change in changes] for asset, changes in found.items()}
+
+    assert summary(asset_changes(tmp_path)) == {
+        ASSET_A: [(second, None), (undo, first), (first, None)],
+        ASSET_B: [(third, None)],
     }
+    assert summary(asset_changes(tmp_path, [ASSET_B])) == {ASSET_B: [(third, None)]}
+    assert asset_changes(tmp_path, []) == {}

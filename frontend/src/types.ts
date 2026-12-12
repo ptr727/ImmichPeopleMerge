@@ -321,8 +321,15 @@ export interface Suspect {
   proposed_turn: Turn | null;
   confidence: number | null;
   status: SuspectStatus;
+  undo?: SuspectUndo | null;
   created_at: string;
   updated_at: string;
+}
+
+// A fixed suspect's undo offer: its fix's change, and the reason its undo would be refused as edited-space faces.
+export interface SuspectUndo {
+  change_id: number;
+  refused: string | null;
 }
 
 export interface SuspectsPage {

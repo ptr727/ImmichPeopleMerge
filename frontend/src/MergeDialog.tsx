@@ -21,9 +21,12 @@ import {
   type MergeModeInfo,
 } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
-import type { ActiveRun, Candidate, MergeRun, RunPerson } from "./types";
+import type { ActiveRun, Candidate, MergeRun, OrientationRun, RunPerson } from "./types";
 
 const ROW = 44;
+
+// The merge views attach only to a merge run, so a run of another kind is named and holds off every merge.
+export const otherRunText = (run: OrientationRun): string => `An Orientation tab ${run.kind} run is active, so no merge can start until it ends.`;
 
 export interface ConfirmInfo {
   anchorId: string;
@@ -67,7 +70,7 @@ function Confirm({ info, onStarted, onCancel, onNotReady }: { info: ConfirmInfo;
     getJson<ActiveRun>("/api/merge/current").then(
       (run) => {
         if (run.kind === "merge") onStarted(run);
-        else setRefusal({ status: null, detail: `An Orientation tab ${run.kind} run is active, so no merge can start until it ends.` });
+        else setRefusal({ status: null, detail: otherRunText(run) });
       },
       (error: unknown) => setRefusal({ status: null, detail: messageOf(error) }),
     );

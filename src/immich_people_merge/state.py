@@ -379,29 +379,6 @@ def change_mark(config_dir: Path) -> ChangeMark:
     return ChangeMark(int(last[0]), frozenset(str(row[0]) for row in sent))
 
 
-def landed_applies(config_dir: Path) -> dict[str, list[tuple[int, list[dict[str, Any]]]]]:
-    """Each asset's landed applies, newest first, as the change id and the after list it journaled.
-
-    A change has landed where its outcome is one of `LANDED_OUTCOMES`, since each may have reached Immich.
-
-    An apply is a change that undoes none, so its `undo_of` is null, and an undo names the change it undoes there.
-    The after list is the edit list the apply wrote, in Immich's sequence order, each edit with its action and
-    parameters.
-    So `fingerprint.edits_fingerprint` reads it as it reads the database's edits.
-    """
-    placeholders = ", ".join("?" for _ in LANDED_OUTCOMES)
-    with closing(open_state(config_dir)) as conn:
-        rows = conn.execute(
-            "SELECT id, asset_id, after_json FROM asset_edit_changes "
-            f"WHERE undo_of IS NULL AND outcome IN ({placeholders}) ORDER BY id DESC",
-            LANDED_OUTCOMES,
-        ).fetchall()
-    applies: dict[str, list[tuple[int, list[dict[str, Any]]]]] = {}
-    for change_id, asset_id, after_json in rows:
-        applies.setdefault(str(asset_id), []).append((int(change_id), json.loads(after_json)))
-    return applies
-
-
 def _changed_since(conn: sqlite3.Connection, mark: ChangeMark) -> set[str]:
     """The assets a change journaled after the mark is for, or one in flight at the mark, a dry run's aside."""
     rows = conn.execute(
@@ -696,23 +673,23 @@ def set_ready(config_dir: Path, change_id: int, *, expired: bool = False) -> tup
     return str(row[0]), REDRAW_EXPIRED in (row[1] or "")
 
 
-def asset_changes(config_dir: Path, asset_ids: Collection[str]) -> dict[str, list[EditChange]]:
-    """Each given asset's landed changes, applies and undos together, newest first."""
-    if not asset_ids:
+def asset_changes(config_dir: Path, asset_ids: Collection[str] | None = None) -> dict[str, list[EditChange]]:
+    """Each asset's landed changes, applies and undos together, newest first, for the given assets or every asset.
+
+    A change has landed where its outcome is one of `LANDED_OUTCOMES`, since each may have reached Immich.
+    """
+    if asset_ids is not None and not asset_ids:
         return {}
-    ids = sorted(set(asset_ids))
-    placeholders = ", ".join("?" for _ in ids)
     outcomes = ", ".join("?" for _ in LANDED_OUTCOMES)
+    query = f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes WHERE outcome IN ({outcomes})"
     with closing(open_state(config_dir)) as conn:
-        rows = conn.execute(
-            f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes "
-            f"WHERE asset_id IN ({placeholders}) AND outcome IN ({outcomes}) ORDER BY id DESC",
-            (*ids, *LANDED_OUTCOMES),
-        ).fetchall()
+        rows = conn.execute(f"{query} ORDER BY id DESC", LANDED_OUTCOMES).fetchall()
+    wanted = None if asset_ids is None else set(asset_ids)
     found: dict[str, list[EditChange]] = {}
     for row in rows:
         change = _change(row)
-        found.setdefault(change.asset_id, []).append(change)
+        if wanted is None or change.asset_id in wanted:
+            found.setdefault(change.asset_id, []).append(change)
     return found
 
 

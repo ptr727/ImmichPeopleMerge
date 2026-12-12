@@ -29,7 +29,16 @@ from immich_people_merge.orientation import (
     shown_status,
     swapped_pairs,
 )
-from immich_people_merge.state import NewChange, Proposal, Suspect, add_suspects, change_mark, open_state, suspects
+from immich_people_merge.state import (
+    EditChange,
+    NewChange,
+    Proposal,
+    Suspect,
+    add_suspects,
+    change_mark,
+    open_state,
+    suspects,
+)
 
 URL = "http://immich-server.example.invalid:2283"
 KEY = "orientation-key"
@@ -106,12 +115,15 @@ def test_only_a_group_of_exactly_two_images_with_swapped_sizes_is_a_pair() -> No
 
 
 def test_a_fix_is_an_asset_whose_live_edits_equal_a_landed_applys_after_list() -> None:
-    applies = {A: [(2, ROTATE_90)], B: [(3, ROTATE_90)], C: [(4, [])]}
+    def apply(change_id: int, asset: str, after: list[dict[str, Any]], undo_of: int | None = None) -> EditChange:
+        return EditChange(change_id, 1, "t", asset, "live", [], after, None, None, [], "verified", None, undo_of)
+
+    changes = {A: [apply(2, A, ROTATE_90)], B: [apply(3, B, ROTATE_90)], C: [apply(4, C, [])], D: [apply(5, D, [], 1)]}
     live = {
         A: [{"action": "rotate", "parameters": {"angle": 90}}],
         B: [{"action": "rotate", "parameters": {"angle": 180}}],
     }
-    assert fixed_assets(applies, live) == {A, C}
+    assert fixed_assets(changes, live) == {A, C}
 
 
 def test_a_status_read_wins_over_the_stored_one_fixed_first() -> None:

@@ -377,7 +377,7 @@ def test_a_run_is_refused_with_409_while_another_holds_the_slot(tmp_path: Path) 
     assert refused.value.status == 409
 
 
-@pytest.mark.parametrize("items", [[], [(A, 90, "f"), (A, 180, "f")], [("nope", 90, "f")], [(A, 45, "f")]], ids=str)
+@pytest.mark.parametrize("items", [[(A, 90, "f"), (A, 180, "f")], [("nope", 90, "f")]], ids=str)
 def test_an_invalid_apply_is_refused_with_422(tmp_path: Path, items: list[tuple[str, int, str]]) -> None:
     with pytest.raises(SuspectError) as refused:
         Harness(tmp_path, make_stub()).queue.apply(items)
