@@ -122,7 +122,10 @@ const card = (n: number) => document.querySelector<HTMLElement>(`[data-asset-id=
 const press = (n: number, key: string) => fireEvent.keyDown(card(n), { key });
 
 beforeEach(() => {
-  vi.stubGlobal("ResizeObserver", sizedObserver(() => ({ width: 600, height: 900 })));
+  vi.stubGlobal(
+    "ResizeObserver",
+    sizedObserver(() => ({ width: 600, height: 900 })),
+  );
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
@@ -240,7 +243,11 @@ describe("OrientationPage", () => {
     expect(screen.getByRole("radio", { name: "Dismissed 1" })).toBeTruthy();
     await waitFor(() => expect(card(1)).toBeTruthy());
     expect(within(card(1)).getAllByTestId("proposed-mark")).toHaveLength(1);
-    expect(within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }).contains(within(card(1)).getByTestId("proposed-mark"))).toBe(true);
+    expect(
+      within(card(1))
+        .getByRole("button", { name: "Turn 90° clockwise (key 2)" })
+        .contains(within(card(1)).getByTestId("proposed-mark")),
+    ).toBe(true);
     expect(within(card(2)).queryByTestId("proposed-mark")).toBeNull();
     expect(within(card(1)).getByRole("link", { name: "Open in Immich" }).getAttribute("href")).toBe(`http://immich.example.invalid/photos/${suspect(1).asset_id}`);
   });
@@ -319,7 +326,7 @@ describe("OrientationPage", () => {
     press(1, "2");
     expect(server.posts).toHaveLength(1);
     expect(card(1).dataset.shownTurn).toBe("0");
-    expect(screen.getByTestId("orientation-note").textContent).toBe("Wait until the dismiss or restore is answered and the queue is read again.");
+    expect(screen.getByTestId("orientation-note").textContent).toBe("Wait until the dismiss, restore, or unpair is answered and the queue is read again.");
     expect((within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }) as HTMLButtonElement).disabled).toBe(true);
     server.gate = null;
     await act(async () => {
@@ -488,7 +495,11 @@ describe("OrientationPage", () => {
     await waitFor(() => expect(card(1)).toBeTruthy());
     server.failReads = "Immich did not answer";
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toBe("Some suspects could not be read (Immich did not answer), so the grid may show an earlier read or empty places. Refresh to try again."));
+    await waitFor(() =>
+      expect(screen.getByTestId("suspects-error").textContent).toBe(
+        "Some suspects could not be read (Immich did not answer), so the grid may show an earlier read or empty places. Refresh to try again.",
+      ),
+    );
     expect(card(1)).toBeTruthy();
     server.failReads = null;
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
@@ -558,6 +569,10 @@ describe("OrientationPage", () => {
 
     // The focused card's own control is reached with Tab, and the others' are not.
     expect(within(card(1)).getByRole("button", { name: "Undo fix" }).tabIndex).toBe(0);
+    // Enter on the control is left to press it, rather than being taken as the card's accept key.
+    const before = screen.getByTestId("orientation-note").textContent;
+    expect(fireEvent.keyDown(within(card(1)).getByRole("button", { name: "Undo fix" }), { key: "Enter" })).toBe(true);
+    expect(screen.getByTestId("orientation-note").textContent).toBe(before);
     expect(within(card(3)).getByRole("button", { name: "Unpair" }).tabIndex).toBe(-1);
     fireEvent.click(within(card(3)).getByRole("button", { name: "Unpair" }));
     await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toBe("Unpaired. Both copies show pending unless one has a fix, so this one can be turned."));

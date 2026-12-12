@@ -84,7 +84,8 @@ function run(patch: Partial<OrientationRun> = {}): OrientationRun {
 }
 
 // A fetch answer both readers take: getJson reads json(), and the detailed readers read text().
-const answer = (status: number, body: unknown) => Promise.resolve({ ok: status < 300, status, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
+const answer = (status: number, body: unknown) =>
+  Promise.resolve({ ok: status < 300, status, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", IdleObserver);
@@ -112,9 +113,13 @@ describe("editMode", () => {
   });
 
   it("refuses a live run where the key is unknown or the version untested, and never a dry run", () => {
-    expect(editMode(status({ permissions: null })).blocked).toMatch(/^The API key's permissions could not be read, so whether it holds asset.edit.get, asset.edit.create, and asset.edit.delete is unknown/);
+    expect(editMode(status({ permissions: null })).blocked).toMatch(
+      /^The API key's permissions could not be read, so whether it holds asset.edit.get, asset.edit.create, and asset.edit.delete is unknown/,
+    );
     expect(editMode(status({ present: false, permissions: null })).blocked).toMatch(/^No API key is set/);
-    expect(editMode(status({ allowed: false, version: "5.0.0" })).blocked).toMatch(/^Immich 5.0.0 is outside the range this release was tested on \(3.4.2 to 4.0.0\), so turning photos is off\./);
+    expect(editMode(status({ allowed: false, version: "5.0.0" })).blocked).toMatch(
+      /^Immich 5.0.0 is outside the range this release was tested on \(3.4.2 to 4.0.0\), so turning photos is off\./,
+    );
     expect(editMode(status({ dryRun: true, permissions: null, allowed: false })).blocked).toBeNull();
   });
 });
@@ -163,6 +168,8 @@ describe("run results", () => {
     expect(runHeadline(partial)).toBe("Turned 1 of 3 photos, 2 need a look");
     expect(outcomeCounts(partial)).toBe("1 turned, 1 partner fixed, 1 not attempted");
     expect(outcomeDetail(partial.items[2])).toBe("Not reached, the run was stopped");
+    expect(outcomeDetail(item(4, "not attempted", "earlier_failure"))).toBe("Not reached, an earlier photo failed");
+    expect(outcomeDetail(item(5, "not attempted", "interrupted"))).toBe("Not reached, the app stopped during the run");
     expect(runHeadline(run({ state: "running", outcome: null, done: 1, items: [item(1, "verified"), item(2, null)] }))).toBe("Turning photos: 1 of 2 photos");
     expect(runHeadline(run({ outcome: "stopped", items: [item(1, "verified"), item(2, "not attempted", "stopped")] }))).toBe("Stopped: turned 1 of 2 photos");
     expect(outcomeLabel(item(1, "edited-space faces"), "undo")).toBe("Faces in an edited space");
@@ -246,7 +253,11 @@ describe("EditConfirm", () => {
   it("says a workbench merge holds the slot, and shows any other refusal in the server's words", async () => {
     let refusal = 409;
     serve((url) =>
-      url === "/api/orientation/apply" ? answer(refusal, { detail: refusal === 409 ? "A merge run is active" : "Immich 9.0.0 is untested" }) : url === "/api/merge/current" ? answer(200, { kind: "merge" }) : null,
+      url === "/api/orientation/apply"
+        ? answer(refusal, { detail: refusal === 409 ? "A merge run is active" : "Immich 9.0.0 is untested" })
+        : url === "/api/merge/current"
+          ? answer(200, { kind: "merge" })
+          : null,
     );
     const onCancel = vi.fn();
     render(<EditConfirm request={applying(suspect(1))} status={status()} onStarted={vi.fn()} onAttach={vi.fn()} onCancel={onCancel} />);

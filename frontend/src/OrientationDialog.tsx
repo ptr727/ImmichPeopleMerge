@@ -344,8 +344,14 @@ export function outcomeLabel(item: OrientationRunItem, kind: OrientationRun["kin
   return OUTCOMES[item.outcome] ?? item.outcome;
 }
 
-// The words an item's detail is shown in; a not-attempted item names why with the merge run's reasons.
-export const outcomeDetail = (item: OrientationRunItem): string | null => (item.detail === null ? null : item.outcome === "not attempted" ? reasonText(item.detail) : item.detail);
+// Why a photo was not attempted. The run shares the merge run's reason codes, so a failure is named as a photo's, not a merge's.
+const NOT_ATTEMPTED: Record<string, string> = {
+  earlier_failure: "Not reached, an earlier photo failed",
+  interrupted: "Not reached, the app stopped during the run",
+};
+
+export const outcomeDetail = (item: OrientationRunItem): string | null =>
+  item.detail === null ? null : item.outcome === "not attempted" ? (NOT_ATTEMPTED[item.detail] ?? reasonText(item.detail)) : item.detail;
 
 const isGood = (item: OrientationRunItem): boolean => item.outcome === "verified" || item.outcome === "simulated";
 const isSettled = (item: OrientationRunItem): boolean => item.outcome !== null && item.outcome !== "sent";

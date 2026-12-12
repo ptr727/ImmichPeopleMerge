@@ -142,8 +142,7 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
   });
 
   const isCurrent = (forKey: string, forVersion: number) => forKey === latest.current.key && forVersion === latest.current.version;
-  const readPage = (page: number, forQuery: SuspectQuery, signal: AbortSignal) =>
-    getJsonDetailed<SuspectsPage>(suspectsUrl(forQuery, page * SUSPECTS_PAGE, SUSPECTS_PAGE), signal);
+  const readPage = (page: number, forQuery: SuspectQuery, signal: AbortSignal) => getJsonDetailed<SuspectsPage>(suspectsUrl(forQuery, page * SUSPECTS_PAGE, SUSPECTS_PAGE), signal);
 
   const fail = useCallback((error: unknown, forKey: string, forVersion: number) => {
     if (isAbort(error) || !isCurrent(forKey, forVersion)) return;
@@ -206,9 +205,7 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
     if (loaded.current.key !== forKey) asked.current = null;
     const near = asked.current;
     const held =
-      loaded.current.key === forKey
-        ? [...loaded.current.pages.keys()].filter((page) => page > 0 && (near === null || (page >= near.low - 1 && page <= near.high + 1)))
-        : [];
+      loaded.current.key === forKey ? [...loaded.current.pages.keys()].filter((page) => page > 0 && (near === null || (page >= near.low - 1 && page <= near.high + 1))) : [];
     // A read again goes through readAll even for page 0 alone, since it also drops the far pages it does not read.
     if (loaded.current.key !== forKey || loaded.current.pages.size === 0) fetchPage(0, forKey, forVersion, forQuery, controller.signal);
     else readAll([0, ...held.sort((a, b) => a - b)], forKey, forVersion, forQuery, controller.signal);
@@ -265,8 +262,7 @@ const REJECTED_SHOWN = 200;
 
 type Running = { label: string; controller: AbortController } | null;
 
-const field =
-  "h-8 rounded border border-line bg-surface px-2 text-sm focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none";
+const field = "h-8 rounded border border-line bg-surface px-2 text-sm focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none";
 
 interface SourcesProps {
   // Called after a source answered, so the grid reads the queue again.
@@ -298,9 +294,7 @@ export function OrientationSources({ onChanged }: SourcesProps) {
       onChanged();
       return result;
     } catch (error) {
-      const text = isAbort(error)
-        ? `Stopped waiting. ${label} may still finish on the server, and Refresh then shows what it added.`
-        : `${label} failed: ${messageOf(error)}`;
+      const text = isAbort(error) ? `Stopped waiting. ${label} may still finish on the server, and Refresh then shows what it added.` : `${label} failed: ${messageOf(error)}`;
       if (inDialog && !isAbort(error)) setDialogError(text);
       else setNote({ text, failed: !isAbort(error) });
       return null;
@@ -377,7 +371,13 @@ export function OrientationSources({ onChanged }: SourcesProps) {
           </p>
           <div className="flex flex-wrap gap-2" role="group" aria-label="Presets">
             {SEARCH_PRESETS.map((preset) => (
-              <button key={preset} type="button" aria-pressed={prompt === preset} className={`${buttonClass} ${prompt === preset ? "ring-2 ring-accent" : ""}`} onClick={() => setPrompt(preset)}>
+              <button
+                key={preset}
+                type="button"
+                aria-pressed={prompt === preset}
+                className={`${buttonClass} ${prompt === preset ? "ring-2 ring-accent" : ""}`}
+                onClick={() => setPrompt(preset)}
+              >
                 {preset}
               </button>
             ))}
@@ -388,14 +388,7 @@ export function OrientationSources({ onChanged }: SourcesProps) {
           </label>
           <label className="flex items-center gap-2">
             <span className="text-muted">Result limit</span>
-            <input
-              type="number"
-              min={1}
-              max={SEARCH_LIMIT_MAX}
-              value={limitText}
-              onChange={(event) => setLimitText(event.target.value)}
-              className={`${field} w-24 tabular-nums`}
-            />
+            <input type="number" min={1} max={SEARCH_LIMIT_MAX} value={limitText} onChange={(event) => setLimitText(event.target.value)} className={`${field} w-24 tabular-nums`} />
             <span className="text-xs text-muted">1 to {SEARCH_LIMIT_MAX}</span>
           </label>
           {running !== null && <Busy label={`${running.label} is running`} onCancel={() => running.controller.abort()} />}
@@ -677,10 +670,10 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
     return () => window.removeEventListener("keydown", onKey);
   }, [help]);
 
-  // A card whose dismiss or restore is still settling takes no turn, accept, or dismiss key, and the note says why.
+  // A card whose dismiss, restore, or unpair is still settling takes no turn, accept, or dismiss key, and the note says why.
   const refusedWhileBusy = useCallback((suspect: Suspect) => {
     if (!busyRef.current.has(suspect.asset_id)) return false;
-    setNote("Wait until the dismiss or restore is answered and the queue is read again.");
+    setNote("Wait until the dismiss, restore, or unpair is answered and the queue is read again.");
     return true;
   }, []);
 
@@ -909,7 +902,7 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
           </p>
         )}
       </div>
-      {run !== null && <RunPanel run={run} externalUrl={externalUrl} onState={setRun} onClose={() => setRun(null)} />}
+      {run !== null && <RunPanel key={run.run_id} run={run} externalUrl={externalUrl} onState={setRun} onClose={() => setRun(null)} />}
       <div className="relative min-h-0 flex-1">
         {listing.error !== null && total === null && (
           <div role="alert" className="m-6 max-w-xl rounded-lg border border-bad-fg bg-bad-bg p-4 text-sm text-bad-fg" data-testid="suspects-error">
@@ -960,7 +953,15 @@ export default function OrientationPage({ session, externalUrl, onApply, onUndo 
                     const index = row.first + offset;
                     const suspect = suspectAt(pages, index);
                     if (suspect === null) {
-                      return <div key={`pending-${index}`} role="gridcell" aria-hidden="true" className="shrink-0 rounded-lg bg-raised" style={{ width: cardWidth, height: cardHeight(cardWidth) }} />;
+                      return (
+                        <div
+                          key={`pending-${index}`}
+                          role="gridcell"
+                          aria-hidden="true"
+                          className="shrink-0 rounded-lg bg-raised"
+                          style={{ width: cardWidth, height: cardHeight(cardWidth) }}
+                        />
+                      );
                     }
                     return (
                       <SuspectCard

@@ -206,7 +206,11 @@ const SuspectCard = memo(function SuspectCard(props: Props) {
       onFocus={(event) => {
         if (event.target === event.currentTarget) props.onFocus(index);
       }}
-      onKeyDown={(event) => props.onKey(event, index, suspect)}
+      onKeyDown={(event) => {
+        // Enter or Space on a button inside the card presses that button rather than accepting the card.
+        if (event.target !== event.currentTarget && (event.key === "Enter" || event.key === " ")) return;
+        props.onKey(event, index, suspect);
+      }}
       className={`shrink-0 rounded-lg bg-panel outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface ${
         accepted ? "ring-[3px] ring-accent" : "ring-1 ring-line"
       }`}
