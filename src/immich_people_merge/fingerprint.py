@@ -11,6 +11,11 @@ def fingerprint(document: object) -> str:
     return hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def edit_actions(edits: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """An edit list as each edit's action and parameters only, in its order, without the id Immich's answer carries."""
+    return [{"action": edit["action"], "parameters": dict(edit["parameters"])} for edit in edits]
+
+
 def edits_fingerprint(edits: Iterable[Mapping[str, Any]]) -> str:
     """The fingerprint of one asset's edit list, given in Immich's `sequence` order.
 
@@ -18,4 +23,4 @@ def edits_fingerprint(edits: Iterable[Mapping[str, Any]]) -> str:
     So a list read from `asset_edit` and Immich's answer for the same list give the same fingerprint.
     Only Immich's answer carries each edit's id.
     """
-    return fingerprint([{"action": edit["action"], "parameters": edit["parameters"]} for edit in edits])
+    return fingerprint(edit_actions(edits))

@@ -34,7 +34,16 @@ from immich_people_merge.media import (
     plan_crop,
 )
 from immich_people_merge.merge import MERGE, MergeEnvironment, MergeManager, RunManager, RunRefused
-from immich_people_merge.orientation import Orientation, PostgresSuspectReads, ReadFailedError, SuspectReads
+from immich_people_merge.orientation import (
+    APPLY,
+    UNDO,
+    Orientation,
+    PostgresSuspectReads,
+    ReadFailedError,
+    RunEnvironment,
+    SuspectReads,
+    detection_running,
+)
 from immich_people_merge.orientation_api import build_router
 from immich_people_merge.postgres_source import OwnerLookupError, PostgresSource
 from immich_people_merge.state import config_changes, record_settings_change
@@ -62,6 +71,8 @@ DISPLAYABLE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/avif", "ima
 # A face crop changes when its asset is rotate-edited in Immich, so a browser revalidates it against its ETag.
 FACE_CACHE_CONTROL = "no-cache"
 ASSET_CACHE_CONTROL = "private, max-age=86400"
+# An asset whose Orientation tab change Immich has not yet redrawn is revalidated, so the old preview is not kept.
+ASSET_REVALIDATE = "no-cache"
 
 
 class ImmichApi(SettingsClient, Protocol):
@@ -103,6 +114,18 @@ class ImmichApi(SettingsClient, Protocol):
 
     def smart_search(self, query: str, size: int, search_filter: dict[str, Any] | None = None) -> list[str]:
         """The ids of the assets a smart search ranks first."""
+        ...
+
+    def asset_edits(self, asset_id: str) -> list[dict[str, Any]]:
+        """An asset's edits in Immich's sequence order."""
+        ...
+
+    def replace_asset_edits(self, asset_id: str, edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Replace an asset's whole edit list."""
+        ...
+
+    def delete_asset_edits(self, asset_id: str) -> None:
+        """Remove every edit of an asset."""
         ...
 
     def close(self) -> None:
@@ -457,7 +480,7 @@ def create_app(deps: Dependencies) -> FastAPI:
         current = deps.settings.get()
         return current.dry_run, current.merge_chunk_size
 
-    runs = RunManager(deps.env.config_dir, [MERGE])
+    runs = RunManager(deps.env.config_dir, [MERGE, APPLY, UNDO])
     merges = MergeManager(
         workbench,
         MergeEnvironment(
@@ -471,10 +494,45 @@ def create_app(deps: Dependencies) -> FastAPI:
         runs,
     )
 
+    def face_detection_running() -> bool | None:
+        """Whether the queue status shows face detection running, None where the admin key cannot read queues."""
+        if deps.env.immich_url is None or deps.env.admin_api_key is None:
+            return None
+        client = deps.client_factory(deps.env.immich_url, deps.env.admin_api_key)
+        try:
+            return detection_running(client.queues())
+        except ImmichError:
+            return None
+        finally:
+            client.close()
+
+    def store_reread() -> None:
+        """Read the store's assignments after an apply or undo run, as a merge chunk does, where the store is ready."""
+        if workbench.status().state != "ready":
+            return
+        try:
+            workbench.refresh()
+        except NotReady:
+            return
+
     queue = (
         None
         if deps.orientation_reads is None
-        else Orientation(deps.env.config_dir, deps.orientation_reads, immich_client)
+        else Orientation(
+            deps.env.config_dir,
+            deps.orientation_reads,
+            immich_client,
+            RunEnvironment(
+                runs,
+                lambda: deps.settings.get().dry_run,
+                key_permissions,
+                lambda: _server_version_or_none(deps),
+                deps.env.allow_untested_version,
+                deps.env.immich_external_url,
+                face_detection_running,
+                store_reread,
+            ),
+        )
     )
 
     def orientation() -> Orientation:
@@ -490,6 +548,12 @@ def create_app(deps: Dependencies) -> FastAPI:
             return queue.is_queued_image(asset_id)
         except ReadFailedError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
+
+    def asset_cache_control(asset_id: str) -> str:
+        """The proxy's cache header: `no-cache` while the asset's current Orientation tab change awaits its redraw."""
+        if queue is not None and queue.needs_revalidation(asset_id):
+            return ASSET_REVALIDATE
+        return ASSET_CACHE_CONTROL
 
     app.include_router(build_router(orientation))
 
@@ -750,6 +814,7 @@ def create_app(deps: Dependencies) -> FastAPI:
                 raise HTTPException(
                     status_code=404, detail=f"{asset_id} is not in the face store or the orientation queue"
                 )
+        cache_control = asset_cache_control(asset_id)
         client = immich_client()
         proxy = _AssetProxy(client, client.stream_asset_image(asset_id, size, edited))
         try:
@@ -763,7 +828,7 @@ def create_app(deps: Dependencies) -> FastAPI:
             proxy.close()
             raise
         return _ClosingStreamingResponse(
-            proxy, proxy.chunks(), media_type=content_type, headers={"Cache-Control": ASSET_CACHE_CONTROL}
+            proxy, proxy.chunks(), media_type=content_type, headers={"Cache-Control": cache_control}
         )
 
     static_dir = deps.env.static_dir

@@ -8,7 +8,7 @@ import psycopg
 import pytest
 from psycopg import conninfo, sql
 
-from immich_people_merge.orientation import DuplicateImage, PostgresSuspectReads
+from immich_people_merge.orientation import AssetFace, DuplicateImage, PostgresSuspectReads
 
 DATABASE_URL = os.environ.get("PEOPLEMERGE_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(DATABASE_URL is None, reason="PEOPLEMERGE_TEST_DATABASE_URL is not set")
@@ -21,7 +21,8 @@ CREATE TABLE {schema}.asset (id uuid PRIMARY KEY, "ownerId" uuid, "localDateTime
     "originalFileName" text, "duplicateId" uuid);
 CREATE TABLE {schema}.asset_edit (id serial PRIMARY KEY, "assetId" uuid, action text, parameters jsonb,
     sequence integer);
-CREATE TABLE {schema}.asset_face (id uuid PRIMARY KEY, "assetId" uuid, "deletedAt" timestamptz);
+CREATE TABLE {schema}.asset_face (id uuid PRIMARY KEY, "assetId" uuid, "deletedAt" timestamptz,
+    "imageWidth" integer, "imageHeight" integer);
 """
 )
 DROP_SQL = sql.SQL("DROP SCHEMA {schema} CASCADE")
@@ -32,7 +33,10 @@ INSERT_ASSET = sql.SQL(
 INSERT_EDIT = sql.SQL(
     'INSERT INTO {schema}.asset_edit ("assetId", action, parameters, sequence) VALUES (%s, %s, %s::jsonb, %s)'
 )
-INSERT_FACE = sql.SQL('INSERT INTO {schema}.asset_face (id, "assetId", "deletedAt") VALUES (%s, %s, %s)')
+INSERT_FACE = sql.SQL(
+    'INSERT INTO {schema}.asset_face (id, "assetId", "deletedAt", "imageWidth", "imageHeight") '
+    "VALUES (%s, %s, %s, 400, 300)"
+)
 UPDATE_ASSET = sql.SQL("UPDATE {schema}.asset SET {column} = %s WHERE id = %s")
 
 
@@ -129,3 +133,6 @@ def test_the_duplicate_images_edits_and_face_counts_are_the_owners_only(scratch:
             ]
         }
         assert session.face_counts([first, second, theirs]) == {first: 2, second: 0}
+        assert session.faces([first, second, theirs]) == {
+            first: [AssetFace(asset_id(101), 400, 300), AssetFace(asset_id(102), 400, 300)]
+        }

@@ -243,6 +243,7 @@ export interface RunPerson {
 export interface MergeRun {
   run_id: string;
   journal_id: number;
+  kind: "merge";
   state: "running" | "done";
   mode: MergeMode | null;
   outcome: MergeOutcome | null;
@@ -261,6 +262,36 @@ export interface MergeRun {
   started_at: string;
   finished_at: string | null;
 }
+
+// One asset of an apply or undo run: its outcome, null until it has one, the outcome's detail, and its journaled change.
+export interface OrientationRunItem {
+  asset_id: string;
+  turn?: Turn;
+  edits_fingerprint?: string;
+  outcome: string | null;
+  detail: string | null;
+  change_id: number | null;
+}
+
+// The state document of an Orientation tab apply or undo run, which the merge run routes also answer.
+export interface OrientationRun {
+  run_id: string;
+  journal_id: number;
+  kind: "apply" | "undo";
+  state: "running" | "done";
+  mode: MergeMode | null;
+  outcome: MergeOutcome | null;
+  totals: { assets: number };
+  done: number;
+  items: OrientationRunItem[];
+  dry_run_reason: string | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+// What `GET /api/merge/current` answers: the active run, whatever its kind.
+export type ActiveRun = MergeRun | OrientationRun;
 
 // The Orientation tab (docs/DESIGN.md section 14).
 export type SuspectSource = "duplicates" | "import" | "search" | "flag";
@@ -287,8 +318,15 @@ export interface Suspect {
   proposed_turn: Turn | null;
   confidence: number | null;
   status: SuspectStatus;
+  undo?: SuspectUndo | null;
   created_at: string;
   updated_at: string;
+}
+
+// A fixed suspect's undo offer: its fix's change, and the reason its undo would be refused as edited-space faces.
+export interface SuspectUndo {
+  change_id: number;
+  refused: string | null;
 }
 
 export interface SuspectsPage {

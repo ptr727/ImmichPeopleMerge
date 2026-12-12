@@ -390,7 +390,7 @@ def _source(state: LockState, spec: SettingSpec) -> str:
     return "unknown"
 
 
-def _queue_rows(queues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def queue_rows(queues: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for queue in queues:
         if queue.get("name") not in WATCHED_QUEUES:
@@ -482,7 +482,7 @@ def build_document(
             "settings": f"{external_url}/admin/system-settings?isOpen=machine-learning",
             "queues": f"{external_url}/admin/queues",
         }
-    rows = None if queues is None else _queue_rows(queues)
+    rows = None if queues is None else queue_rows(queues)
     return {
         "settings": settings,
         "sources_known": lock_state.fields is not None,

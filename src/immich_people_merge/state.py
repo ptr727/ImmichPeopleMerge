@@ -358,6 +358,16 @@ def suspects(config_dir: Path) -> list[Suspect]:
     return [Suspect(*row) for row in rows]
 
 
+def pair_rows(config_dir: Path, asset_id: str) -> list[Suspect]:
+    """The asset's queue row, if any, and each row that names it as its pair, which `pair_partners` reads."""
+    with closing(open_state(config_dir)) as conn:
+        rows = conn.execute(
+            f"SELECT {_SUSPECT_COLUMNS} FROM orientation_suspects WHERE asset_id = ? OR pair_asset_id = ?",
+            (asset_id, asset_id),
+        ).fetchall()
+    return [Suspect(*row) for row in rows]
+
+
 def is_queued(config_dir: Path, asset_id: str) -> bool:
     """Whether the queue holds a row for the asset, whatever its status."""
     with closing(open_state(config_dir)) as conn:
@@ -377,29 +387,6 @@ def change_mark(config_dir: Path) -> ChangeMark:
         sent = conn.execute("SELECT DISTINCT asset_id FROM asset_edit_changes WHERE outcome = 'sent'").fetchall()
         conn.execute("COMMIT")
     return ChangeMark(int(last[0]), frozenset(str(row[0]) for row in sent))
-
-
-def landed_applies(config_dir: Path) -> dict[str, list[tuple[int, list[dict[str, Any]]]]]:
-    """Each asset's landed applies, newest first, as the change id and the after list it journaled.
-
-    A change has landed where its outcome is one of `LANDED_OUTCOMES`, since each may have reached Immich.
-
-    An apply is a change that undoes none, so its `undo_of` is null, and an undo names the change it undoes there.
-    The after list is the edit list the apply wrote, in Immich's sequence order, each edit with its action and
-    parameters.
-    So `fingerprint.edits_fingerprint` reads it as it reads the database's edits.
-    """
-    placeholders = ", ".join("?" for _ in LANDED_OUTCOMES)
-    with closing(open_state(config_dir)) as conn:
-        rows = conn.execute(
-            "SELECT id, asset_id, after_json FROM asset_edit_changes "
-            f"WHERE undo_of IS NULL AND outcome IN ({placeholders}) ORDER BY id DESC",
-            LANDED_OUTCOMES,
-        ).fetchall()
-    applies: dict[str, list[tuple[int, list[dict[str, Any]]]]] = {}
-    for change_id, asset_id, after_json in rows:
-        applies.setdefault(str(asset_id), []).append((int(change_id), json.loads(after_json)))
-    return applies
 
 
 def _changed_since(conn: sqlite3.Connection, mark: ChangeMark) -> set[str]:
@@ -547,4 +534,237 @@ def set_suspect_status(
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+    return changed
+
+
+DETECTION_OPEN_OUTCOMES = ("pending", "sent", "unknown")
+REDRAW_EXPIRED = "the new edited preview was not seen within 24 hours, so readiness expired"
+
+
+@dataclass(frozen=True)
+class EditChange:
+    """One row of the edit change journal, `asset_edit_changes`.
+
+    `before` and `after` are edit lists as action and parameters, in Immich's sequence order.
+    An apply has no `undo_of`, and an undo names the change it undoes there.
+    """
+
+    id: int
+    run_id: int | None
+    created_at: str
+    asset_id: str
+    mode: str
+    before: list[dict[str, Any]]
+    after: list[dict[str, Any]]
+    baseline_sha256: str | None
+    ready_at: str | None
+    face_ids: list[str]
+    outcome: str | None
+    detail: str | None
+    undo_of: int | None
+
+    @property
+    def landed(self) -> bool:
+        """Whether the change may have reached Immich."""
+        return self.outcome in LANDED_OUTCOMES
+
+    @property
+    def redraw_expired(self) -> bool:
+        """Whether the change was taken as ready because its redraw was not seen in time, rather than seen."""
+        return self.ready_at is not None and REDRAW_EXPIRED in (self.detail or "")
+
+
+_CHANGE_COLUMNS = (
+    "id, run_id, created_at, asset_id, mode, before_json, after_json, baseline_sha256, ready_at, face_ids_json, "
+    "outcome, detail, undo_of"
+)
+
+
+def _change(row: tuple[Any, ...]) -> EditChange:
+    return EditChange(
+        id=int(row[0]),
+        run_id=None if row[1] is None else int(row[1]),
+        created_at=str(row[2] or ""),
+        asset_id=str(row[3]),
+        mode=str(row[4] or ""),
+        before=json.loads(row[5]) if row[5] is not None else [],
+        after=json.loads(row[6]) if row[6] is not None else [],
+        baseline_sha256=row[7],
+        ready_at=row[8],
+        face_ids=json.loads(row[9]) if row[9] is not None else [],
+        outcome=row[10],
+        detail=row[11],
+        undo_of=None if row[12] is None else int(row[12]),
+    )
+
+
+@dataclass(frozen=True)
+class NewChange:
+    """A change about to be journaled at step 5 of an apply or an undo, by the run `run_id` names."""
+
+    run_id: int | None
+    asset_id: str
+    mode: str
+    before: list[dict[str, Any]]
+    after: list[dict[str, Any]]
+    baseline_sha256: str
+    face_ids: list[str]
+    outcome: str
+    undo_of: int | None = None
+
+
+def journal_change(config_dir: Path, change: NewChange, *, clear_proposal: bool) -> int:
+    """Journal a change and, where asked, clear its suspect's proposal, in one transaction; return the change's id.
+
+    A live change clears the proposal, since a turn is relative to the edits it was proposed against.
+    A dry run clears nothing.
+    """
+    with closing(open_state(config_dir)) as conn:
+        _begin(conn)
+        try:
+            cursor = conn.execute(
+                "INSERT INTO asset_edit_changes (run_id, created_at, asset_id, mode, before_json, after_json, "
+                "baseline_sha256, ready_at, face_ids_json, outcome, detail, undo_of) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)",
+                (
+                    change.run_id,
+                    now(),
+                    change.asset_id,
+                    change.mode,
+                    json.dumps(change.before),
+                    json.dumps(change.after),
+                    change.baseline_sha256,
+                    json.dumps(change.face_ids),
+                    change.outcome,
+                    change.undo_of,
+                ),
+            )
+            if clear_proposal:
+                _clear_proposal(conn, change.asset_id)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return int(cursor.lastrowid or 0)
+
+
+def _clear_proposal(conn: sqlite3.Connection, asset_id: str) -> None:
+    """Drop a suspect's proposed turn and its confidence, keeping its source, status, and pair link."""
+    conn.execute(
+        "UPDATE orientation_suspects SET proposed_turn = NULL, confidence = NULL, updated_at = ? "
+        "WHERE asset_id = ? AND (proposed_turn IS NOT NULL OR confidence IS NOT NULL)",
+        (now(), asset_id),
+    )
+
+
+def set_change_outcome(config_dir: Path, change_id: int, outcome: str, detail: str | None) -> None:
+    """Record a change's outcome in place, on the row step 5 journaled, which `change_mark`'s race guard relies on."""
+    with closing(open_state(config_dir)) as conn, conn:
+        conn.execute("UPDATE asset_edit_changes SET outcome = ?, detail = ? WHERE id = ?", (outcome, detail, change_id))
+
+
+def set_ready(config_dir: Path, change_id: int, *, expired: bool = False) -> tuple[str, bool]:
+    """Record that a change is ready, once, and answer its `ready_at` and whether it expired.
+
+    `ready_at` never moves after it is first set, so a second reader gets the first one's answer.
+    An expired change also gains `REDRAW_EXPIRED` in its detail, after any detail its outcome recorded.
+    """
+    stamp = now()
+    with closing(open_state(config_dir)) as conn, conn:
+        conn.execute(
+            "UPDATE asset_edit_changes SET ready_at = ?, "
+            "detail = CASE WHEN ? THEN coalesce(detail || '; ', '') || ? ELSE detail END "
+            "WHERE id = ? AND ready_at IS NULL",
+            (stamp, expired, REDRAW_EXPIRED, change_id),
+        )
+        row = conn.execute("SELECT ready_at, detail FROM asset_edit_changes WHERE id = ?", (change_id,)).fetchone()
+    if row is None or row[0] is None:
+        return stamp, expired
+    return str(row[0]), REDRAW_EXPIRED in (row[1] or "")
+
+
+def asset_changes(
+    config_dir: Path, asset_ids: Collection[str] | None = None, outcomes: tuple[str, ...] = LANDED_OUTCOMES
+) -> dict[str, list[EditChange]]:
+    """Each asset's changes whose outcome is in `outcomes`, applies and undos together, newest first.
+
+    It reads the given assets, or every asset where none are given.
+    By default it reads the landed changes, whose outcome is one of `LANDED_OUTCOMES`, since each may have reached
+    Immich.
+    """
+    if asset_ids is not None and not asset_ids:
+        return {}
+    marks = ", ".join("?" for _ in outcomes)
+    query = f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes WHERE outcome IN ({marks})"
+    params: tuple[str, ...] = outcomes
+    if asset_ids is not None:
+        # One JSON parameter, so a listing of any size stays under SQLite's limit on bound variables.
+        query += " AND asset_id IN (SELECT value FROM json_each(?))"
+        params = (*outcomes, json.dumps(sorted(set(asset_ids))))
+    with closing(open_state(config_dir)) as conn:
+        rows = conn.execute(f"{query} ORDER BY id DESC", params).fetchall()
+    found: dict[str, list[EditChange]] = {}
+    for row in rows:
+        change = _change(row)
+        found.setdefault(change.asset_id, []).append(change)
+    return found
+
+
+def list_changes(config_dir: Path, asset_id: str | None, limit: int) -> list[EditChange]:
+    """The journal's changes newest first, of one asset or of every asset."""
+    with closing(open_state(config_dir)) as conn:
+        if asset_id is None:
+            rows = conn.execute(
+                f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes WHERE asset_id = ? ORDER BY id DESC LIMIT ?",
+                (asset_id, limit),
+            ).fetchall()
+    return [_change(row) for row in rows]
+
+
+def interrupt_sent_changes(conn: sqlite3.Connection, journal_id: int) -> dict[str, tuple[int, str | None, str | None]]:
+    """Set each change a run left `sent` to `interrupted`, in the startup sweep's transaction.
+
+    Answer each change the run journaled, by its asset, as its id, outcome, and detail after that update.
+    """
+    conn.execute(
+        "UPDATE asset_edit_changes SET outcome = 'interrupted' WHERE run_id = ? AND outcome = 'sent'", (journal_id,)
+    )
+    rows = conn.execute(
+        "SELECT asset_id, id, outcome, detail FROM asset_edit_changes WHERE run_id = ? ORDER BY id", (journal_id,)
+    ).fetchall()
+    return {str(asset_id): (int(change_id), outcome, detail) for asset_id, change_id, outcome, detail in rows}
+
+
+def open_detection_requests(config_dir: Path, asset_id: str, since: str | None) -> list[str]:
+    """The creation times of the face detection requests for the asset still open, journaled at or after `since`.
+
+    A request is open while its outcome is `pending`, `sent`, or `unknown`, and `since` None takes every one.
+    """
+    outcomes = ", ".join("?" for _ in DETECTION_OPEN_OUTCOMES)
+    with closing(open_state(config_dir)) as conn:
+        rows = conn.execute(
+            f"SELECT created_at, asset_ids_json FROM immich_job_requests WHERE name = 'refresh-faces' "
+            f"AND outcome IN ({outcomes}) AND created_at >= ? ORDER BY id",
+            (*DETECTION_OPEN_OUTCOMES, since or ""),
+        ).fetchall()
+    return [str(created) for created, ids_json in rows if asset_id in json.loads(ids_json or "[]")]
+
+
+def unpair(config_dir: Path, asset_ids: list[str]) -> list[str]:
+    """Clear the pair link on both rows of each given asset's pair, and return the given ids that had one, in order."""
+    stamp = now()
+    with closing(open_state(config_dir)) as conn, conn:
+        rows = conn.execute("SELECT asset_id, pair_asset_id FROM orientation_suspects WHERE pair_asset_id IS NOT NULL")
+        linked = {str(asset) for row in rows for asset in row}
+        changed = [asset_id for asset_id in asset_ids if asset_id in linked]
+        for asset_id in changed:
+            conn.execute(
+                "UPDATE orientation_suspects SET pair_asset_id = NULL, updated_at = ? "
+                "WHERE pair_asset_id IS NOT NULL AND (asset_id = ? OR pair_asset_id = ?)",
+                (stamp, asset_id, asset_id),
+            )
     return changed

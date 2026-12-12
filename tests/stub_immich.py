@@ -34,7 +34,7 @@ from immich_people_merge.face_store import (
     PersonRecord,
     faces_by_person,
 )
-from immich_people_merge.orientation import DuplicateImage, ReadFailedError, SuspectSession
+from immich_people_merge.orientation import AssetFace, DuplicateImage, ReadFailedError, SuspectSession
 
 # The key owner's id, a UUID as Immich's are.
 STUB_USER_ID = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
@@ -101,8 +101,12 @@ class StubAsset:
     These edits are what Immich's edit routes answer.
     `Library.asset_edits` is the database's rotate and size, which the face crops and the drawn images read.
     In Immich a write changes the rotate at once, and the size and the drawn images once its thumbnail job runs.
-    The stub does not model that yet, so a write here leaves both as they were.
+    The stub models the drawn images alone.
+    While `StubImmich.hold_redraw` is set, a write leaves `drawn` holding the edits the images were last drawn with.
+    `StubImmich.redraw` then runs the job.
     The fields after those are the database's view, which `StubImmich.suspect_reads` answers.
+    `face_sizes` maps each face that is not deleted to the image size its box was detected on.
+    Where it holds any face, it also gives the face count in place of `faces`.
     An asset with a `picture` has its thumbnail route served from it, its edits applied where the request asks.
     """
 
@@ -118,7 +122,9 @@ class StubAsset:
     file_name: str = "photo.jpg"
     duplicate_id: str | None = None
     faces: int = 0
+    face_sizes: dict[str, tuple[int, int]] = field(default_factory=lambda: {})
     picture: Image.Image | None = None
+    drawn: list[dict[str, Any]] | None = None
 
     @property
     def admitted(self) -> bool:
@@ -258,9 +264,18 @@ class _StubSuspectSession:
         self._stub.read_calls.append(("face_counts", list(asset_ids)))
         with self._stub.lock:
             return {
-                asset_id: asset.faces
+                asset_id: len(asset.face_sizes) or asset.faces
                 for asset_id in asset_ids
                 if (asset := self._stub.assets.get(asset_id)) is not None and asset.owned
+            }
+
+    def faces(self, asset_ids: Sequence[str]) -> dict[str, list[AssetFace]]:
+        self._stub.read_calls.append(("faces", list(asset_ids)))
+        with self._stub.lock:
+            return {
+                asset_id: [AssetFace(face_id, *size) for face_id, size in sorted(asset.face_sizes.items())]
+                for asset_id in asset_ids
+                if (asset := self._stub.assets.get(asset_id)) is not None and asset.owned and asset.face_sizes
             }
 
 
@@ -366,6 +381,8 @@ class StubImmich:
     read_calls: list[tuple[str, list[str]]] = field(default_factory=list[tuple[str, list[str]]])
     # The reason every database read fails with, as an unreachable database's would.
     reads_fail: str | None = None
+    # Hold each edit write's thumbnail job, so the edited images keep their old drawing until `redraw`.
+    hold_redraw: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
@@ -378,6 +395,16 @@ class StubImmich:
         if self.library is None:
             raise ValueError("the stub has no library")
         return _LibrarySource(self, self.library)
+
+    def redraw(self, asset_id: str) -> None:
+        """Run the held thumbnail job of an asset, so its edited images show its current edits."""
+        with self.lock:
+            self.assets[asset_id].drawn = None
+
+    def _wrote(self, asset: StubAsset) -> None:
+        """Note an edit write about to change the asset's edits; the caller holds the lock."""
+        if self.hold_redraw and asset.drawn is None:
+            asset.drawn = copy.deepcopy(asset.edits)
 
     def suspect_reads(self) -> _StubSuspectReads:
         """The Orientation tab's owner-scoped database reads over `assets`."""
@@ -475,7 +502,7 @@ class StubImmich:
             return _error(400, "Validation failed")
         with self.lock:
             image = asset.picture.copy()
-            edits = copy.deepcopy(asset.edits)
+            edits = copy.deepcopy(asset.edits if asset.drawn is None else asset.drawn)
         if request.url.params.get("edited") == "true":
             for edit in edits:
                 if edit["action"] == "rotate":
@@ -532,6 +559,7 @@ class StubImmich:
                     return _error(400, "Crop parameters are out of bounds")
             # Immich replaces the whole list in one transaction, so every stored edit gets a new id.
             # Immich's validation drops a parameter its action does not take.
+            self._wrote(asset)
             asset.edits = [
                 {
                     "id": str(uuid.uuid4()),
@@ -547,6 +575,7 @@ class StubImmich:
             asset = self._owned_asset(asset_id)
             if asset is None:
                 return _error(400, "Not found or no asset.edit.delete access")
+            self._wrote(asset)
             asset.edits = []
             return httpx.Response(204)
 

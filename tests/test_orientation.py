@@ -13,7 +13,7 @@ from PIL import Image
 from stub_immich import KeyRecord, StubAsset, StubImmich
 from synthetic_images import render_scene
 
-from immich_people_merge import orientation
+from immich_people_merge import orientation, state
 from immich_people_merge.immich_client import ImmichClient
 from immich_people_merge.orientation import (
     IMPORT_MAX_ROWS,
@@ -29,7 +29,16 @@ from immich_people_merge.orientation import (
     shown_status,
     swapped_pairs,
 )
-from immich_people_merge.state import Proposal, Suspect, add_suspects, change_mark, open_state, suspects
+from immich_people_merge.state import (
+    EditChange,
+    NewChange,
+    Proposal,
+    Suspect,
+    add_suspects,
+    change_mark,
+    open_state,
+    suspects,
+)
 
 URL = "http://immich-server.example.invalid:2283"
 KEY = "orientation-key"
@@ -54,14 +63,13 @@ def make_queue(tmp_path: Path, stub: StubImmich) -> Orientation:
     return Orientation(tmp_path, stub.suspect_reads(), lambda: ImmichClient(URL, KEY, transport=transport))
 
 
-def journal_change(config_dir: Path, asset: str, outcome: str, after: object, undo_of: int | None = None) -> int:
-    """A change row as the apply and undo runs journal it, which a later phase writes."""
-    with closing(open_state(config_dir)) as conn, conn:
-        cursor = conn.execute(
-            "INSERT INTO asset_edit_changes (asset_id, after_json, outcome, undo_of) VALUES (?, ?, ?, ?)",
-            (asset, json.dumps(after), outcome, undo_of),
-        )
-        return int(cursor.lastrowid or 0)
+def journal_change(
+    config_dir: Path, asset: str, outcome: str, after: list[dict[str, Any]], undo_of: int | None = None
+) -> int:
+    """A change row as the apply and undo runs journal it, with no run behind it."""
+    return state.journal_change(
+        config_dir, NewChange(None, asset, "live", [], after, "baseline", [], outcome, undo_of), clear_proposal=False
+    )
 
 
 def rows(config_dir: Path) -> dict[str, Suspect]:
@@ -107,12 +115,15 @@ def test_only_a_group_of_exactly_two_images_with_swapped_sizes_is_a_pair() -> No
 
 
 def test_a_fix_is_an_asset_whose_live_edits_equal_a_landed_applys_after_list() -> None:
-    applies = {A: [(2, ROTATE_90)], B: [(3, ROTATE_90)], C: [(4, [])]}
+    def apply(change_id: int, asset: str, after: list[dict[str, Any]], undo_of: int | None = None) -> EditChange:
+        return EditChange(change_id, 1, "t", asset, "live", [], after, None, None, [], "verified", None, undo_of)
+
+    changes = {A: [apply(2, A, ROTATE_90)], B: [apply(3, B, ROTATE_90)], C: [apply(4, C, [])], D: [apply(5, D, [], 1)]}
     live = {
         A: [{"action": "rotate", "parameters": {"angle": 90}}],
         B: [{"action": "rotate", "parameters": {"angle": 180}}],
     }
-    assert fixed_assets(applies, live) == {A, C}
+    assert fixed_assets(changes, live) == {A, C}
 
 
 def test_a_status_read_wins_over_the_stored_one_fixed_first() -> None:
@@ -444,6 +455,7 @@ def test_the_listing_sorts_by_confidence_within_a_source_and_counts_every_source
         "status": "pending",
         "created_at": entry["created_at"],
         "updated_at": entry["updated_at"],
+        "undo": None,
     }
 
 
@@ -546,6 +558,7 @@ def test_the_postgres_reads_scope_each_query_to_the_resolved_owner(monkeypatch: 
             immich_schema.DUPLICATE_IMAGES_SQL: [(A, 400, 300, "g1")],
             immich_schema.ASSET_EDITS_SQL: [(A, "crop", {"x": 0}), (A, "rotate", {"angle": 90})],
             immich_schema.ASSET_FACE_COUNTS_SQL: [(A, 2)],
+            immich_schema.ASSET_FACES_SQL: [(A, B, 400, 300), (A, C, None, None)],
         }
     )
     monkeypatch.setattr(orientation, "connect_read_only", lambda _url: conn)  # pyright: ignore[reportUnknownLambdaType]
@@ -564,6 +577,7 @@ def test_the_postgres_reads_scope_each_query_to_the_resolved_owner(monkeypatch: 
         }
     with reads.open() as session:
         assert session.face_counts([A]) == {A: 2}
+        assert session.faces([A]) == {A: [orientation.AssetFace(B, 400, 300), orientation.AssetFace(C, 0, 0)]}
     assert calls == [1, 1]
     assert all(params[0] == OWNER for _sql, params in conn.executed)
 

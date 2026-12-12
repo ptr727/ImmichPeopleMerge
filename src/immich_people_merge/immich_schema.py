@@ -153,6 +153,15 @@ ASSET_FACE_COUNTS_SQL: LiteralString = (
     'FROM asset WHERE asset."ownerId" = %s AND asset.id = ANY(%s::uuid[])'
 )
 
+# Each face that is not deleted on the owner's given assets, with the size of the image its box was detected on.
+# The parameters are the owner and the asset ids.
+ASSET_FACES_SQL: LiteralString = (
+    'SELECT asset_face."assetId"::text, asset_face.id::text, asset_face."imageWidth", asset_face."imageHeight" '
+    'FROM asset_face JOIN asset ON asset.id = asset_face."assetId" '
+    'WHERE asset."ownerId" = %s AND asset_face."assetId" = ANY(%s::uuid[]) AND asset_face."deletedAt" IS NULL '
+    'ORDER BY asset_face."assetId", asset_face.id'
+)
+
 COUNTS_SQL: dict[str, LiteralString] = {
     "faces": "SELECT count(*) " + VISIBLE_FACES,
     "people": "SELECT count(*) FROM person",
