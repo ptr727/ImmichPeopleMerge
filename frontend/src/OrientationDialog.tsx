@@ -410,6 +410,14 @@ export function shownItems(run: OrientationRun): OrientationRunItem[] {
   return items.slice(0, RESULTS_SHOWN);
 }
 
+// The note under a list shownItems cut short, saying which photos it holds.
+export function shownNote(run: OrientationRun): string | null {
+  const shown = Math.min(run.items.length, RESULTS_SHOWN);
+  if (shown === run.items.length) return null;
+  if (run.state === "running") return `The first ${formatCount(shown)} photos are listed.`;
+  return `${formatCount(shown)} of ${plural(run.items.length, "photo", "photos")} are listed, the ones needing a look first.`;
+}
+
 interface PanelProps {
   run: OrientationRun;
   externalUrl: string | null;
@@ -439,6 +447,7 @@ export function RunPanel({ run, externalUrl, onState, onClose }: PanelProps) {
     });
   };
   const items = shownItems(run);
+  const note = shownNote(run);
   const summary = outcomeCounts(run);
   const tone = running ? "text-fg" : good ? "bg-ok-bg text-ok-fg" : "bg-warn-bg text-warn-fg";
   return (
@@ -529,7 +538,7 @@ export function RunPanel({ run, externalUrl, onState, onClose }: PanelProps) {
           })}
         </ul>
       )}
-      {run.items.length > items.length && <p className="text-xs text-muted">The first {formatCount(items.length)} photos are listed.</p>}
+      {note !== null && <p className="text-xs text-muted">{note}</p>}
     </section>
   );
 }

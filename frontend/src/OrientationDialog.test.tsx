@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EditConfirm,
   RESULTS_SHOWN,
+  shownNote,
   RunPanel,
   confirmLabel,
   editMode,
@@ -199,6 +200,9 @@ describe("run results", () => {
     expect(shownItems({ ...ended, state: "running" }).map((entry) => entry.asset_id)).toEqual([id(1), id(2)]);
     const many = run({ items: Array.from({ length: RESULTS_SHOWN + 5 }, (_, n) => item(n + 1, "verified")) });
     expect(shownItems(many)).toHaveLength(RESULTS_SHOWN);
+    expect(shownNote(many)).toBe("500 of 505 photos are listed, the ones needing a look first.");
+    expect(shownNote({ ...many, state: "running" })).toBe("The first 500 photos are listed.");
+    expect(shownNote(run({ items: [item(1, "verified")] }))).toBeNull();
   });
 });
 
