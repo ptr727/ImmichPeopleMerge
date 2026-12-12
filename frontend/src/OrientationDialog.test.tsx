@@ -143,7 +143,8 @@ describe("editWarnings", () => {
     const rotated = suspect(3, { edits: [{ action: "rotate", parameters: { angle: 90 } }], face_count: 2, status: "fixed" });
     const undo: EditRequest = { kind: "undo", suspects: [rotated] };
     expect(editWarnings(undo, live, true, "3.4.2").map((warning) => warning.key)).toEqual(["detection"]);
-    expect(editWarnings(undo, live, null, "v4.0.0-rc.1").map((warning) => warning.key)).toEqual(["edited-faces"]);
+    expect(editWarnings(undo, live, null, "v4.0.0").map((warning) => warning.key)).toEqual(["edited-faces"]);
+    expect(editedSpaceStored("v4.0.0-rc.1")).toBe(false);
     expect(editedSpaceStored(null)).toBe(false);
     expect(editedSpaceStored("3.4.2")).toBe(false);
     expect(editedSpaceStored("4.1.0")).toBe(true);

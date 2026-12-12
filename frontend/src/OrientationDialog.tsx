@@ -58,9 +58,9 @@ export function editMode(status: Status): EditModeInfo {
 }
 
 // Whether the Immich version is 4.0.0 or later, where faces detected on an edited photo are stored in its unedited space.
-// A version that cannot be read counts as earlier, the side that refuses, as the run takes it.
+// A version that cannot be read as major.minor.patch counts as earlier, the side that refuses, as the run takes it.
 export function editedSpaceStored(version: string | null): boolean {
-  const major = version === null ? null : /^v?(\d+)\./.exec(version);
+  const major = version === null ? null : /^\s*v?(\d+)\.\d+\.\d+\s*$/.exec(version);
   return major !== null && Number(major[1]) >= 4;
 }
 
