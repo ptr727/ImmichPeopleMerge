@@ -1,13 +1,14 @@
 // The Orientation tab's apply and undo confirmations, and the panel that follows their run (docs/DESIGN.md section 14, Apply).
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ApiError, getJson, getJsonDetailed, immichLink, messageOf, postJson, suspectImageUrl } from "./api";
+import { useCallback, useState, type ReactNode } from "react";
+import { ApiError, getJsonDetailed, immichLink, messageOf, postJson, suspectImageUrl } from "./api";
 import { TILE, TileBadge, TileSheet } from "./ContactSheet";
 import { useMergePolling } from "./hooks";
 import { CheckIcon, WarnIcon } from "./icons";
 import { formatCount, grants, keyUnknown, plural, reasonText, shortId, untestedReason } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
 import { describeEdits, photoLabel, rotation, type ReviewEntry } from "./SuspectCard";
-import type { ActiveRun, FaceSettingsDocument, OrientationRun, OrientationRunItem, Status, Suspect, Turn } from "./types";
+import { useFaceSettings } from "./useFaceSettings";
+import type { ActiveRun, OrientationRun, OrientationRunItem, Status, Suspect, Turn } from "./types";
 
 export const EDIT_PERMISSIONS = ["asset.edit.get", "asset.edit.create", "asset.edit.delete"] as const;
 const SHOWN_ITEMS = 5;
@@ -190,26 +191,14 @@ interface ConfirmProps {
 export function EditConfirm({ request, status, onStarted, onCancel }: ConfirmProps) {
   const [sending, setSending] = useState(false);
   const [refusal, setRefusal] = useState<{ text: string; attach: (() => void) | null } | null>(null);
-  const [detection, setDetection] = useState<boolean | null>(null);
+  const settings = useFaceSettings();
+  const queues = settings.data?.queues ?? null;
+  const detection = queues === null ? null : queues.some((queue) => queue.name === "faceDetection" && queue.running);
   // The queue read decides the detection warning, so the run waits for it to answer or fail.
-  const [queueRead, setQueueRead] = useState(false);
+  const queueRead = settings.data !== null || settings.error !== null;
   const mode = status === null ? null : editMode(status);
   const count = requestIds(request).length;
   const apply = request.kind === "apply";
-
-  useEffect(() => {
-    const controller = new AbortController();
-    getJson<FaceSettingsDocument>("/api/face-settings", controller.signal).then(
-      (document) => {
-        setDetection(document.queues === null ? null : document.queues.some((queue) => queue.name === "faceDetection" && queue.running));
-        setQueueRead(true);
-      },
-      () => {
-        if (!controller.signal.aborted) setQueueRead(true);
-      },
-    );
-    return () => controller.abort();
-  }, []);
 
   const warnings = mode === null ? [] : editWarnings(request, mode, detection, status?.immich.version ?? null);
   const send = () => {
