@@ -8,6 +8,7 @@ import { useSize } from "./hooks";
 import { cardRows, columnsFor, moveFocus, rowIndexOf, stretchedSize, type MoveKey } from "./logic";
 import { plural } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
+import { RunPanel, isOrientationRun, runningRun, spentTurns } from "./OrientationDialog";
 import ShortcutHelp from "./ShortcutHelp";
 import SuspectCard, {
   CARD_WIDTH,
@@ -33,7 +34,22 @@ import SuspectCard, {
   type ReviewEntry,
 } from "./SuspectCard";
 import { missingPages, pagesForRange } from "./people";
-import type { FaceFilter, ImportResult, ScanResult, SearchResult, StatusChange, Suspect, SuspectQuery, SuspectSource, SuspectStatus, SuspectsPage, Turn } from "./types";
+import type {
+  ActiveRun,
+  FaceFilter,
+  ImportResult,
+  OrientationRun,
+  ScanResult,
+  SearchResult,
+  StatusChange,
+  Suspect,
+  SuspectQuery,
+  SuspectSource,
+  SuspectStatus,
+  SuspectsPage,
+  Turn,
+  UnpairResult,
+} from "./types";
 
 const AHEAD = 40;
 export const SEARCH_PRESETS = ["a photo rotated sideways", "an upside-down photo"] as const;
@@ -52,12 +68,16 @@ export interface OrientationSession {
   setFocusIndex: (index: number) => void;
   // The grid's scroll offset, so coming back finds the same place.
   scroll: MutableRefObject<number>;
+  // The tab's apply or undo run, running or ended, until the user closes its results.
+  run: OrientationRun | null;
+  setRun: Dispatch<SetStateAction<OrientationRun | null>>;
 }
 
 export function useOrientationSession(): OrientationSession {
   const [query, setQueryState] = useState<SuspectQuery>(DEFAULT_SUSPECT_QUERY);
   const [review, setReview] = useState<Review>(EMPTY_REVIEW);
   const [focusIndex, setFocusIndex] = useState(0);
+  const [run, setRun] = useState<OrientationRun | null>(null);
   const scroll = useRef(0);
   const queryRef = useRef(query);
   const setQuery = useCallback((patch: Partial<SuspectQuery>) => {
@@ -70,7 +90,7 @@ export function useOrientationSession(): OrientationSession {
     setFocusIndex(0);
     setQueryState(next);
   }, []);
-  return { query, setQuery, review, setReview, focusIndex, setFocusIndex, scroll };
+  return { query, setQuery, review, setReview, focusIndex, setFocusIndex, scroll, run, setRun };
 }
 
 interface Listing {
@@ -122,8 +142,7 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
   });
 
   const isCurrent = (forKey: string, forVersion: number) => forKey === latest.current.key && forVersion === latest.current.version;
-  const readPage = (page: number, forQuery: SuspectQuery, signal: AbortSignal) =>
-    getJsonDetailed<SuspectsPage>(suspectsUrl(forQuery, page * SUSPECTS_PAGE, SUSPECTS_PAGE), signal);
+  const readPage = (page: number, forQuery: SuspectQuery, signal: AbortSignal) => getJsonDetailed<SuspectsPage>(suspectsUrl(forQuery, page * SUSPECTS_PAGE, SUSPECTS_PAGE), signal);
 
   const fail = useCallback((error: unknown, forKey: string, forVersion: number) => {
     if (isAbort(error) || !isCurrent(forKey, forVersion)) return;
@@ -186,9 +205,7 @@ export function useSuspects(query: SuspectQuery, version: number): SuspectListin
     if (loaded.current.key !== forKey) asked.current = null;
     const near = asked.current;
     const held =
-      loaded.current.key === forKey
-        ? [...loaded.current.pages.keys()].filter((page) => page > 0 && (near === null || (page >= near.low - 1 && page <= near.high + 1)))
-        : [];
+      loaded.current.key === forKey ? [...loaded.current.pages.keys()].filter((page) => page > 0 && (near === null || (page >= near.low - 1 && page <= near.high + 1))) : [];
     // A read again goes through readAll even for page 0 alone, since it also drops the far pages it does not read.
     if (loaded.current.key !== forKey || loaded.current.pages.size === 0) fetchPage(0, forKey, forVersion, forQuery, controller.signal);
     else readAll([0, ...held.sort((a, b) => a - b)], forKey, forVersion, forQuery, controller.signal);
@@ -245,8 +262,7 @@ const REJECTED_SHOWN = 200;
 
 type Running = { label: string; controller: AbortController } | null;
 
-const field =
-  "h-8 rounded border border-line bg-surface px-2 text-sm focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none";
+const field = "h-8 rounded border border-line bg-surface px-2 text-sm focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none";
 
 interface SourcesProps {
   // Called after a source answered, so the grid reads the queue again.
@@ -278,9 +294,7 @@ export function OrientationSources({ onChanged }: SourcesProps) {
       onChanged();
       return result;
     } catch (error) {
-      const text = isAbort(error)
-        ? `Stopped waiting. ${label} may still finish on the server, and Refresh then shows what it added.`
-        : `${label} failed: ${messageOf(error)}`;
+      const text = isAbort(error) ? `Stopped waiting. ${label} may still finish on the server, and Refresh then shows what it added.` : `${label} failed: ${messageOf(error)}`;
       if (inDialog && !isAbort(error)) setDialogError(text);
       else setNote({ text, failed: !isAbort(error) });
       return null;
@@ -357,7 +371,13 @@ export function OrientationSources({ onChanged }: SourcesProps) {
           </p>
           <div className="flex flex-wrap gap-2" role="group" aria-label="Presets">
             {SEARCH_PRESETS.map((preset) => (
-              <button key={preset} type="button" aria-pressed={prompt === preset} className={`${buttonClass} ${prompt === preset ? "ring-2 ring-accent" : ""}`} onClick={() => setPrompt(preset)}>
+              <button
+                key={preset}
+                type="button"
+                aria-pressed={prompt === preset}
+                className={`${buttonClass} ${prompt === preset ? "ring-2 ring-accent" : ""}`}
+                onClick={() => setPrompt(preset)}
+              >
                 {preset}
               </button>
             ))}
@@ -368,14 +388,7 @@ export function OrientationSources({ onChanged }: SourcesProps) {
           </label>
           <label className="flex items-center gap-2">
             <span className="text-muted">Result limit</span>
-            <input
-              type="number"
-              min={1}
-              max={SEARCH_LIMIT_MAX}
-              value={limitText}
-              onChange={(event) => setLimitText(event.target.value)}
-              className={`${field} w-24 tabular-nums`}
-            />
+            <input type="number" min={1} max={SEARCH_LIMIT_MAX} value={limitText} onChange={(event) => setLimitText(event.target.value)} className={`${field} w-24 tabular-nums`} />
             <span className="text-xs text-muted">1 to {SEARCH_LIMIT_MAX}</span>
           </label>
           {running !== null && <Busy label={`${running.label} is running`} onCancel={() => running.controller.abort()} />}
@@ -479,12 +492,14 @@ interface Props {
   session: OrientationSession;
   externalUrl: string | null;
   // Opens the apply confirmation with the accepted turns, in the order they were accepted.
-  // While it is missing, the apply action stays disabled and says why.
-  onApply?: (accepted: ReviewEntry[]) => void;
+  onApply: (accepted: ReviewEntry[]) => void;
+  // Opens the undo confirmation for a fixed suspect.
+  onUndo: (suspect: Suspect) => void;
 }
 
-export default function OrientationPage({ session, externalUrl, onApply }: Props) {
-  const { query, setQuery, review, setReview, focusIndex: wantedFocus, setFocusIndex, scroll } = session;
+export default function OrientationPage({ session, externalUrl, onApply, onUndo }: Props) {
+  const { query, setQuery, review, setReview, focusIndex: wantedFocus, setFocusIndex, scroll, run, setRun } = session;
+  const runActive = runningRun(run);
   const [version, setVersion] = useState(0);
   const refresh = useCallback(() => setVersion((previous) => previous + 1), []);
   const listing = useSuspects(query, version);
@@ -519,6 +534,40 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     if (read.length > 0) setReview((previous) => reconcile(previous, read));
   }, [pages, setReview]);
 
+  // A run started before this visit, or before a reload, is followed here too.
+  const runRef = useRef(run);
+  useEffect(() => {
+    runRef.current = run;
+  });
+  useEffect(() => {
+    if (runRef.current !== null) return;
+    const controller = new AbortController();
+    getJsonDetailed<ActiveRun>("/api/merge/current", controller.signal).then(
+      (found) => {
+        if (isOrientationRun(found)) setRun((previous) => previous ?? found);
+      },
+      // No run is active, or the read failed, and either way there is nothing to follow.
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [setRun]);
+
+  // A run that ends changed the queue, so the grid reads it again.
+  // A live apply's spent turns leave the review then, since a read under a status filter may never show those photos again.
+  const runState = run === null ? null : `${run.run_id}:${run.state}`;
+  const seenRunState = useRef(runState);
+  useEffect(() => {
+    const before = seenRunState.current;
+    seenRunState.current = runState;
+    if (runState === null || runState === before || !runState.endsWith(":done")) return;
+    const ended = runRef.current;
+    if (ended !== null) {
+      const spent = spentTurns(ended);
+      if (spent.length > 0) setReview((previous) => drop(previous, spent));
+    }
+    refresh();
+  }, [runState, refresh, setReview]);
+
   const { width } = useSize(scrollEl);
   const columns = width > 0 ? columnsFor(width - PAD * 2, CARD_WIDTH, GAP) : 4;
   const cardWidth = stretchedSize(width - PAD * 2, CARD_WIDTH, GAP, columns);
@@ -526,6 +575,19 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
   const rows = useMemo(() => cardRows(count, columns), [count, columns]);
   const focusIndex = Math.min(wantedFocus, Math.max(0, count - 1));
   const focusRow = rowIndexOf(rows, focusIndex);
+
+  // Starting or attaching a run disables the button that opened its confirmation, and closing a run's panel removes the
+  // button that closed it, so either way the focus lands on the page. The grid's focused card takes it instead, so the
+  // keys keep working.
+  const runId = run?.run_id ?? null;
+  const seenRunId = useRef(runId);
+  useEffect(() => {
+    if (runId === seenRunId.current) return;
+    seenRunId.current = runId;
+    if (document.activeElement !== document.body) return;
+    const card = scrollEl?.querySelector<HTMLElement>(`[data-index="${focusIndex}"]`);
+    (card ?? scrollEl)?.focus({ preventScroll: true });
+  }, [runId, scrollEl, focusIndex]);
 
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
@@ -627,10 +689,10 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     return () => window.removeEventListener("keydown", onKey);
   }, [help]);
 
-  // A card whose dismiss or restore is still settling takes no turn, accept, or dismiss key, and the note says why.
+  // A card whose dismiss, restore, or unpair is still settling takes no turn, accept, or dismiss key, and the note says why.
   const refusedWhileBusy = useCallback((suspect: Suspect) => {
     if (!busyRef.current.has(suspect.asset_id)) return false;
-    setNote("Wait until the dismiss or restore is answered and the queue is read again.");
+    setNote("Wait until the dismiss, restore, or unpair is answered and the queue is read again.");
     return true;
   }, []);
 
@@ -664,6 +726,39 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
     [setReview, refusedWhileBusy],
   );
 
+  // Sends one card's dismiss, restore, or unpair. The card stays busy until the read that shows the answer lands, and
+  // a focused card the answer takes out of the grid hands the focus to the card that takes its place.
+  const sendForCard = useCallback(
+    <T,>(id: string, url: string, action: string, onAnswer: (result: T) => void) => {
+      busyRef.current = new Set(busyRef.current).add(id);
+      setBusyIds((previous) => new Set(previous).add(id));
+      setNote(null);
+      postJson<T>(url, { asset_ids: [id] })
+        .then(
+          (result) => {
+            // The read that refresh() below starts, the first one to show the answered status.
+            const until = versionRef.current + 1;
+            // The card is found by its asset, since a read that landed while the request was out can have moved it.
+            const drawn = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
+            if (drawn?.contains(document.activeElement)) {
+              // A second request answered before the first one's read lands joins it, and the later read decides both.
+              const cards = new Map(refocusAt.current?.cards ?? []);
+              cards.set(id, Number(drawn.dataset.index));
+              refocusAt.current = { cards, last: id, until };
+            }
+            onAnswer(result);
+            holds.current.set(id, until);
+            refresh();
+          },
+          (error: unknown) => setNote(`${action} failed: ${messageOf(error)}`),
+        )
+        .finally(() => {
+          if (!holds.current.has(id)) release(id);
+        });
+    },
+    [refresh, release, scrollEl],
+  );
+
   const onDismiss = useCallback(
     (suspect: Suspect) => {
       if (refusedWhileBusy(suspect)) return;
@@ -673,47 +768,41 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
         return;
       }
       const id = suspect.asset_id;
-      busyRef.current = new Set(busyRef.current).add(id);
-      setBusyIds((previous) => new Set(previous).add(id));
-      setNote(null);
-      postJson<StatusChange>(`/api/orientation/${restoring ? "restore" : "dismiss"}`, { asset_ids: [id] })
-        .then(
-          (result) => {
-            // The read that refresh() below starts, the first one to show the answered status.
-            const until = versionRef.current + 1;
-            // The card is found by its asset, since a read that landed while the request was out can have moved it.
-            const drawn = scrollEl?.querySelector<HTMLElement>(`[data-asset-id="${id}"]`);
-            if (drawn?.contains(document.activeElement)) {
-              // A second dismiss answered before the first one's read lands joins it, and the later read decides both.
-              const cards = new Map(refocusAt.current?.cards ?? []);
-              cards.set(id, Number(drawn.dataset.index));
-              refocusAt.current = { cards, last: id, until };
-            }
-            if (result.changed.includes(id)) {
-              patch(id, restoring ? "pending" : "dismissed");
-              setReview((previous) => drop(previous, [id]));
-              setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
-            } else {
-              const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
-              setNote(
-                shown === null
-                  ? "Not changed: the photo is no longer in the queue."
-                  : shown === suspect.status
-                    ? "Not changed: the photo or its pair partner changed while the request was out. Try again once the queue is read again."
-                    : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
-              );
-            }
-            holds.current.set(id, until);
-            refresh();
-          },
-          (error: unknown) => setNote(`${restoring ? "Restore" : "Dismiss"} failed: ${messageOf(error)}`),
-        )
-        .finally(() => {
-          if (!holds.current.has(id)) release(id);
-        });
+      sendForCard<StatusChange>(id, `/api/orientation/${restoring ? "restore" : "dismiss"}`, restoring ? "Restore" : "Dismiss", (result) => {
+        if (result.changed.includes(id)) {
+          patch(id, restoring ? "pending" : "dismissed");
+          setReview((previous) => drop(previous, [id]));
+          setNote(restoring ? "Restored to pending." : "Dismissed. The dismissed filter can restore it.");
+          return;
+        }
+        const shown = result.skipped.find((item) => item.asset_id === id)?.status ?? null;
+        setNote(
+          shown === null
+            ? "Not changed: the photo is no longer in the queue."
+            : shown === suspect.status
+              ? "Not changed: the photo or its pair partner changed while the request was out. Try again once the queue is read again."
+              : `Not changed: it shows ${statusLabel(shown).toLowerCase()} now.`,
+        );
+      });
     },
-    [setReview, refresh, patch, release, refusedWhileBusy, scrollEl],
+    [setReview, patch, refusedWhileBusy, sendForCard],
   );
+
+  const onUnpair = useCallback(
+    (suspect: Suspect) => {
+      if (refusedWhileBusy(suspect)) return;
+      const id = suspect.asset_id;
+      sendForCard<UnpairResult>(id, "/api/orientation/unpair", "Unpair", (result) =>
+        setNote(result.changed.includes(id) ? "Unpaired. Both copies show pending unless one has a fix, so this one can be turned." : "Not changed: it has no pair link now."),
+      );
+    },
+    [refusedWhileBusy, sendForCard],
+  );
+
+  const onExplainUndo = useCallback((suspect: Suspect) => {
+    const refused = suspect.undo?.refused ?? null;
+    if (refused !== null) setNote(`Undo is refused. ${refused}`);
+  }, []);
 
   const moveTo = useCallback(
     (next: number) => {
@@ -801,15 +890,15 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
             <button
               type="button"
               className={primaryClass}
-              disabled={onApply === undefined || accepted.length === 0}
-              aria-describedby={onApply === undefined ? "apply-unavailable" : undefined}
-              onClick={() => onApply?.(accepted)}
+              disabled={accepted.length === 0 || runActive}
+              aria-describedby={runActive ? "apply-unavailable" : undefined}
+              onClick={() => onApply(accepted)}
             >
               Apply {plural(accepted.length, "turn", "turns")}
             </button>
-            {onApply === undefined && (
+            {runActive && (
               <span id="apply-unavailable" className="text-xs text-muted">
-                Applying turns is not in this build yet.
+                Wait until the run ends.
               </span>
             )}
           </div>
@@ -825,6 +914,7 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
           </p>
         )}
       </div>
+      {run !== null && <RunPanel key={run.run_id} run={run} externalUrl={externalUrl} onState={setRun} onClose={() => setRun(null)} />}
       <div className="relative min-h-0 flex-1">
         {listing.error !== null && total === null && (
           <div role="alert" className="m-6 max-w-xl rounded-lg border border-bad-fg bg-bad-bg p-4 text-sm text-bad-fg" data-testid="suspects-error">
@@ -875,7 +965,15 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
                     const index = row.first + offset;
                     const suspect = suspectAt(pages, index);
                     if (suspect === null) {
-                      return <div key={`pending-${index}`} role="gridcell" aria-hidden="true" className="shrink-0 rounded-lg bg-raised" style={{ width: cardWidth, height: cardHeight(cardWidth) }} />;
+                      return (
+                        <div
+                          key={`pending-${index}`}
+                          role="gridcell"
+                          aria-hidden="true"
+                          className="shrink-0 rounded-lg bg-raised"
+                          style={{ width: cardWidth, height: cardHeight(cardWidth) }}
+                        />
+                      );
                     }
                     return (
                       <SuspectCard
@@ -890,6 +988,10 @@ export default function OrientationPage({ session, externalUrl, onApply }: Props
                         onPick={onPick}
                         onAccept={onAccept}
                         onDismiss={onDismiss}
+                        onUndo={onUndo}
+                        onExplainUndo={onExplainUndo}
+                        onUnpair={onUnpair}
+                        runActive={runActive}
                         onFocus={onFocus}
                         onKey={onKey}
                       />

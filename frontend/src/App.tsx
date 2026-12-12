@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { useLocationChange } from "./hooks";
+import { EditConfirm, type EditRequest } from "./OrientationDialog";
 import OrientationPage, { useOrientationSession } from "./OrientationPage";
 import SettingsPage from "./SettingsPage";
 import StatusPage from "./StatusPage";
+import type { ReviewEntry } from "./SuspectCard";
+import type { OrientationRun, Suspect } from "./types";
 import Workbench from "./Workbench";
 import { useStatus } from "./useStatus";
 
@@ -25,10 +28,28 @@ const links: { page: Page; label: string; hash: string }[] = [
 
 export default function App() {
   const [page, setPage] = useState<Page>(() => pageFromHash(window.location.hash));
-  const onLocationChange = useCallback(() => setPage(pageFromHash(window.location.hash)), []);
+  // The apply or undo confirmation the tab asked for.
+  const [edit, setEdit] = useState<EditRequest | null>(null);
+  // Leaving the tab, by its links or the browser's history, drops a confirmation left open there.
+  const onLocationChange = useCallback(() => {
+    const next = pageFromHash(window.location.hash);
+    setPage(next);
+    if (next !== "orientation") setEdit(null);
+  }, []);
   const status = useStatus();
   // The tab's filters and its picked and accepted turns outlive a visit to another page.
   const orientation = useOrientationSession();
+  const { setRun } = orientation;
+  const onApply = useCallback((accepted: ReviewEntry[]) => setEdit({ kind: "apply", entries: accepted }), []);
+  const onUndo = useCallback((suspect: Suspect) => setEdit({ kind: "undo", suspects: [suspect] }), []);
+  const closeEdit = useCallback(() => setEdit(null), []);
+  const onAttach = useCallback(
+    (run: OrientationRun) => {
+      setRun(run);
+      setEdit(null);
+    },
+    [setRun],
+  );
   const theme = status.data?.settings.theme ?? "dark";
 
   useLocationChange(onLocationChange);
@@ -63,7 +84,10 @@ export default function App() {
         {page === "workbench" ? (
           <Workbench status={status.data} />
         ) : page === "orientation" ? (
-          <OrientationPage session={orientation} externalUrl={status.data?.immich.external_url ?? null} />
+          <>
+            <OrientationPage session={orientation} externalUrl={status.data?.immich.external_url ?? null} onApply={onApply} onUndo={onUndo} />
+            {edit !== null && <EditConfirm request={edit} status={status.data ?? null} onStarted={onAttach} onCancel={closeEdit} />}
+          </>
         ) : (
           <div className="h-full overflow-y-auto p-6">
             <h2 className="mb-4 text-2xl font-bold">{page === "settings" ? "Settings" : "Status"}</h2>

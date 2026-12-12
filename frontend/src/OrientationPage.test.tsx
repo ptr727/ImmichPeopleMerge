@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SUSPECT_QUERY, type ReviewEntry } from "./SuspectCard";
 import OrientationPage, { suspectAt, useOrientationSession, useSuspects } from "./OrientationPage";
 import { sizedObserver } from "./testStubs";
-import type { Suspect, SuspectSource, SuspectStatus } from "./types";
+import type { OrientationRun, Suspect, SuspectSource, SuspectStatus } from "./types";
 
 function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
   return {
@@ -19,6 +19,7 @@ function suspect(n: number, patch: Partial<Suspect> = {}): Suspect {
     proposed_turn: 90,
     confidence: 0.9 - n / 100,
     status: "pending",
+    undo: null,
     created_at: "2026-01-01T00:00:00+00:00",
     updated_at: "2026-01-01T00:00:00+00:00",
     ...patch,
@@ -37,11 +38,13 @@ interface Server {
   postGate: Promise<void> | null;
   // A dismiss or restore changes nothing and reports each suspect's current status, while it is set.
   refuse: boolean;
+  // What `GET /api/merge/current` and the run's own read answer, and 404 while it is null.
+  run: OrientationRun | null;
 }
 
 function serve(queue: Suspect[]): Server {
-  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null, refuse: false };
-  const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(body)) });
+  const server: Server = { queue, gets: [], posts: [], failReads: null, gate: null, postGate: null, refuse: false, run: null };
+  const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string, init?: RequestInit) => {
@@ -49,6 +52,11 @@ function serve(queue: Suspect[]): Server {
       if (init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { asset_ids: string[] };
         server.posts.push({ url: parsed.pathname, body });
+        if (parsed.pathname === "/api/orientation/unpair") {
+          const changed = body.asset_ids.filter((id) => server.queue.some((item) => item.asset_id === id && item.pair_asset_id !== null));
+          server.queue = server.queue.map((item) => (changed.includes(item.asset_id) ? { ...item, pair_asset_id: null, status: "pending" } : item));
+          return answer({ changed, skipped: body.asset_ids.filter((id) => !changed.includes(id)) });
+        }
         const answerPost = () => {
           const target: SuspectStatus = parsed.pathname.endsWith("/dismiss") ? "dismissed" : "pending";
           if (server.refuse) {
@@ -60,6 +68,9 @@ function serve(queue: Suspect[]): Server {
           return answer({ changed, skipped: [] });
         };
         return server.postGate === null ? answerPost() : server.postGate.then(answerPost);
+      }
+      if (parsed.pathname.startsWith("/api/merge/")) {
+        return server.run === null ? Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('{"detail":"No run is active"}') }) : answer(server.run);
       }
       server.gets.push(parsed);
       if (server.gate !== null) {
@@ -90,9 +101,9 @@ function serve(queue: Suspect[]): Server {
   return server;
 }
 
-function Harness({ onApply, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; shown?: boolean }) {
+function Harness({ onApply = () => {}, onUndo = () => {}, shown = true }: { onApply?: (accepted: ReviewEntry[]) => void; onUndo?: (suspect: Suspect) => void; shown?: boolean }) {
   const session = useOrientationSession();
-  return shown ? <OrientationPage session={session} externalUrl="http://immich.example.invalid" onApply={onApply} /> : <p>elsewhere</p>;
+  return shown ? <OrientationPage session={session} externalUrl="http://immich.example.invalid" onApply={onApply} onUndo={onUndo} /> : <p>elsewhere</p>;
 }
 
 function Toggle() {
@@ -111,7 +122,10 @@ const card = (n: number) => document.querySelector<HTMLElement>(`[data-asset-id=
 const press = (n: number, key: string) => fireEvent.keyDown(card(n), { key });
 
 beforeEach(() => {
-  vi.stubGlobal("ResizeObserver", sizedObserver(() => ({ width: 600, height: 900 })));
+  vi.stubGlobal(
+    "ResizeObserver",
+    sizedObserver(() => ({ width: 600, height: 900 })),
+  );
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
@@ -229,7 +243,11 @@ describe("OrientationPage", () => {
     expect(screen.getByRole("radio", { name: "Dismissed 1" })).toBeTruthy();
     await waitFor(() => expect(card(1)).toBeTruthy());
     expect(within(card(1)).getAllByTestId("proposed-mark")).toHaveLength(1);
-    expect(within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }).contains(within(card(1)).getByTestId("proposed-mark"))).toBe(true);
+    expect(
+      within(card(1))
+        .getByRole("button", { name: "Turn 90° clockwise (key 2)" })
+        .contains(within(card(1)).getByTestId("proposed-mark")),
+    ).toBe(true);
     expect(within(card(2)).queryByTestId("proposed-mark")).toBeNull();
     expect(within(card(1)).getByRole("link", { name: "Open in Immich" }).getAttribute("href")).toBe(`http://immich.example.invalid/photos/${suspect(1).asset_id}`);
   });
@@ -308,7 +326,7 @@ describe("OrientationPage", () => {
     press(1, "2");
     expect(server.posts).toHaveLength(1);
     expect(card(1).dataset.shownTurn).toBe("0");
-    expect(screen.getByTestId("orientation-note").textContent).toBe("Wait until the dismiss or restore is answered and the queue is read again.");
+    expect(screen.getByTestId("orientation-note").textContent).toBe("Wait until the dismiss, restore, or unpair is answered and the queue is read again.");
     expect((within(card(1)).getByRole("button", { name: "Turn 90° clockwise (key 2)" }) as HTMLButtonElement).disabled).toBe(true);
     server.gate = null;
     await act(async () => {
@@ -477,7 +495,11 @@ describe("OrientationPage", () => {
     await waitFor(() => expect(card(1)).toBeTruthy());
     server.failReads = "Immich did not answer";
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toBe("Some suspects could not be read (Immich did not answer), so the grid may show an earlier read or empty places. Refresh to try again."));
+    await waitFor(() =>
+      expect(screen.getByTestId("suspects-error").textContent).toBe(
+        "Some suspects could not be read (Immich did not answer), so the grid may show an earlier read or empty places. Refresh to try again.",
+      ),
+    );
     expect(card(1)).toBeTruthy();
     server.failReads = null;
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
@@ -503,18 +525,13 @@ describe("OrientationPage", () => {
     expect(within(card(1)).getByTestId("suspect-status").textContent).toBe("Fixed");
   });
 
-  it("keeps the apply action disabled with its reason until an apply is wired in, then hands it the accepted turns", async () => {
+  it("keeps the apply action disabled until a turn is accepted, then hands it the accepted turns", async () => {
     serve([suspect(1), suspect(2)]);
-    const { unmount } = render(<Harness />);
-    await waitFor(() => expect(card(2)).toBeTruthy());
-    const apply = () => screen.getByRole("button", { name: /^Apply/ });
-    expect((apply() as HTMLButtonElement).disabled).toBe(true);
-    expect(apply().getAttribute("aria-describedby")).toBe("apply-unavailable");
-    unmount();
-
     const onApply = vi.fn();
     render(<Harness onApply={onApply} />);
     await waitFor(() => expect(card(2)).toBeTruthy());
+    const apply = () => screen.getByRole("button", { name: /^Apply/ });
+    expect((apply() as HTMLButtonElement).disabled).toBe(true);
     press(2, "4");
     press(2, "Enter");
     press(1, "2");
@@ -525,6 +542,122 @@ describe("OrientationPage", () => {
       [suspect(2).asset_id, 270],
       [suspect(1).asset_id, 90],
     ]);
+  });
+
+  it("offers undo on a fixed card, says why a refused one has none, and unpairs a partner-fixed card", async () => {
+    const reason = "Immich detected face f1 on the edited photo. Change it in Immich's own editor";
+    const server = serve([
+      suspect(1, { status: "fixed", undo: { change_id: 4, refused: null } }),
+      suspect(2, { status: "fixed", undo: { change_id: 5, refused: reason } }),
+      suspect(3, { status: "partner fixed", pair_asset_id: suspect(1).asset_id }),
+    ]);
+    const onUndo = vi.fn();
+    render(<Harness onUndo={onUndo} />);
+    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
+    await waitFor(() => expect(card(3)).toBeTruthy());
+    fireEvent.click(within(card(1)).getByRole("button", { name: "Undo fix" }));
+    expect(onUndo).toHaveBeenCalledWith(server.queue[0]);
+    expect(within(card(2)).queryByRole("button", { name: "Undo fix" })).toBeNull();
+    expect(card(2).getAttribute("aria-label")).toContain("undo refused");
+    fireEvent.click(within(card(2)).getByRole("button", { name: "Undo refused" }));
+    expect(screen.getByTestId("orientation-note").textContent).toBe(`Undo is refused. ${reason}`);
+
+    // The focused card's own control is reached with Tab, and the others' are not.
+    expect(within(card(1)).getByRole("button", { name: "Undo fix" }).tabIndex).toBe(0);
+    // Enter on the control is left to press it, rather than being taken as the card's accept key.
+    const before = screen.getByTestId("orientation-note").textContent;
+    expect(fireEvent.keyDown(within(card(1)).getByRole("button", { name: "Undo fix" }), { key: "Enter" })).toBe(true);
+    expect(screen.getByTestId("orientation-note").textContent).toBe(before);
+    expect(within(card(3)).getByRole("button", { name: "Unpair" }).tabIndex).toBe(-1);
+    fireEvent.click(within(card(3)).getByRole("button", { name: "Unpair" }));
+    // The button turns disabled while the unpair is out, so its card takes the focus.
+    expect(document.activeElement).toBe(card(3));
+    await waitFor(() => expect(screen.getByTestId("orientation-note").textContent).toBe("Unpaired. Both copies show pending unless one has a fix, so this one can be turned."));
+    expect(server.posts).toEqual([{ url: "/api/orientation/unpair", body: { asset_ids: [suspect(3).asset_id] } }]);
+    await waitFor(() => expect(card(3).dataset.status).toBe("pending"));
+  });
+
+  it("follows a run that is active when the tab opens, holds the apply action meanwhile, and reads the queue again when it ends", async () => {
+    const server = serve([suspect(1), suspect(2, { status: "fixed", undo: { change_id: 4, refused: null } })]);
+    const running: OrientationRun = {
+      run_id: "3",
+      journal_id: 3,
+      kind: "apply",
+      state: "running",
+      mode: "live",
+      outcome: null,
+      totals: { assets: 1 },
+      done: 0,
+      items: [{ asset_id: suspect(1).asset_id, outcome: null, detail: null, change_id: null }],
+      dry_run_reason: null,
+      error: null,
+      started_at: "2026-01-01T00:00:00+00:00",
+      finished_at: null,
+    };
+    server.run = running;
+    render(<Harness onApply={vi.fn()} onUndo={vi.fn()} />);
+    fireEvent.click(within(await screen.findByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: /^All/ }));
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("orientation-run").dataset.state).toBe("running"));
+    press(1, "2");
+    press(1, "Enter");
+    expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("Wait until the run ends.")).toBeTruthy();
+    expect((within(card(2)).getByRole("button", { name: "Undo fix" }) as HTMLButtonElement).disabled).toBe(true);
+
+    const reads = server.gets.length;
+    server.queue = [suspect(1, { status: "fixed", undo: { change_id: 6, refused: null } }), server.queue[1]];
+    server.run = { ...running, state: "done", outcome: "completed", done: 1, items: [{ ...running.items[0], outcome: "verified", change_id: 6 }] };
+    await waitFor(() => expect(screen.getByTestId("orientation-run").dataset.state).toBe("done"), { timeout: 3000 });
+    await waitFor(() => expect(server.gets.length).toBeGreaterThan(reads));
+    await waitFor(() => expect(card(1).dataset.status).toBe("fixed"));
+    // A fresh read that shows the photo fixed drops its accepted turn.
+    expect(screen.getByTestId("accepted-count").textContent).toBe("0 turns accepted");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByTestId("orientation-run")).toBeNull();
+  });
+
+  it("drops the turns a live apply spent once it ends, though the pending filter no longer shows those photos", async () => {
+    const server = serve([suspect(1), suspect(2)]);
+    const running: OrientationRun = {
+      run_id: "4",
+      journal_id: 4,
+      kind: "apply",
+      state: "running",
+      mode: "live",
+      outcome: null,
+      totals: { assets: 2 },
+      done: 0,
+      items: [suspect(1), suspect(2)].map((item) => ({ asset_id: item.asset_id, outcome: null, detail: null, change_id: null })),
+      dry_run_reason: null,
+      error: null,
+      started_at: "2026-01-01T00:00:00+00:00",
+      finished_at: null,
+    };
+    server.run = running;
+    render(<Harness />);
+    await waitFor(() => expect(card(2)).toBeTruthy());
+    for (const n of [1, 2]) {
+      press(n, "2");
+      press(n, "Enter");
+    }
+    expect(screen.getByTestId("accepted-count").textContent).toBe("2 turns accepted");
+    server.queue = [suspect(1, { status: "fixed", undo: { change_id: 7, refused: null } }), server.queue[1]];
+    server.run = {
+      ...running,
+      state: "done",
+      outcome: "partial",
+      done: 1,
+      items: [
+        { ...running.items[0], outcome: "verified", change_id: 7 },
+        { ...running.items[1], outcome: "read failed", detail: "Fetching its edited preview: HTTP 404 Not Found" },
+      ],
+    };
+    await waitFor(() => expect(screen.getByTestId("orientation-run").dataset.state).toBe("done"), { timeout: 3000 });
+    // The turned photo leaves the review, and the one the run could not read keeps its turn to try again.
+    await waitFor(() => expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted"));
+    await waitFor(() => expect(document.querySelector(`[data-asset-id="${suspect(1).asset_id}"]`)).toBeNull());
+    expect(card(2).dataset.accepted).toBe("true");
   });
 
   it("keeps the picked and accepted turns while another page is shown", async () => {

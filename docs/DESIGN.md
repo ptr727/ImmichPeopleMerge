@@ -1149,7 +1149,7 @@ Its output is generated at test time rather than committed.
   `tests/stub_server.py` serves it over real HTTP beside the app, for browser tests and manual review.
   Its `--host` option binds both servers, so a browser container on a Docker network can reach them.
   Its `--live` option starts the app with `dry_run` false.
-  `--merge-delay` slows each merge call.
+  `--merge-delay` slows each merge call and each edit write.
   `--merge-fail-positions` fails the people at the given 1-based positions of the candidate list of the first anchor in `/api/people`.
   That lets progress and partial-failure states be captured.
 - **Covers:** engine exactness against brute force, exemplar-path recall, and chunking and verification.
@@ -1381,6 +1381,7 @@ No `v4.0.0` tag existed yet.
   That covers the clockwise rotate angle and the edited-thumbnail job updating `asset.width` and `asset.height`.
   It also covers `refresh-faces` on a rotate-edited asset at 3.4.2 and 4.0.
   Also that `POST /assets/jobs` needs no admin key, which the controller states and no test has confirmed.
+  Also whether the readiness baseline's `GET /assets/{id}/thumbnail?size=preview&edited=true` answers an image for an asset with no edits, since a 404 skips every first apply as `read failed`.
 
 ## 13. README Requirements
 
@@ -1577,6 +1578,9 @@ Enter on an accepted card un-accepts it.
 Picking another turn, or pressing 1, drops the card's acceptance, so an accepted turn is always the one its card shows.
 Dismissing a card drops its pick.
 So does a fresh read of the queue that shows the suspect no longer pending, or with another edit fingerprint.
+So does the end of a live apply, for each of its photos except one where nothing was written and the card is still current.
+Those photos, left as read failed, pending redraw, detection pending, not attempted, refused, or not applied, keep their turns.
+A dry run keeps every turn.
 A turn is relative to the edits it was picked against.
 The tab counts the accepted turns and offers to clear them.
 Its apply action is the one action that starts an apply run.

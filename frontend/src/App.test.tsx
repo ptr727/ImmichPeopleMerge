@@ -1,8 +1,8 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App, { pageFromHash } from "./App";
-import { IdleObserver } from "./testStubs";
-import type { Status } from "./types";
+import { IdleObserver, sizedObserver } from "./testStubs";
+import type { Status, Suspect } from "./types";
 
 const status: Status = {
   tool: { version: "1.2.3", config_dir: "/config", settings_error: null },
@@ -38,6 +38,7 @@ afterEach(() => {
   cleanup();
   window.location.hash = "";
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("Status page", () => {
@@ -175,6 +176,99 @@ describe("Routing", () => {
     await waitFor(() => expect(screen.getByTestId("suspects-error").textContent).toContain("PEOPLEMERGE_DATABASE_URL is not set"));
   });
 
+  it("opens the apply confirmation from the Orientation tab with the accepted turns, and starts the run there", async () => {
+    window.location.hash = "#/orientation";
+    vi.stubGlobal(
+      "ResizeObserver",
+      sizedObserver(() => ({ width: 600, height: 900 })),
+    );
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
+    const pending: Suspect = {
+      asset_id: "00000000-0000-4000-8000-000000000001",
+      width: 400,
+      height: 300,
+      edits: [],
+      edits_fingerprint: "fp-1",
+      face_count: 0,
+      source: "import",
+      pair_asset_id: null,
+      proposed_turn: 90,
+      confidence: 0.9,
+      status: "pending",
+      undo: null,
+      created_at: "2026-01-01T00:00:00+00:00",
+      updated_at: "2026-01-01T00:00:00+00:00",
+    };
+    const counts = { source: { duplicates: 0, import: 1, search: 0, flag: 0 }, status: { pending: 1, dismissed: 0, fixed: 0, "partner fixed": 0 } };
+    const started = {
+      run_id: "5",
+      journal_id: 5,
+      kind: "apply",
+      state: "done",
+      mode: "dry_run",
+      outcome: "simulated",
+      totals: { assets: 1 },
+      done: 1,
+      items: [{ asset_id: pending.asset_id, outcome: "simulated", detail: null, change_id: 1 }],
+      dry_run_reason: "The dry run setting is on.",
+      error: null,
+      started_at: "2026-01-01T00:00:00+00:00",
+      finished_at: "2026-01-01T00:00:01+00:00",
+    };
+    const posts: { url: string; body: unknown }[] = [];
+    const reply = (code: number, body: unknown) =>
+      Promise.resolve({ ok: code < 300, status: code, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          posts.push({ url, body: JSON.parse(String(init.body)) });
+          return reply(202, started);
+        }
+        if (url.startsWith("/api/orientation/suspects")) return reply(200, { total: 1, counts, suspects: [pending] });
+        if (url.startsWith("/api/merge/")) return reply(404, { detail: "No run is active" });
+        if (url === "/api/face-settings") return reply(200, { queues: null });
+        return reply(200, status);
+      }),
+    );
+    render(<App />);
+    const card = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>(`[data-asset-id="${pending.asset_id}"]`);
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    fireEvent.keyDown(card, { key: "2" });
+    fireEvent.keyDown(card, { key: "Enter" });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Apply 1 turn" }) as HTMLButtonElement).disabled).toBe(false));
+    // A confirmation left open by going back in the browser's history is gone on return.
+    fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
+    expect(screen.getByRole("dialog", { name: "Confirm turns" })).toBeTruthy();
+    act(() => {
+      window.location.hash = "#/status";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => {
+      window.location.hash = "#/orientation";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply 1 turn" })).toBeTruthy());
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply 1 turn" }));
+    const dialog = screen.getByRole("dialog", { name: "Confirm turns" });
+    expect(within(dialog).getByTestId("edit-mode").dataset.mode).toBe("dry_run");
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Simulate 1 turn" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(posts).toEqual([{ url: "/api/orientation/apply", body: { items: [{ asset_id: pending.asset_id, turn: 90, edits_fingerprint: "fp-1" }] } }]);
+    expect(screen.getByTestId("run-headline").textContent).toBe("Simulated turning the photo, nothing was sent to Immich");
+    // A dry run sent nothing, so the accepted turn stays for a live apply.
+    expect(screen.getByTestId("accepted-count").textContent).toBe("1 turn accepted");
+  });
+
   it("shows the workbench at the root and applies the theme from the settings", async () => {
     const light = { ...status, settings: { ...status.settings, theme: "light" as const } };
     vi.stubGlobal(
@@ -186,7 +280,17 @@ describe("Routing", () => {
           json: () =>
             Promise.resolve(
               url === "/api/store"
-                ? { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null }
+                ? {
+                    state: "unconfigured",
+                    error: "No face source",
+                    faces: 0,
+                    people: 0,
+                    named_people: 0,
+                    loose_faces: 0,
+                    dimension: 0,
+                    assignment_generation: 0,
+                    expected_faces: null,
+                  }
                 : light,
             ),
         }),
@@ -200,12 +304,20 @@ describe("Routing", () => {
 
   it("follows a popstate that changes the page", async () => {
     window.location.hash = "#/status";
-    const unconfigured = { state: "unconfigured", error: "No face source", faces: 0, people: 0, named_people: 0, loose_faces: 0, dimension: 0, assignment_generation: 0, expected_faces: null };
+    const unconfigured = {
+      state: "unconfigured",
+      error: "No face source",
+      faces: 0,
+      people: 0,
+      named_people: 0,
+      loose_faces: 0,
+      dimension: 0,
+      assignment_generation: 0,
+      expected_faces: null,
+    };
     vi.stubGlobal(
       "fetch",
-      vi.fn((url: string) =>
-        Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === "/api/store" ? unconfigured : status) }),
-      ),
+      vi.fn((url: string) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url === "/api/store" ? unconfigured : status) })),
     );
     render(<App />);
     expect(screen.getByRole("link", { name: "Status" }).getAttribute("aria-current")).toBe("page");

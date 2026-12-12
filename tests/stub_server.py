@@ -10,6 +10,7 @@ Stop it with SIGINT or SIGTERM. Both shut the servers down, then end the process
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -46,11 +47,15 @@ MAIN_PERMISSIONS = [
     "asset.read",
     "asset.view",
     "asset.download",
+    "asset.edit.get",
+    "asset.edit.create",
+    "asset.edit.delete",
     "userPreference.read",
     "userPreference.update",
 ]
 ADMIN_PERMISSIONS = ["adminConfig.read", "adminConfig.update", "queue.read"]
 HOP_BY_HOP = {"transfer-encoding", "connection", "content-length", "keep-alive"}
+EDITS_PATH = re.compile(r"/api/assets/[^/?]+/edits")
 HOST = "127.0.0.1"
 # Seconds the app gets to bind its port before the run is abandoned.
 START_TIMEOUT = 10.0
@@ -72,7 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         metavar="SECONDS",
-        help="seconds each stub merge call takes, so a run shows progress for a while (default 0)",
+        help=(
+            "seconds each stub merge call and each edit write takes, so a merge, apply, or undo run shows "
+            "progress for a while (default 0)"
+        ),
     )
     parser.add_argument(
         "--merge-fail-positions",
@@ -150,6 +158,9 @@ class OrientationPhoto:
     dismissed: bool = False
     # A landed fix of `edits`, journaled as an apply would journal it.
     fixed: bool = False
+    # Faces detected after `edits`, on the edited picture, which no fix journaled.
+    # On a fixed photo below Immich 4.0.0 they refuse its undo as edited-space faces.
+    edited_faces: int = 0
 
 
 ORIENTATION_PHOTOS = (
@@ -181,6 +192,15 @@ ORIENTATION_PHOTOS = (
         fixed=True,
     ),
     OrientationPhoto(9, 0, faces=1, queued=("duplicates", None, None, 8)),
+    # A fix whose undo is refused, since Immich detected a face on the turned picture after it.
+    OrientationPhoto(
+        16,
+        90,
+        edits=({"action": "rotate", "parameters": {"angle": 90}},),
+        queued=("flag", None, None, None),
+        fixed=True,
+        edited_faces=1,
+    ),
     # A duplicate pair with swapped sizes for the scan, the second copy stored sideways.
     OrientationPhoto(10, 0, duplicate_id="dup-a"),
     OrientationPhoto(11, 90, duplicate_id="dup-a"),
@@ -195,17 +215,31 @@ ORIENTATION_PHOTOS = (
 ORIENTATION_SMART_RESULTS = (12, 13, 15, 4)
 
 
+def orientation_edit(n: int, index: int) -> str:
+    """The id of an edit seeded on the nth synthetic Orientation tab photo."""
+    return f"0d1e0000-0000-4000-8000-{n:06d}{index:06d}"
+
+
+def orientation_face(n: int, index: int) -> str:
+    """The id of a face detected on the nth synthetic Orientation tab photo."""
+    return f"0f1e0000-0000-4000-8000-{n:06d}{index:06d}"
+
+
 def seed_orientation(stub: StubImmich, config_dir: Path) -> None:
     """Add the Orientation tab's synthetic photos to the stub, and queue the ones that start queued in `state.db`."""
     for photo in ORIENTATION_PHOTOS:
         upright = render_scene(photo.n, 400, 300)
         picture = upright.rotate(photo.stored_ccw, expand=True, resample=Image.Resampling.NEAREST)
+        quarter = any(edit["action"] == "rotate" and edit["parameters"]["angle"] in (90, 270) for edit in photo.edits)
+        edited_size = (picture.height, picture.width) if quarter else picture.size
         stub.assets[orientation_asset(photo.n)] = StubAsset(
-            edits=[dict(edit) for edit in photo.edits],
+            # Immich stores each edit with an id, which its edits route answers.
+            edits=[{"id": orientation_edit(photo.n, index), **edit} for index, edit in enumerate(photo.edits)],
             size=picture.size,
             kind=photo.kind,
             duplicate_id=photo.duplicate_id,
             faces=photo.faces,
+            face_sizes={orientation_face(photo.n, index): edited_size for index in range(photo.edited_faces)},
             picture=picture,
         )
     stub.smart_results = [orientation_asset(n) for n in ORIENTATION_SMART_RESULTS]
@@ -238,6 +272,9 @@ def make_handler(stub: StubImmich) -> type[BaseHTTPRequestHandler]:
         def _serve(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length else b""
+            # An edit write takes the merge delay too, so an Orientation tab run is still running when a test looks.
+            if self.command in ("PUT", "DELETE") and EDITS_PATH.fullmatch(self.path.split("?")[0]):
+                time.sleep(stub.merge_delay)
             request = httpx.Request(
                 self.command,
                 f"http://{self.headers.get('Host') or HOST}{self.path}",
