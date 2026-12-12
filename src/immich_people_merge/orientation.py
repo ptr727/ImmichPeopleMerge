@@ -519,6 +519,7 @@ class RunEnvironment:
     `server_version` is read at the start of each run and of each listing, None where it cannot be read.
     `detection_running` says whether the queue status shows face detection running, None where the admin key cannot
     read queues.
+    `immich_external_url` is the address the browser reaches Immich at, for the editor link a refusal gives.
     `after_run` reads the store's assignments where the store is ready, after a live run.
     """
 
@@ -527,7 +528,7 @@ class RunEnvironment:
     permissions: Callable[[], list[str] | None]
     server_version: Callable[[], str | None]
     allow_untested_version: bool
-    immich_url: str | None = None
+    immich_external_url: str | None = None
     detection_running: Callable[[], bool | None] = _unknown
     after_run: Callable[[], None] = _nothing
 
@@ -671,7 +672,7 @@ class Orientation:
 
     def _space_reason(self, asset_id: str, faces: Sequence[str]) -> str:
         """The `edited-space faces` refusal: the faces, and the asset's link to Immich, whose own editor still works."""
-        url = None if self._environment is None else self._environment.immich_url
+        url = None if self._environment is None else self._environment.immich_external_url
         where = f" at {url.rstrip('/')}/photos/{asset_id}" if url else ""
         return (
             f"Immich detected face {', '.join(faces)} on the edited photo, in a space no edit describes once its "
@@ -736,14 +737,15 @@ class Orientation:
             canonical = check_uuid(asset_id, "asset id")
         except ValueError:
             return False
-        if not state.has_landed_change(self._config_dir, canonical):
+        changes = state.asset_changes(self._config_dir, [canonical]).get(canonical, [])
+        if not changes:
             return False
         try:
             with self._reads.open() as session:
                 live = session.edits([canonical]).get(canonical, [])
         except ReadFailedError:
             return True
-        current = current_change(state.asset_changes(self._config_dir, [canonical]).get(canonical, []), live)
+        current = current_change(changes, live)
         if current is None:
             return False
         client = self._client()

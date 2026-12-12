@@ -528,7 +528,7 @@ def create_app(deps: Dependencies) -> FastAPI:
                 key_permissions,
                 lambda: _server_version_or_none(deps),
                 deps.env.allow_untested_version,
-                deps.env.immich_url,
+                deps.env.immich_external_url,
                 face_detection_running,
                 store_reread,
             ),

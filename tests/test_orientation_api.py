@@ -303,6 +303,23 @@ def test_an_apply_and_its_undo_run_through_the_routes_and_list_apart_from_merges
     assert stub.assets[A].edits == []
 
 
+def test_an_edited_space_refusal_links_to_immich_at_its_external_address(tmp_path: Path) -> None:
+    stub = make_stub()
+    face = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f"
+    stub.assets[A].edits = [{"id": "e1", "action": "rotate", "parameters": {"angle": 90}}]
+    stub.assets[A].face_sizes = {face: (300, 400)}
+    client = make_client(tmp_path, stub, immich_external_url="https://photos.example.invalid")
+    assert client.put("/api/settings", json={"dry_run": False}).status_code == 200
+    client.post("/api/orientation/flags", json={"asset_id": A})
+    started = client.post(
+        "/api/orientation/apply",
+        json={"items": [{"asset_id": A, "turn": 90, "edits_fingerprint": edits_fingerprint(stub.assets[A].edits)}]},
+    )
+    item = finished(client, started.json())["items"][0]
+    assert item["outcome"] == "edited-space faces"
+    assert f"https://photos.example.invalid/photos/{A}" in item["detail"]
+
+
 def test_a_live_apply_is_refused_with_403_on_an_untested_version_before_anything_is_journaled(tmp_path: Path) -> None:
     stub = make_stub()
     stub.version = (9, 0, 0)

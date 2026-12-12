@@ -706,17 +706,6 @@ def asset_changes(config_dir: Path, asset_ids: Collection[str] | None = None) ->
     return found
 
 
-def has_landed_change(config_dir: Path, asset_id: str) -> bool:
-    """Whether any landed change is journaled for the asset, which the asset proxy asks before reading its edits."""
-    outcomes = ", ".join("?" for _ in LANDED_OUTCOMES)
-    with closing(open_state(config_dir)) as conn:
-        row = conn.execute(
-            f"SELECT 1 FROM asset_edit_changes WHERE asset_id = ? AND outcome IN ({outcomes}) LIMIT 1",
-            (asset_id, *LANDED_OUTCOMES),
-        ).fetchone()
-    return row is not None
-
-
 def list_changes(config_dir: Path, asset_id: str | None, limit: int) -> list[EditChange]:
     """The journal's changes newest first, of one asset or of every asset."""
     with closing(open_state(config_dir)) as conn:

@@ -32,6 +32,7 @@ from immich_people_merge.orientation import _write as write_edits  # pyright: ig
 from immich_people_merge.state import EditChange, NewChange, Proposal
 
 URL = "http://immich-server.example.invalid:2283"
+EXTERNAL_URL = "https://photos.example.invalid"
 KEY = "orientation-key"
 ROTATE_90 = [{"action": "rotate", "parameters": {"angle": 90}}]
 CROP = {"action": "crop", "parameters": {"x": 0, "y": 0, "width": 10, "height": 10}}
@@ -94,7 +95,7 @@ class Harness:
             lambda: self.permissions,
             lambda: self.version,
             self.allow_untested,
-            URL,
+            EXTERNAL_URL,
             lambda: self.detection,
             after_run,
         )
@@ -488,7 +489,7 @@ def test_a_face_detected_on_an_edited_photo_refuses_its_change_below_4_0(tmp_pat
     item = only(harness.apply(A))
     assert item["outcome"] == "edited-space faces"
     assert FACE in item["detail"]
-    assert f"{URL}/photos/{A}" in item["detail"]
+    assert f"{EXTERNAL_URL}/photos/{A}" in item["detail"]
     # A dry run is allowed on a version it cannot read, and takes that version as below 4.0.0, the side that refuses.
     harness.version, harness.dry_run = None, True
     assert only(harness.apply(A))["outcome"] == "edited-space faces"
