@@ -673,7 +673,7 @@ class Orientation:
     def _space_reason(self, asset_id: str, faces: Sequence[str]) -> str:
         """The `edited-space faces` refusal: the faces, and the asset's link to Immich, whose own editor still works."""
         url = None if self._environment is None else self._environment.immich_external_url
-        where = f" at {url.rstrip('/')}/photos/{asset_id}" if url else ""
+        where = f" at {url}/photos/{asset_id}" if url else ""
         return (
             f"Immich detected face {', '.join(faces)} on the edited photo, in a space no edit describes once its "
             f"edits change again. Change it in Immich's own editor{where}"

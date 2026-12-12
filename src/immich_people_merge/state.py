@@ -745,15 +745,15 @@ def open_detection_requests(config_dir: Path, asset_id: str, since: str | None) 
 
 def unpair(config_dir: Path, asset_ids: list[str]) -> list[str]:
     """Clear the pair link on both rows of each given asset's pair, and return the given ids that had one, in order."""
-    changed: list[str] = []
     stamp = now()
     with closing(open_state(config_dir)) as conn, conn:
-        for asset_id in asset_ids:
-            cursor = conn.execute(
+        rows = conn.execute("SELECT asset_id, pair_asset_id FROM orientation_suspects WHERE pair_asset_id IS NOT NULL")
+        linked = {str(asset) for row in rows for asset in row}
+        changed = [asset_id for asset_id in asset_ids if asset_id in linked]
+        for asset_id in changed:
+            conn.execute(
                 "UPDATE orientation_suspects SET pair_asset_id = NULL, updated_at = ? "
                 "WHERE pair_asset_id IS NOT NULL AND (asset_id = ? OR pair_asset_id = ?)",
                 (stamp, asset_id, asset_id),
             )
-            if cursor.rowcount:
-                changed.append(asset_id)
     return changed

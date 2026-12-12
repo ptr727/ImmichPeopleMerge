@@ -477,6 +477,8 @@ def test_partner_fixed_refuses_an_apply_never_an_undo_and_unpair_frees_the_partn
         tmp_path, [Proposal(B, "duplicates", A), Proposal(A, "duplicates", B)], set(), state.change_mark(tmp_path)
     )
     assert only(harness.undo(A))["outcome"] == "verified"
+    # Both copies of one pair named in one request each had a link, so neither is skipped.
+    assert harness.queue.unpair([A, B]) == {"changed": [A, B], "skipped": []}
 
 
 def test_a_face_detected_on_an_edited_photo_refuses_its_change_below_4_0(tmp_path: Path) -> None:
