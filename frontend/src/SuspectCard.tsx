@@ -2,7 +2,7 @@
 import { memo } from "react";
 import { immichLink, suspectImageUrl } from "./api";
 import { CheckIcon } from "./icons";
-import { plural } from "./merge";
+import { plural, shortId } from "./merge";
 import type { AssetEdit, FaceFilter, Suspect, SuspectQuery, SuspectSource, SuspectStatus, Turn } from "./types";
 
 export const SUSPECTS_PAGE = 100;
@@ -123,8 +123,11 @@ export function reconcile(review: Review, suspects: readonly Suspect[]): Review 
 
 export const acceptedEntries = (review: Review): ReviewEntry[] => [...review.values()].filter((entry) => entry.accepted);
 
+// How a photo is named in text, by the tail of its id as the run's rows show it.
+export const photoLabel = (suspect: Suspect): string => `Photo ${shortId(suspect.asset_id)}`;
+
 export function describeSuspect(suspect: Suspect, entry: ReviewEntry | undefined): string {
-  const parts = [`Photo ${suspect.asset_id.slice(0, 8)}`, `from ${sourceLabel(suspect.source).toLowerCase()}`];
+  const parts = [photoLabel(suspect), `from ${sourceLabel(suspect.source).toLowerCase()}`];
   const confidence = formatConfidence(suspect.confidence);
   if (confidence !== null) parts.push(`confidence ${confidence}`);
   parts.push(suspect.proposed_turn === null ? "no proposed turn" : `proposed turn ${suspect.proposed_turn}°`);

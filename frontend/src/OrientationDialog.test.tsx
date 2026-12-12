@@ -184,7 +184,7 @@ describe("run results", () => {
     // A live apply that ended spends the turns that landed or found their card out of date, and keeps the ones to try again.
     const ended = run({
       outcome: "partial",
-      items: [item(1, "verified"), item(2, "changed"), item(3, "read failed"), item(4, "not attempted", "stopped"), item(5, "partner fixed")],
+      items: [item(1, "verified"), item(2, "changed"), item(3, "read failed"), item(4, "not attempted", "stopped"), item(5, "partner fixed"), item(6, "not applied")],
     });
     expect(spentTurns(ended)).toEqual([id(1), id(2), id(5)]);
     expect(spentTurns({ ...ended, mode: "dry_run" })).toEqual([]);

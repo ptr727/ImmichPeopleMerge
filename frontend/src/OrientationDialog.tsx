@@ -6,7 +6,7 @@ import { useMergePolling } from "./hooks";
 import { CheckIcon, WarnIcon } from "./icons";
 import { formatCount, grants, keyUnknown, plural, reasonText, shortId, untestedReason } from "./merge";
 import Modal, { buttonClass, primaryClass } from "./Modal";
-import { describeEdits, rotation, type ReviewEntry } from "./SuspectCard";
+import { describeEdits, photoLabel, rotation, type ReviewEntry } from "./SuspectCard";
 import type { ActiveRun, FaceSettingsDocument, OrientationRun, OrientationRunItem, Status, Suspect, Turn } from "./types";
 
 export const EDIT_PERMISSIONS = ["asset.edit.get", "asset.edit.create", "asset.edit.delete"] as const;
@@ -77,8 +77,6 @@ export interface EditWarning {
 function warning(key: EditWarning["key"], text: string, labels: readonly string[]): EditWarning {
   return { key, text, items: labels.slice(0, SHOWN_ITEMS), more: Math.max(0, labels.length - SHOWN_ITEMS) };
 }
-
-const photoLabel = (suspect: Suspect): string => `Photo ${shortId(suspect.asset_id)}`;
 
 // `detection` is whether Immich's queue status shows face detection running, and null where it cannot be read.
 export function editWarnings(request: EditRequest, mode: EditModeInfo, detection: boolean | null, version: string | null): EditWarning[] {
@@ -400,7 +398,7 @@ export function outcomeCounts(run: OrientationRun): string {
 }
 
 // The outcomes after which an accepted turn can be sent again as it stands: nothing was written, and its card is still current.
-const RETRYABLE = new Set(["read failed", "pending redraw", "detection pending", "not attempted", "refused"]);
+const RETRYABLE = new Set(["read failed", "pending redraw", "detection pending", "not attempted", "refused", "not applied"]);
 
 // The assets whose accepted turn a live apply that ended has spent, by landing or by finding the card out of date.
 export function spentTurns(run: OrientationRun): string[] {
