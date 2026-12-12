@@ -239,9 +239,6 @@ export interface RunPerson {
   feature_face_id: string | null;
 }
 
-// The kinds of run the server runs one at a time: a merge, and the Orientation tab's apply and undo (docs/DESIGN.md section 14).
-export type RunKind = "merge" | "apply" | "undo";
-
 // The state document of a merge run, from the live run or from the journal.
 export interface MergeRun {
   run_id: string;

@@ -358,6 +358,16 @@ def suspects(config_dir: Path) -> list[Suspect]:
     return [Suspect(*row) for row in rows]
 
 
+def pair_rows(config_dir: Path, asset_id: str) -> list[Suspect]:
+    """The asset's queue row, if any, and each row that names it as its pair, which `pair_partners` reads."""
+    with closing(open_state(config_dir)) as conn:
+        rows = conn.execute(
+            f"SELECT {_SUSPECT_COLUMNS} FROM orientation_suspects WHERE asset_id = ? OR pair_asset_id = ?",
+            (asset_id, asset_id),
+        ).fetchall()
+    return [Suspect(*row) for row in rows]
+
+
 def is_queued(config_dir: Path, asset_id: str) -> bool:
     """Whether the queue holds a row for the asset, whatever its status."""
     with closing(open_state(config_dir)) as conn:
@@ -682,14 +692,17 @@ def asset_changes(config_dir: Path, asset_ids: Collection[str] | None = None) ->
         return {}
     outcomes = ", ".join("?" for _ in LANDED_OUTCOMES)
     query = f"SELECT {_CHANGE_COLUMNS} FROM asset_edit_changes WHERE outcome IN ({outcomes})"
+    params: tuple[str, ...] = LANDED_OUTCOMES
+    if asset_ids is not None:
+        # One JSON parameter, so a listing of any size stays under SQLite's limit on bound variables.
+        query += " AND asset_id IN (SELECT value FROM json_each(?))"
+        params = (*LANDED_OUTCOMES, json.dumps(sorted(set(asset_ids))))
     with closing(open_state(config_dir)) as conn:
-        rows = conn.execute(f"{query} ORDER BY id DESC", LANDED_OUTCOMES).fetchall()
-    wanted = None if asset_ids is None else set(asset_ids)
+        rows = conn.execute(f"{query} ORDER BY id DESC", params).fetchall()
     found: dict[str, list[EditChange]] = {}
     for row in rows:
         change = _change(row)
-        if wanted is None or change.asset_id in wanted:
-            found.setdefault(change.asset_id, []).append(change)
+        found.setdefault(change.asset_id, []).append(change)
     return found
 
 

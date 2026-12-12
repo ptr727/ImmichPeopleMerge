@@ -26,9 +26,9 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from immich_people_merge import state
-from immich_people_merge.face_settings import _queue_rows
+from immich_people_merge.face_settings import queue_rows
 from immich_people_merge.face_store import AssetEdit
-from immich_people_merge.fingerprint import edits_fingerprint
+from immich_people_merge.fingerprint import edit_actions, edits_fingerprint
 from immich_people_merge.immich_client import ImageBytes, ImmichError, check_uuid, has_permission
 from immich_people_merge.immich_schema import (
     ASSET_EDITS_SQL,
@@ -272,11 +272,6 @@ def rotate_angle(edits: Edits) -> int:
     return 0
 
 
-def bare_edits(edits: Sequence[Mapping[str, Any]]) -> Edits:
-    """An edit list as action and parameters only, in its order, as the journal and the fingerprint hold it."""
-    return [{"action": edit["action"], "parameters": dict(edit["parameters"])} for edit in edits]
-
-
 def turned_edits(edits: Sequence[Mapping[str, Any]], turn: int) -> Edits:
     """The edit list that turns the asset's edited preview clockwise by `turn` (section 14, Review).
 
@@ -285,7 +280,7 @@ def turned_edits(edits: Sequence[Mapping[str, Any]], turn: int) -> Edits:
     With none or two its angle gains the turn, and with one it loses it.
     An angle that comes out at 0 removes the rotate edit, and every other edit keeps Immich's own values.
     """
-    result = bare_edits(edits)
+    result = edit_actions(edits)
     index = next((position for position, edit in enumerate(result) if edit["action"] == "rotate"), None)
     if index is None:
         result.append({"action": "rotate", "parameters": {"angle": turn % 360}})
@@ -347,7 +342,7 @@ def edited_space_faces(
 
 def detection_running(queues: list[dict[str, Any]]) -> bool:
     """Whether Immich's queue status shows face detection running, active or waiting."""
-    return any(row["running"] for row in _queue_rows(queues) if row["name"] == "faceDetection")
+    return any(row["running"] for row in queue_rows(queues) if row["name"] == "faceDetection")
 
 
 def _gray_square(image: Image.Image) -> NDArray[np.float32]:
@@ -852,7 +847,7 @@ class Orientation:
         undo = work.kind == UNDO_KIND
         if work.can_get:
             try:
-                before = bare_edits(work.client.asset_edits(asset_id))
+                before = edit_actions(work.client.asset_edits(asset_id))
             except ImmichError as error:
                 return READ_FAILED, f"Reading its edits: {error}", None
         else:
@@ -861,7 +856,7 @@ class Orientation:
         if edits_fingerprint(before) != expected:
             what = "its fix left" if undo else "its card showed"
             return CHANGED, f"Its edits are no longer the ones {what}", None
-        after = bare_edits(fix.before) if undo and fix is not None else turned_edits(before, int(item["turn"]))
+        after = edit_actions(fix.before) if undo and fix is not None else turned_edits(before, int(item["turn"]))
         try:
             baseline = _sha256(work.client.asset_image(asset_id, READINESS_SIZE, edited=True))
         except ImmichError as error:
@@ -896,7 +891,7 @@ class Orientation:
 
     def _refusal(self, work: EditWork, asset_id: str) -> tuple[str, str] | _Admitted:
         """Step 1: the asset's refusal and its reason, or its live edits and its fix where none applies."""
-        rows = {row.asset_id: row for row in state.suspects(self._config_dir)}
+        rows = {row.asset_id: row for row in state.pair_rows(self._config_dir, asset_id)}
         partners = sorted(pair_partners(list(rows.values())).get(asset_id, set()))
         try:
             with self._reads.open() as session:
@@ -1173,7 +1168,7 @@ def _write(client: OrientationClient, asset_id: str, before: Edits, after: Edits
             return "refused", str(error)
         unanswered = str(error)
     try:
-        reread = bare_edits(client.asset_edits(asset_id))
+        reread = edit_actions(client.asset_edits(asset_id))
     except ImmichError as error:
         prefix = "" if unanswered is None else f"{unanswered}, then "
         return "unknown", f"{prefix}re-reading its edits failed: {error}"
